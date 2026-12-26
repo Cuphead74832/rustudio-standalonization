@@ -137,6 +137,12 @@ pub fn is_animation_pack(kind: &str) -> bool {
 /// Fetches and resolves the signed-in person's avatar (runs on a worker
 /// thread): the session's own description, avatar.roblox.com/v1/avatar.
 pub fn load(client: &SharedClient, log: &mut dyn FnMut(String)) -> Result<AvatarLook, String> {
+    // Standalone identity is established locally (profile/config);
+    // never fetch the signed-in account's real avatar. Studio Play
+    // (not standalone) is unchanged.
+    if crate::standalone::blocks_identity_lookup() {
+        return Err("standalone: avatar is established locally, not fetched".to_string());
+    }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (client, log);
@@ -238,6 +244,9 @@ pub fn load(client: &SharedClient, log: &mut dyn FnMut(String)) -> Result<Avatar
 /// items via the same-origin Roblox proxy.
 #[cfg(target_arch = "wasm32")]
 pub async fn load_async(client: SharedClient) -> Result<(AvatarLook, Vec<String>), String> {
+    if crate::standalone::blocks_identity_lookup() {
+        return Err("standalone: avatar is established locally, not fetched".to_string());
+    }
     let mut logs = Vec::new();
     let (user_id, session, client_copy) = {
         let guard = client.lock().map_err(|_| "account busy".to_string())?;

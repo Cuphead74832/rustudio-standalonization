@@ -2,12 +2,19 @@
 //! binary with an embedded payload (`rustudio-standalone` crate).
 //!
 //! Startup: if the current exe carries a payload (or `--standalone-payload
-//! <file>` is given, a dev override), the player enters standalone mode:
-//! places/assets/contents are extracted to a runtime cache beside the exe
-//! (temp dir when that is not writable, e.g. single-file on read-only
-//! media), assets resolve offline only, the DataStore savefile lives
-//! beside the exe, `RunService:IsStudio()` is false, the dev console
-//! cannot send server commands, and there are no studio panels/profiler.
+//! <file>` is given, a dev override), the player enters standalone mode.
+//! Nothing from the payload is extracted to disk: embedded places are
+//! parsed from memory, and a single-file export's bundled assets and
+//! contents are served from memory through `rustudio_core::studio_vfs`
+//! (the same in-memory registry the web build uses) — there is no
+//! `.standalone-cache` and no exposed `.rbxl`. A folder export keeps
+//! using its `contents/` (with `contents/gameasseting/`) beside the exe
+//! exactly as shipped. The one exception is `embed_places` off, an
+//! explicit opt-out that writes `places/<PlaceId>.rbxl` beside the exe
+//! at export time; those are read back from there. Assets resolve
+//! offline only, the DataStore savefile lives beside the exe,
+//! `RunService:IsStudio()` is false, the dev console cannot send server
+//! commands, and there are no studio panels/profiler.
 //!
 //! Client template: joinscript-style menu (Play / Play Offline / Connect /
 //! Config, in that order; Play and Connect vanish when the profile
@@ -56,7 +63,7 @@ mod imp {
     use std::collections::HashMap;
     use std::io::Write as _;
     use std::net::SocketAddr;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::{Arc, Mutex, OnceLock, RwLock};
     use std::time::{Duration, Instant};
 
@@ -101,7 +108,6 @@ mod imp {
         /// (place_id, name, rbxl bytes) for every place in the payload.
         places: Vec<(u64, String, Vec<u8>)>,
         exe_dir: PathBuf,
-        cache_dir: PathBuf,
         config: Mutex<Config>,
         icon_bytes: Option<Vec<u8>>,
         cli_port: Option<u16>,
@@ -213,32 +219,94 @@ mod imp {
         (!out.as_os_str().is_empty()).then_some(out)
     }
 
-    fn write_extracted(root: &Path, rel: &str, bytes: &[u8]) {
-        let Some(rel) = sanitize(rel) else { return };
-        let path = root.join(rel);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    /// Asset-id parse for a bundled asset file name (`<id>` or
+    /// `<id>.<ext>`, flat — the layout the local asset store lookup
+    /// uses). Anything else (subfolders, non-numeric names) was never
+    /// reachable by id lookup on disk either.
+    fn bundled_asset_id(name: &str) -> Option<u64> {
+        if name.contains('/') || name.contains('\\') {
+            return None;
         }
-        // Compare contents, not just length: a re-exported game in the
-        // same folder must not serve stale same-size places/assets.
-        if std::fs::read(&path).is_ok_and(|existing| existing == bytes) {
-            return;
+        let stem = name.split('.').next()?;
+        if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
-        let _ = std::fs::write(&path, bytes);
+        stem.parse().ok()
     }
 
-    fn dir_writable(dir: &Path) -> bool {
-        if std::fs::create_dir_all(dir).is_err() {
-            return false;
+    /// Extension priority mirroring the disk store lookup, so when a
+    /// bundle carries both `<id>` and `<id>.png` the in-memory entry is
+    /// the one the folder layout would have served.
+    fn bundled_asset_priority(name: &str) -> usize {
+        const EXTS: [&str; 14] = [
+            "", ".mesh", ".png", ".jpg", ".dds", ".wav", ".ogg", ".mp3", ".webm", ".rbxm",
+            ".rbxmx", ".anim.rbxm", ".decal.rbxmx", ".fbx",
+        ];
+        let stem_len = name.split('.').next().map_or(0, str::len);
+        let suffix = &name[stem_len..];
+        EXTS.iter()
+            .position(|ext| *ext == suffix)
+            .unwrap_or(EXTS.len())
+    }
+
+    /// Serves a single-file payload's bundled contents and assets from
+    /// memory, with no disk extraction:
+    ///
+    /// * Contents go into `rustudio_core::studio_vfs`, which
+    ///   `read_studio_file`/`read_studio_text`, `rbxasset://` URI reads
+    ///   and the default PlayerScripts loader already consult first
+    ///   (`studio_dirs()` returns the VFS root once it is loaded). Root
+    ///   layout (`content/`, `ExtraContent/`, ...) is inserted as-is; a
+    ///   legacy export that packed only the `content/` subfolder's files
+    ///   is mounted under `content/`.
+    /// * Assets go into the VFS dynamic asset store by id, which the
+    ///   asset fetch paths (`fetch_cached`, `Assets::fetch_inner`,
+    ///   prefetch-while-offline) consult before any disk source.
+    ///
+    /// Returns (contents inserted, assets inserted, assets skipped as
+    /// not id-addressable).
+    fn install_memory_bundle(
+        contents: Vec<(String, Vec<u8>)>,
+        assets: Vec<(String, Vec<u8>)>,
+    ) -> (usize, usize, usize) {
+        let root_layout = contents.iter().any(|(path, _)| {
+            let lower = path.to_ascii_lowercase();
+            lower.starts_with("content/")
+                || lower.starts_with("extracontent/")
+                || lower.starts_with("platformcontent/")
+                || lower.starts_with("studiocontent/")
+                || lower == "reflectionmetadata.xml"
+        });
+        let mut inserted_contents = 0;
+        for (path, bytes) in contents {
+            let vfs_path = if root_layout {
+                path
+            } else {
+                format!("content/{path}")
+            };
+            if rustudio_core::studio_vfs::insert_studio_file(&vfs_path, bytes).is_ok() {
+                inserted_contents += 1;
+            }
         }
-        let probe = dir.join(".write-probe");
-        let ok = std::fs::write(&probe, b"").is_ok();
-        let _ = std::fs::remove_file(&probe);
-        ok
+        // Lowest priority first, so the disk-preferred entry wins the
+        // by-id slot when a bundle carries several extensions.
+        let mut assets = assets;
+        assets.sort_by_key(|(name, _)| std::cmp::Reverse(bundled_asset_priority(name)));
+        let (mut inserted, mut skipped) = (0, 0);
+        for (name, bytes) in assets {
+            match bundled_asset_id(&name) {
+                Some(id) => {
+                    rustudio_core::studio_vfs::insert_rbx_asset(id, Arc::new(bytes));
+                    inserted += 1;
+                }
+                None => skipped += 1,
+            }
+        }
+        (inserted_contents, inserted, skipped)
     }
 
     /// Detects a standalone payload and, when present, enters standalone
-    /// mode (engine flags, offline assets, DataStore dir, extraction).
+    /// mode (engine flags, offline assets, DataStore dir, memory bundle).
     /// `args` is the full argv; `--standalone-payload <file>` and
     /// `--port <n>` are consumed by the caller.
     pub fn detect(payload_file: Option<PathBuf>, cli_port: Option<u16>) -> Result<Option<StandaloneApp>, String> {
@@ -249,7 +317,7 @@ mod imp {
             ),
             None => rustudio_standalone::read_payload_from_current_exe()?,
         };
-        let Some(payload) = payload else {
+        let Some(mut payload) = payload else {
             return Ok(None);
         };
         // A standalone never fetches anything: no Studio-content
@@ -293,30 +361,12 @@ mod imp {
             .ok()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .unwrap_or_else(|| PathBuf::from("."));
-        // Runtime cache beside the exe when writable, else temp (DVD /
-        // read-only single-file). DataStores and config still target the
-        // exe dir and tolerate read-only there.
-        let beside = exe_dir.join(".standalone-cache");
-        let cache_dir = if dir_writable(&beside) {
-            beside
-        } else {
-            let tmp = std::env::temp_dir().join(format!(
-                "rustudio-standalone-{}-{}",
-                profile.game_id,
-                std::process::id()
-            ));
-            let _ = std::fs::create_dir_all(&tmp);
-            tmp
-        };
-        for (id, _name, bytes) in &places {
-            write_extracted(&cache_dir, &format!("places/{id}.rbxl"), bytes);
-        }
-        for (path, bytes) in &payload.contents {
-            write_extracted(&cache_dir.join("contents"), path, bytes);
-        }
-        // Game assets live in contents/gameasseting, as in a folder export.
-        for (path, bytes) in &payload.assets {
-            write_extracted(&cache_dir.join("contents").join("gameasseting"), path, bytes);
+        // Memory-only runtime: nothing from the payload is extracted.
+        // A `.standalone-cache` left by an older build beside the exe
+        // (extracted places/contents) is stale and exposed; remove it.
+        let stale_cache = exe_dir.join(".standalone-cache");
+        if stale_cache.is_dir() {
+            let _ = std::fs::remove_dir_all(&stale_cache);
         }
         let icon_bytes = payload.icon.clone().or_else(|| {
             payload
@@ -330,33 +380,58 @@ mod imp {
             })
             .map(|(_, bytes)| bytes.clone())
         });
-        // Folder exports keep contents/ (with gameasseting/) beside the
-        // exe; single-file exports serve everything from the cache.
-        let beside_gameasseting = exe_dir.join("contents").join("gameasseting");
-        let offline_dir = if !profile.single_file && beside_gameasseting.is_dir() {
-            beside_gameasseting
+        let bundled_in_payload = !payload.assets.is_empty() || !payload.contents.is_empty();
+        if bundled_in_payload {
+            // Single-file: bundled contents/assets serve from memory
+            // (studio_vfs). Standalone-offline still needs a directory
+            // to turn bundle-only mode on; point it at a path that is
+            // never created, so no disk folder can shadow the bundle
+            // and nothing is written. (Path-based lookups that need a
+            // real file — `local_asset_path`, `cached_bytes`,
+            // `reachable` in rustudio-core — do not see in-memory
+            // assets; the byte fetch paths all do. See slice report.)
+            let (contents, assets, skipped) = install_memory_bundle(
+                std::mem::take(&mut payload.contents),
+                std::mem::take(&mut payload.assets),
+            );
+            if skipped > 0 {
+                eprintln!(
+                    "standalone: {skipped} bundled asset file(s) are not id-addressable and were skipped"
+                );
+            }
+            eprintln!(
+                "standalone: serving {contents} contents file(s) and {assets} asset(s) from memory"
+            );
+            rustudio_core::assets::set_standalone_offline(Some(
+                exe_dir.join(".standalone-memory-only"),
+            ));
+        } else if profile.single_file {
+            // Single-file with nothing bundled: still offline and
+            // bundle-only, with no disk contents folder consulted.
+            rustudio_core::assets::set_standalone_offline(Some(
+                exe_dir.join(".standalone-memory-only"),
+            ));
         } else {
-            cache_dir.join("contents").join("gameasseting")
-        };
-        let _ = std::fs::create_dir_all(&offline_dir);
-        rustudio_core::assets::set_standalone_offline(Some(offline_dir));
-        // Bundled contents (PlayerScripts etc.) resolve from the export's
-        // contents folder, beside the exe or extracted to the cache.
-        // Root layout: contents/{content,ExtraContent,PlatformContent}.
-        // Legacy exports packed only the content/ subfolder's files
-        // directly under contents/; point content_dir at that instead of
-        // falling back to whatever Studio content this machine has.
-        for contents in [exe_dir.join("contents"), cache_dir.join("contents")] {
+            // Folder export: contents/ (with gameasseting/) beside the
+            // exe is used exactly as shipped, untouched.
+            let contents = exe_dir.join("contents");
+            rustudio_core::assets::set_standalone_offline(Some(
+                contents.join("gameasseting"),
+            ));
+            // Bundled contents (PlayerScripts etc.) resolve from the
+            // export's contents folder. Root layout:
+            // contents/{content,ExtraContent,PlatformContent}. Legacy
+            // exports packed only the content/ subfolder's files
+            // directly under contents/; point content_dir at that
+            // instead of falling back to whatever Studio content this
+            // machine has.
             if contents.join("ExtraContent/scripts/PlayerScripts").is_dir() {
                 std::env::set_var("RUSTUDIO_STUDIO_DIR", &contents);
                 if contents.join("content").is_dir() {
                     std::env::set_var("RUSTUDIO_CONTENT_DIR", contents.join("content"));
                 }
-                break;
-            }
-            if contents.join("fonts").is_dir() || contents.join("textures").is_dir() {
+            } else if contents.join("fonts").is_dir() || contents.join("textures").is_dir() {
                 std::env::set_var("RUSTUDIO_CONTENT_DIR", &contents);
-                break;
             }
         }
         rustudio_engine::runtime::domains::data::set_datastore_savefile_dir(Some(exe_dir.clone()));
@@ -410,7 +485,6 @@ mod imp {
             teleport_mode: profile.teleport_mode,
             places,
             exe_dir,
-            cache_dir,
             config: Mutex::new(config),
             icon_bytes,
             cli_port,
@@ -506,6 +580,18 @@ mod imp {
             self.instances.iter().position(|i| i.id == id)
         }
 
+        /// Whether the caller-supplied `rendered` Game IS this instance
+        /// (Play hosting / a solo local copy: the instance stores no Game
+        /// of its own). A server template's main instance also carries
+        /// `rendered_id`, but its Game lives in the instance and the
+        /// `rendered` argument is a dummy that is not playing: accepting
+        /// or ticking through the dummy dropped every joiner and never
+        /// stepped the server, so no client could ever join a Server
+        /// standalone.
+        fn is_rendered(&self, idx: usize) -> bool {
+            self.instances[idx].id == self.rendered_id && self.instances[idx].game.is_none()
+        }
+
         fn hosted_place(&self, place_id: u64, exclude: u64) -> Option<u64> {
             self.instances
                 .iter()
@@ -552,26 +638,36 @@ mod imp {
 
         fn accept_new(&mut self, rt: &Runtime, rendered: &mut Game, host: &mut dyn GameHost) {
             while let Some(link) = self.listener.accept() {
+                let peer_addr = link.remote_addr();
                 let Some(main_id) = self.ensure_main(rt, host) else {
+                    eprintln!("Standalone server: dropped join from {peer_addr} (no main instance)");
                     continue;
                 };
                 let idx = self.instance(main_id).expect("main instance");
-                let is_rendered = main_id == self.rendered_id;
-                let slot = if is_rendered {
-                    rendered.add_play_slot(host, true)
+                if self.is_rendered(idx) {
+                    match rendered.add_play_slot(host, true) {
+                        Some(slot) => {
+                            let cid = rendered.play.as_ref().map(|s| s.client_ids[slot]).unwrap_or(0);
+                            self.instances[idx].peers.push(Peer::rejoin(cid, PeerLink::Quic(link), None));
+                            rendered.info(format!("Player connecting from {peer_addr}"));
+                        }
+                        None => eprintln!(
+                            "Standalone server: dropped join from {peer_addr} (could not add a player slot)"
+                        ),
+                    }
                 } else {
                     let mut game = self.instances[idx].game.take().expect("instance game");
                     let slot = game.add_play_slot(host, true);
                     if let Some(slot) = slot {
                         let cid = game.play.as_ref().map(|s| s.client_ids[slot]).unwrap_or(0);
                         self.instances[idx].peers.push(Peer::rejoin(cid, PeerLink::Quic(link), None));
+                        game.info(format!("Player connecting from {peer_addr}"));
+                    } else {
+                        eprintln!(
+                            "Standalone server: dropped join from {peer_addr} (could not add a player slot)"
+                        );
                     }
                     self.instances[idx].game = Some(game);
-                    continue;
-                };
-                if let Some(slot) = slot {
-                    let cid = rendered.play.as_ref().map(|s| s.client_ids[slot]).unwrap_or(0);
-                    self.instances[idx].peers.push(Peer::rejoin(cid, PeerLink::Quic(link), None));
                 }
             }
         }
@@ -609,7 +705,7 @@ mod imp {
         ) -> Option<u64> {
             let idx = self.instance(dest_id)?;
             let link = peer.into_link();
-            if dest_id == self.rendered_id {
+            if self.is_rendered(idx) {
                 let slot = rendered.add_play_slot(host, true)?;
                 let cid = rendered.play.as_ref()?.client_ids[slot];
                 self.instances[idx].peers.push(Peer::rejoin(cid, link, identity));
@@ -642,7 +738,7 @@ mod imp {
                 let Some(idx) = self.instance(id) else { continue };
                 let solo_local = self.instances[idx].solo_local;
                 let mut peers = std::mem::take(&mut self.instances[idx].peers);
-                if id == self.rendered_id {
+                if self.is_rendered(idx) {
                     rendered.pre_capture_focused_client_input(ctx);
                     if solo_local {
                         let step = rendered.play_step(dt);
@@ -1112,6 +1208,10 @@ mod imp {
         icon_tried: bool,
         guest_local_return: u64,
         started: Instant,
+        /// Leave was chosen in a locally-hosted/offline session: keep
+        /// ticking while the session closes gracefully (BindToClose),
+        /// then unload to the menu. Guests leave at once (disconnect).
+        leaving: bool,
     }
 
     impl StandaloneApp {
@@ -1143,11 +1243,19 @@ mod imp {
                 icon_tried: false,
                 guest_local_return: 0,
                 started: Instant::now(),
+                leaving: false,
             }
         }
 
         pub fn is_server_template(&self) -> bool {
             self.rt.template == TemplateKind::Server
+        }
+
+        /// In a game session (or joining/leaving one), as opposed to
+        /// the main menu / Connect / Config screens. The shell keeps
+        /// the OS cursor hidden while this is true (player_app.rs).
+        pub fn in_game(&self) -> bool {
+            self.screen == Screen::InGame
         }
 
         pub fn window_title(&self) -> String {
@@ -1197,6 +1305,7 @@ mod imp {
             rustudio_engine::play_teleport::set_arrival(None);
             self.kind = Kind::None;
             self.loading = None;
+            self.leaving = false;
             self.screen = Screen::Menu;
             self.reset_doc(game, self.rt.main_place_id);
         }
@@ -1317,7 +1426,12 @@ mod imp {
         }
 
         fn leave_requested(game: &Game) -> bool {
-            game.play.as_ref().is_some_and(|s| s.game.leave_request)
+            // Native menu Leave (leave_request, any slot) AND the
+            // CoreScripts LeaveGame path (game:Shutdown() ->
+            // shutdown_requested). Checking only the active slot's
+            // leave_request missed the latter: play_tick stopped the
+            // session and the edit document stayed on screen.
+            game.leave_or_shutdown_requested()
         }
 
         /// One frame: menu, or the running session + viewport.
@@ -1362,16 +1476,49 @@ mod imp {
             dt: f32,
             shift: bool,
         ) {
-            match self.kind {
-                Kind::Offline => {
-                    if Self::leave_requested(game) {
+            // Leave, chosen in the in-game menu last frame. A guest
+            // disconnects and unloads at once (the server's BindToClose
+            // is the server's business, not the leaving client's). A
+            // locally hosted/offline session closes gracefully: keep
+            // ticking below while play_tick runs the close (clients
+            // leave, server BindToClose callbacks run to their deadline),
+            // then unload to the main menu once the session has ended —
+            // never leave the stopped session's edit document on screen.
+            if self.leaving {
+                if !game.is_playing() {
+                    self.to_menu(game, host);
+                    return;
+                }
+            } else if Self::leave_requested(game) {
+                match self.kind {
+                    Kind::Guest | Kind::GuestLocal => {
+                        eprintln!("Leaving the server");
                         self.to_menu(game, host);
                         return;
                     }
+                    Kind::Offline | Kind::Host => {
+                        self.leaving = true;
+                        self.loading = Some("Leaving".into());
+                    }
+                    Kind::None => {}
+                }
+            } else if self.kind != Kind::None
+                && !game.is_playing()
+                && self.loading.is_none()
+            {
+                // The session ended under us (shutdown/leave step, a
+                // script's game:Shutdown()): unload to the menu instead
+                // of showing the stopped playtest's document. (A guest
+                // still joining/teleporting has `loading` set.)
+                self.to_menu(game, host);
+                return;
+            }
+            match self.kind {
+                Kind::Offline => {
                     let step = game.play_step(dt);
                     game.pre_capture_focused_client_input(ctx);
                     game.play_tick(ctx, step, host, true, shift);
-                    if game.poll_teleport() {
+                    if !self.leaving && game.poll_teleport() {
                         self.loading = Some("Teleporting".into());
                         game.stop_play(host);
                         game.start_play(RunMode::Play, host, false, None);
@@ -1379,20 +1526,12 @@ mod imp {
                     }
                 }
                 Kind::Host => {
-                    if Self::leave_requested(game) {
-                        self.to_menu(game, host);
-                        return;
-                    }
                     if let Some(manager) = self.manager.as_mut() {
                         manager.tick(&self.rt, game, host, ctx, dt, shift);
                     }
                     game.drain_play_clients_for_render(None);
                 }
                 Kind::Guest => {
-                    if Self::leave_requested(game) {
-                        self.to_menu(game, host);
-                        return;
-                    }
                     // Forward client-side teleports to the host.
                     if let Some(req) = rustudio_engine::play_teleport::peek_request() {
                         rustudio_engine::play_teleport::take_request();
@@ -1430,10 +1569,6 @@ mod imp {
                     game.drain_play_clients_for_render(None);
                 }
                 Kind::GuestLocal => {
-                    if Self::leave_requested(game) {
-                        self.to_menu(game, host);
-                        return;
-                    }
                     // Teleport back to the hosted place: rejoin over the
                     // still-open connection instead of loading locally.
                     if let Some(req) = rustudio_engine::play_teleport::peek_request() {
@@ -1474,6 +1609,10 @@ mod imp {
                 Kind::None => {
                     self.screen = Screen::Menu;
                 }
+            }
+            // The graceful close finished during this tick.
+            if self.leaving && !game.is_playing() {
+                self.to_menu(game, host);
             }
         }
 
@@ -1787,6 +1926,11 @@ mod imp {
             };
             println!("Starting {} server on port {} (UDP)", rt.game_name, listener.addr().port());
             println!("Place {} (GameId {}), teleport mode: MultiInstance", rt.main_place_id, rt.game_id);
+            println!(
+                "Players join from the client standalone: Connect, this machine's IP, port {}",
+                listener.addr().port()
+            );
+            println!("Type a server Luau line to run it, or quit to shut down (BindToClose runs).");
             let _ = std::io::stdout().flush();
             let mut manager = HostManager {
                 listener,
@@ -1823,6 +1967,9 @@ mod imp {
             let mut dummy = Game::new(None);
             let mut log_seen: HashMap<u64, usize> = HashMap::new();
             let mut last = Instant::now();
+            // `quit` begins a graceful close (BindToClose); the loop
+            // keeps ticking until every instance has finished closing.
+            let mut closing_since: Option<Instant> = None;
             loop {
                 let frame_start = Instant::now();
                 let dt = frame_start.duration_since(last).as_secs_f32().clamp(0.001, 0.1);
@@ -1838,12 +1985,20 @@ mod imp {
                     }
                 }
                 let _ = std::io::stdout().flush();
-                let mut quit = false;
                 while let Ok(line) = cmd_rx.try_recv() {
                     let line = line.trim().to_string();
                     if line == "quit" || line == "stop" {
-                        quit = true;
-                    } else if !line.is_empty() {
+                        if closing_since.is_none() {
+                            closing_since = Some(Instant::now());
+                            println!("Shutting down {} server (BindToClose running)", rt.game_name);
+                            let _ = std::io::stdout().flush();
+                            for inst in manager.instances.iter_mut() {
+                                if let Some(game) = inst.game.as_mut() {
+                                    game.request_stop(&mut host);
+                                }
+                            }
+                        }
+                    } else if !line.is_empty() && closing_since.is_none() {
                         if let Some(inst) = manager
                             .instances
                             .iter_mut()
@@ -1857,20 +2012,28 @@ mod imp {
                         }
                     }
                 }
-                if quit {
-                    break;
+                if let Some(since) = closing_since {
+                    let all_closed = manager.instances.iter().all(|inst| {
+                        inst.game
+                            .as_ref()
+                            .is_none_or(|game| !game.is_playing() || game.close_finished())
+                    });
+                    // BindToClose gets its own 30 s deadline inside the
+                    // session; this is only a hard cap around it.
+                    if all_closed || since.elapsed() >= Duration::from_secs(35) {
+                        break;
+                    }
                 }
                 let elapsed = frame_start.elapsed();
                 if elapsed < Duration::from_millis(16) {
                     std::thread::sleep(Duration::from_millis(16) - elapsed);
                 }
             }
-            println!("Shutting down {} server", rt.game_name);
             manager.shutdown(&mut dummy, &mut host);
+            println!("{} server stopped", rt.game_name);
             0
         }
     }
-}
 
 #[cfg(test)]
     mod tests {
@@ -1890,7 +2053,6 @@ mod imp {
                 teleport_mode: TeleportMode::MultiInstance,
                 places: vec![(7, "7.rbxl".into(), Vec::new())],
                 exe_dir: PathBuf::from("."),
-                cache_dir: PathBuf::from("."),
                 config: Mutex::new(cfg),
                 icon_bytes: None,
                 cli_port: None,
@@ -1903,6 +2065,18 @@ mod imp {
             assert_eq!(sanitize("../evil"), None);
             assert_eq!(sanitize("a/../../evil"), None);
             assert_eq!(sanitize(""), None);
+        }
+
+        #[test]
+        fn bundled_asset_id_parsing() {
+            assert_eq!(bundled_asset_id("999"), Some(999));
+            assert_eq!(bundled_asset_id("999.png"), Some(999));
+            assert_eq!(bundled_asset_id("999.anim.rbxm"), Some(999));
+            assert_eq!(bundled_asset_id("icon.png"), None);
+            assert_eq!(bundled_asset_id("sub/999"), None);
+            assert_eq!(bundled_asset_id(""), None);
+            // Disk store priority: bare id beats .png.
+            assert!(bundled_asset_priority("999") < bundled_asset_priority("999.png"));
         }
 
         #[test]
@@ -1933,6 +2107,7 @@ mod imp {
             );
         }
     }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use imp::*;

@@ -5421,7 +5421,11 @@ impl Game {
             s.game.input.slots.extend(slots);
             s.game.input.slot_moves.extend(slot_moves);
             s.game.input.drop_tool |= drop_tool;
-            if s.game.clickable && !menu && !over_gui && !studio {
+            // A custom MouseIcon is drawn by the engine with the OS
+            // cursor hidden; setting PointingHand here (after that draw
+            // set CursorIcon::None) brought the real cursor back beside
+            // the in-game one on every clickable hover.
+            if s.game.clickable && !menu && !over_gui && !studio && s.cursor_image.is_none() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }

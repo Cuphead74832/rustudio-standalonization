@@ -254,6 +254,11 @@ impl Link {
         self.channels.connection.rtt()
     }
 
+    /// The peer's UDP address, for join/leave log lines.
+    pub(crate) fn remote_addr(&self) -> SocketAddr {
+        self.channels.connection.remote_address()
+    }
+
     /// Connect to a playtest [`Listener`] at `addr`, pinning its certificate and presenting
     /// the bearer admission key from `invite`.
     pub fn connect(addr: SocketAddr, invite: &str) -> Result<Self, String> {
@@ -270,7 +275,7 @@ impl Link {
     /// game-derived bearer key is presented inside the encrypted
     /// connection, and TLS 1.3 signature verification still applies.
     pub fn connect_standalone(addr: SocketAddr, bearer_key: [u8; BEARER_KEY_LEN]) -> Result<Self, String> {
-        Self::connect_with_key(AUTH_MAGIC, addr, None, bearer_key, DEFAULT_CONNECT_TIMEOUT)
+        Self::connect_with_key(AUTH_MAGIC, addr, None, bearer_key, DEFAULT_CONNECT_TIMEOUT, true)
     }
 
     fn connect_speaking(
@@ -280,7 +285,7 @@ impl Link {
         timeout: Duration,
     ) -> Result<Self, String> {
         let (expected_pin, bearer_key) = parse_invite(invite)?;
-        Self::connect_with_key(magic, addr, Some(expected_pin), bearer_key, timeout)
+        Self::connect_with_key(magic, addr, Some(expected_pin), bearer_key, timeout, false)
     }
 
     fn connect_with_key(
@@ -289,6 +294,7 @@ impl Link {
         expected_pin: Option<[u8; CERT_PIN_LEN]>,
         bearer_key: [u8; BEARER_KEY_LEN],
         timeout: Duration,
+        standalone: bool,
     ) -> Result<Self, String> {
         let client_config = build_client_config(expected_pin)?;
 
@@ -314,6 +320,7 @@ impl Link {
                 timeout,
                 active_writers,
                 writers_done,
+                standalone,
             )
             .await;
             let _ = done_tx.send(res);
@@ -818,11 +825,22 @@ async fn server_admit_stream<'a>(
         .map_err(|_| CLOSE_AUTH_FAILED)?;
 
     let (magic, key) = auth_buf.split_at(AUTH_MAGIC.len());
-    if !ct_eq(key, expected_key) {
-        return Err(CLOSE_AUTH_FAILED);
-    }
     if magic != AUTH_MAGIC {
+        eprintln!(
+            "Play server: turned away {} (different Rustudio version)",
+            conn.remote_address()
+        );
         return Err(CLOSE_WRONG_VERSION);
+    }
+    if !ct_eq(key, expected_key) {
+        // No key material in the log; for a standalone this almost
+        // always means the client and server are exports of different
+        // games (the join key derives from game name/creator/GameId).
+        eprintln!(
+            "Play server: turned away {} (join key mismatch: not the same game export)",
+            conn.remote_address()
+        );
+        return Err(CLOSE_AUTH_FAILED);
     }
 
     // Reserve an accept-queue slot BEFORE sending AUTH_OK so we never confirm admission
@@ -842,7 +860,7 @@ async fn server_admit_stream<'a>(
 /// certificate, and the key came in the same invite, so a host that rejects
 /// the guest without a reason (older ones never give one) is most likely of
 /// another version.
-async fn rejection(conn: &quinn::Connection) -> String {
+async fn rejection(conn: &quinn::Connection, standalone: bool) -> String {
     let code = match conn.closed().await {
         quinn::ConnectionError::ApplicationClosed(close) => close.error_code.into_inner(),
         e => return format!("connection lost while joining: {e}"),
@@ -850,6 +868,11 @@ async fn rejection(conn: &quinn::Connection) -> String {
     const SAME_VERSION: &str = "use the same version of Rustudio on both computers";
     match u32::try_from(code) {
         Ok(CLOSE_WRONG_VERSION) => format!("the host runs a different version of Rustudio: {SAME_VERSION}"),
+        Ok(CLOSE_AUTH_FAILED) if standalone => {
+            "the server turned this player away: the client and server must be exports of \
+             the same game (same game name, creator and GameId), made with the same Rustudio version"
+                .into()
+        }
         Ok(CLOSE_AUTH_FAILED) => {
             format!("the host turned this player away, probably because it runs a different version: {SAME_VERSION}")
         }
@@ -869,6 +892,7 @@ async fn client_handshake(
     timeout: Duration,
     active_writers: Arc<AtomicUsize>,
     writers_done: Arc<Notify>,
+    standalone: bool,
 ) -> Result<LinkChannels, String> {
     let connecting = endpoint
         .connect_with(client_config, addr, SERVER_SNI)
@@ -897,7 +921,7 @@ async fn client_handshake(
 
         let mut ack = [0u8; AUTH_OK.len()];
         if read_exact_stream(&mut recv_stream, &mut ack).await.is_err() {
-            return Err(rejection(&conn).await);
+            return Err(rejection(&conn, standalone).await);
         }
 
         if !ct_eq(&ack, &AUTH_OK) {

@@ -58,9 +58,23 @@ fn days_of(iso: &str) -> Option<i64> {
     Some(era * 146097 + doe - 719468)
 }
 
+/// Standalone games never resolve identity against Roblox (see
+/// `crate::standalone::blocks_identity_lookup`): every job in this
+/// module is a user/groups/friends/name lookup, so in standalone mode
+/// it fails offline at once and `job` is dropped unrun — no request,
+/// no session wait. Callers answer from the established local players
+/// first (players_chat.luau) or surface this as the lookup failure.
+fn standalone_blocked() -> Option<Poll> {
+    crate::standalone::blocks_identity_lookup()
+        .then(|| Poll::Failed("Unknown user".to_string()))
+}
+
 /// Starts `job` once per `key` (answers are kept for the process, as
 /// Studio caches them) and reports where it is.
 pub fn poll(key: &str, job: Job) -> Poll {
+    if let Some(blocked) = standalone_blocked() {
+        return blocked;
+    }
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
     match map.get(key) {
@@ -110,6 +124,9 @@ pub fn poll(key: &str, job: Job) -> Poll {
 /// Like [`poll`], for public Roblox APIs (`users.roblox.com`) that work both
 /// signed-in and anonymously (avoids a 20s wait + HTTP 401 when signed out).
 pub fn poll_public(key: &str, job: PublicJob) -> Poll {
+    if let Some(blocked) = standalone_blocked() {
+        return blocked;
+    }
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
     match map.get(key) {
@@ -700,6 +717,34 @@ pub fn identity(uid: i64) -> Job {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn standalone_name_lookup_never_runs_the_job() {
+        // Standalone (core offline folder set, as the player sets it):
+        // name/id/identity polls fail at once and the network job is
+        // dropped unrun, so no real Roblox name can be resolved.
+        let prev = rustudio_core::assets::standalone_offline_dir();
+        rustudio_core::assets::set_standalone_offline(Some(std::env::temp_dir()));
+        let by_id = super::super::poll_public(
+            "name:1",
+            Box::new(|_| panic!("standalone name lookup must not run its job")),
+        );
+        let by_name = super::super::poll_public(
+            "id:builderman",
+            Box::new(|_| panic!("standalone id lookup must not run its job")),
+        );
+        let identity = super::super::poll(
+            "identity:1",
+            Box::new(|_| panic!("standalone identity lookup must not run its job")),
+        );
+        rustudio_core::assets::set_standalone_offline(prev);
+        for poll in [by_id, by_name, identity] {
+            match poll {
+                super::super::Poll::Failed(e) => assert_eq!(e, "Unknown user"),
+                _ => panic!("standalone lookup must fail offline"),
+            }
+        }
+    }
+
     #[test]
     fn civil_days() {
         assert_eq!(super::days_of("1970-01-01T00:00:00Z"), Some(0));

@@ -23,7 +23,7 @@ pub use asset_server::{
 pub use export::{export_standalone, ExportReport, ExportRequest};
 pub use payload::{
     append_payload_to_exe, pack_payload, read_payload_from_current_exe, read_payload_from_exe,
-    unpack_payload,
+    unpatched_key_slot, unpack_payload, PayloadKey,
 };
 pub use place::transform_place_scripts;
 pub use project::{
@@ -110,9 +110,10 @@ pub struct ExportProfile {
     pub embed_places: bool,
     /// Pre-compile every script in every place to Luau bytecode.
     pub bytecode_scripts: bool,
-    /// Encrypt/obfuscate the payload. The key ships inside the exe, so
-    /// this is obfuscation that makes extraction hard, not protection
-    /// against someone determined (see `payload` module docs).
+    /// Encrypt/obfuscate the payload with a per-session key patched
+    /// into the exe in split form. The key material ships inside the
+    /// exe, so this is obfuscation that makes extraction hard, not
+    /// protection against someone determined (see `payload` docs).
     pub obfuscate: bool,
     pub teleport_mode: TeleportMode,
     pub icon_path: Option<PathBuf>,
@@ -248,43 +249,75 @@ mod tests {
 
     #[test]
     fn payload_roundtrip_plain_and_obfuscated() {
-        for obfuscate in [false, true] {
-            let payload = sample_payload(obfuscate);
-            let packed = pack_payload(&payload).unwrap();
-            assert_eq!(unpack_payload(&packed).unwrap(), payload);
-            // Tampering with the body breaks the integrity tag.
-            let mut tampered = packed.clone();
-            let mid = tampered.len() / 2;
-            tampered[mid] ^= 0xff;
-            assert!(unpack_payload(&tampered).is_err());
-        }
-        // Obfuscated payloads do not contain the plaintext game name.
-        let packed = pack_payload(&sample_payload(true)).unwrap();
+        // Plain payloads roundtrip as a bare frame.
+        let payload = sample_payload(false);
+        let packed = pack_payload(&payload, None).unwrap();
+        assert_eq!(unpack_payload(&packed).unwrap(), payload);
+        let mut tampered = packed.clone();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 0xff;
+        assert!(unpack_payload(&tampered).is_err());
+
+        // Obfuscated payloads need the session key, and the bare frame
+        // alone cannot be opened: the key lives in the exe's key slot.
+        let payload = sample_payload(true);
+        assert!(pack_payload(&payload, None).is_err());
+        let key = PayloadKey::from_bytes([7u8; 32]);
+        let packed = pack_payload(&payload, Some(&key)).unwrap();
+        assert!(unpack_payload(&packed).is_err());
         assert!(!packed.windows(6).any(|w| w == b"Sample"));
+        // The same payload under a different session key is different
+        // ciphertext, and neither frame contains the key itself.
+        let other = PayloadKey::from_bytes([9u8; 32]);
+        let packed_other = pack_payload(&payload, Some(&other)).unwrap();
+        assert_ne!(packed, packed_other);
+        assert!(!packed.windows(32).any(|w| w == [7u8; 32]));
     }
 
     #[test]
     fn append_and_read_payload_from_exe() {
         let dir = temp_dir("append");
         let template = dir.join("template.bin");
-        std::fs::write(&template, b"FAKE-EXE-BYTES").unwrap();
+        // A real template carries the (unpatched) key slot in its bytes.
+        let mut template_bytes = b"FAKE-EXE-BYTES".to_vec();
+        template_bytes.extend_from_slice(&unpatched_key_slot());
+        std::fs::write(&template, &template_bytes).unwrap();
         assert_eq!(read_payload_from_exe(&template).unwrap(), None);
 
         let out = dir.join("game.bin");
         let payload = sample_payload(true);
-        append_payload_to_exe(&template, &out, &payload).unwrap();
-        assert_eq!(read_payload_from_exe(&out).unwrap(), Some(payload));
-        // unpack_payload also accepts the whole exe.
+        let key = PayloadKey::from_bytes([7u8; 32]);
+        append_payload_to_exe(&template, &out, &payload, Some(&key)).unwrap();
+        assert_eq!(read_payload_from_exe(&out).unwrap(), Some(payload.clone()));
+        // unpack_payload also accepts the whole exe, recovering the
+        // session key from the patched slot; the key itself is not in
+        // the file in plain form.
         let exe_bytes = std::fs::read(&out).unwrap();
         assert!(exe_bytes.starts_with(b"FAKE-EXE-BYTES"));
+        assert!(!exe_bytes.windows(32).any(|w| w == [7u8; 32]));
         assert_eq!(unpack_payload(&exe_bytes).unwrap().manifest.main_place_id, 123);
 
+        // A second export under a different session key produces a
+        // different exe (patched shares and ciphertext) that still opens.
+        let out_other = dir.join("game-other.bin");
+        let other_key = PayloadKey::from_bytes([9u8; 32]);
+        append_payload_to_exe(&template, &out_other, &payload, Some(&other_key)).unwrap();
+        assert_ne!(std::fs::read(&out_other).unwrap(), exe_bytes);
+        assert_eq!(read_payload_from_exe(&out_other).unwrap(), Some(payload));
+
+        // A template without a key slot cannot take an obfuscated
+        // payload (old template), but a plain one still appends.
+        let bare = dir.join("bare.bin");
+        std::fs::write(&bare, b"FAKE-EXE-BYTES").unwrap();
+        assert!(append_payload_to_exe(&bare, &out, &sample_payload(true), Some(&key)).is_err());
+        append_payload_to_exe(&bare, &out, &sample_payload(false), None).unwrap();
+
         // Re-appending over an exe that already carries a payload replaces
-        // it instead of stacking a second frame.
+        // it (and re-patches the slot) instead of stacking a second frame.
         let out2 = dir.join("game2.bin");
-        let mut payload2 = sample_payload(false);
+        let mut payload2 = sample_payload(true);
         payload2.manifest.profile.game_name = "Other".to_string();
-        append_payload_to_exe(&out, &out2, &payload2).unwrap();
+        append_payload_to_exe(&out_other, &out2, &payload2, Some(&key)).unwrap();
         assert_eq!(read_payload_from_exe(&out2).unwrap(), Some(payload2));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -371,7 +404,9 @@ mod tests {
         std::fs::write(contents.join("place-7.json"), b"{}").unwrap();
 
         let template = dir.join("template.bin");
-        std::fs::write(&template, b"FAKE-EXE").unwrap();
+        let mut template_bytes = b"FAKE-EXE".to_vec();
+        template_bytes.extend_from_slice(&unpatched_key_slot());
+        std::fs::write(&template, &template_bytes).unwrap();
 
         // Folder export: contents/ + contents/gameasseting/ beside the exe.
         let out_dir = dir.join("out-folder");
@@ -388,6 +423,7 @@ mod tests {
             output_dir: out_dir.clone(),
             contents_dir: Some(contents.clone()),
             extra_asset_dirs: Vec::new(),
+            session_key: Some(PayloadKey::from_bytes([3u8; 32])),
         })
         .unwrap();
         assert_eq!(report.exe_path, out_dir.join("My Game.exe"));
@@ -420,6 +456,7 @@ mod tests {
             output_dir: out_single.clone(),
             contents_dir: Some(contents.clone()),
             extra_asset_dirs: Vec::new(),
+            session_key: Some(PayloadKey::from_bytes([3u8; 32])),
         })
         .unwrap();
         assert_eq!(report.exe_path, out_single.join("My Game"));
@@ -447,6 +484,7 @@ mod tests {
             output_dir: out_places.clone(),
             contents_dir: None,
             extra_asset_dirs: Vec::new(),
+            session_key: Some(PayloadKey::from_bytes([3u8; 32])),
         })
         .unwrap();
         let payload = read_payload_from_exe(&report.exe_path).unwrap().unwrap();

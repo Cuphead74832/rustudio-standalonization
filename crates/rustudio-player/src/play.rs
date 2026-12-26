@@ -2183,6 +2183,17 @@ impl Game {
         self.play.is_some()
     }
 
+    /// The in-game menu's Leave (native menu: `leave_request` on some
+    /// client slot) or `game:Shutdown()` (CoreScripts' LeaveGame:
+    /// `shutdown_requested` on a client/server world). The standalone
+    /// shell watches this to unload to its main menu; checking only the
+    /// active slot's `leave_request` missed the CoreScripts path, so
+    /// `play_tick`'s leave step stopped the session and left the edit
+    /// document on screen instead.
+    pub(crate) fn leave_or_shutdown_requested(&self) -> bool {
+        self.play.as_ref().is_some_and(|s| s.any_shutdown_requested())
+    }
+
     /// Runs a full Luau garbage collection pass + orphan DOM sweep on any active
     /// Play VMs to reclaim transient script allocations and destroyed zone parts
     /// under iOS/mobile memory pressure. Must be called outside a play tick

@@ -4,7 +4,10 @@
 use crate::payload::append_payload_to_exe;
 use crate::place::transform_place_scripts;
 use crate::project::{offline_project_assets_dir, scan_offline_project};
-use crate::{ExportProfile, Payload, PlaceEntry, StandaloneManifest, TargetPlatform};
+use crate::{
+    ExportProfile, Payload, PayloadKey, PlaceEntry, StandaloneManifest, TargetPlatform,
+    TemplateKind,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -27,6 +30,11 @@ pub struct ExportRequest {
     /// Extra folders whose files are packed as game assets, after the
     /// project's own `assets/` (which wins name clashes).
     pub extra_asset_dirs: Vec<PathBuf>,
+    /// The export session's payload key: the studio generates one fresh
+    /// random key per studio start and passes it for every export in
+    /// that session; the CLI generates one per invocation. `None` with
+    /// obfuscation on generates a fresh key for this export alone.
+    pub session_key: Option<PayloadKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +172,9 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// - `<output>/contents/...` plus `<output>/contents/gameasseting/<asset>`
 ///   in a folder export; nothing in single-file mode.
 /// - `<output>/places/<PlaceId>.rbxl` when places are not embedded.
+///   That is exposed `.rbxl` on disk by explicit opt-out
+///   (`embed_places` off): the runtime reads them from `places/` beside
+///   the exe. Embedded places are never written to disk at runtime.
 /// - `<output>/export-manifest.json`: the manifest, for inspection
 ///   (folder exports only; single-file writes just the exe).
 ///
@@ -380,11 +391,31 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
         }
     }
     let template_for_payload = icon_template.as_deref().unwrap_or(&req.template_path);
-    let append_result = append_payload_to_exe(template_for_payload, &exe_path, &payload);
+    let session_key = match (&req.session_key, profile.obfuscate) {
+        (Some(key), _) => Some(key.clone()),
+        (None, true) => Some(PayloadKey::generate()),
+        (None, false) => None,
+    };
+    let append_result =
+        append_payload_to_exe(template_for_payload, &exe_path, &payload, session_key.as_ref());
     if let Some(path) = &icon_template {
         let _ = std::fs::remove_file(path);
     }
     append_result?;
+    // Windows Server standalone: the player template is a GUI-subsystem
+    // exe, so a server export opened no terminal and ran invisibly in
+    // the background. Patch the PE subsystem to CUI (console) so
+    // Windows gives it a console window (or the launching terminal)
+    // with visible logs and stdin commands. Client exports keep GUI.
+    // Header-only: the icon resource and appended payload are untouched.
+    if profile.platform == TargetPlatform::Windows && profile.template == TemplateKind::Server {
+        if let Err(e) = patch_pe_subsystem_console(&exe_path) {
+            warnings.push(format!(
+                "could not set the server exe to console subsystem ({e}); \
+                 it will allocate a console at startup instead"
+            ));
+        }
+    }
     // Runtime DLLs shipped beside the template (mingw libstdc++ etc.)
     // travel with the exported game — except single-file, which must
     // stay one file (current templates link statically and need none).
@@ -445,4 +476,87 @@ fn embed_windows_icon(template: &Path, icon: &Path, out_dir: &Path) -> Result<Pa
         .write_file(tmp.to_str().ok_or("output path is not UTF-8")?)
         .map_err(|e| format!("writing icon template: {e}"))?;
     Ok(tmp)
+}
+
+/// Sets a PE exe's subsystem to `IMAGE_SUBSYSTEM_WINDOWS_CUI` (3, console)
+/// in place. Only the two subsystem bytes in the optional header change.
+fn patch_pe_subsystem_console(exe: &Path) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(exe)
+        .map_err(|e| format!("opening {}: {e}", exe.display()))?;
+    let mut dos = [0u8; 0x40];
+    file.read_exact(&mut dos)
+        .map_err(|e| format!("reading DOS header: {e}"))?;
+    if &dos[0..2] != b"MZ" {
+        return Err("not a PE executable (no MZ header)".into());
+    }
+    let pe_offset = u32::from_le_bytes(dos[0x3c..0x40].try_into().unwrap()) as u64;
+    // PE signature (4) + COFF header (20) + optional header: the
+    // subsystem u16 sits 68 bytes into the optional header in both
+    // PE32 (0x10b) and PE32+ (0x20b).
+    let mut header = [0u8; 24 + 70];
+    file.seek(SeekFrom::Start(pe_offset))
+        .map_err(|e| format!("seeking to PE header: {e}"))?;
+    file.read_exact(&mut header)
+        .map_err(|e| format!("reading PE header: {e}"))?;
+    if &header[0..4] != b"PE\0\0" {
+        return Err("not a PE executable (no PE signature)".into());
+    }
+    let optional_magic = u16::from_le_bytes(header[24..26].try_into().unwrap());
+    if optional_magic != 0x10b && optional_magic != 0x20b {
+        return Err(format!("unknown PE optional header magic {optional_magic:#x}"));
+    }
+    file.seek(SeekFrom::Start(pe_offset + 24 + 68))
+        .map_err(|e| format!("seeking to subsystem field: {e}"))?;
+    file.write_all(&3u16.to_le_bytes())
+        .map_err(|e| format!("writing subsystem field: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod subsystem_tests {
+    use super::*;
+
+    fn fake_pe(subsystem: u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x80 + 24 + 70];
+        bytes[0..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        bytes[0x80 + 24..0x80 + 26].copy_from_slice(&0x20bu16.to_le_bytes());
+        bytes[0x80 + 24 + 68..0x80 + 24 + 70].copy_from_slice(&subsystem.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn patches_gui_subsystem_to_console() {
+        let dir = std::env::temp_dir().join(format!("rustudio-subsystem-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("server.exe");
+        std::fs::write(&exe, fake_pe(2)).unwrap();
+        patch_pe_subsystem_console(&exe).unwrap();
+        let bytes = std::fs::read(&exe).unwrap();
+        assert_eq!(
+            u16::from_le_bytes(bytes[0x80 + 24 + 68..0x80 + 24 + 70].try_into().unwrap()),
+            3,
+            "subsystem must become CUI (console)"
+        );
+        // Everything else is untouched.
+        let mut expected = fake_pe(2);
+        expected[0x80 + 24 + 68] = 3;
+        assert_eq!(bytes, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_non_pe() {
+        let dir = std::env::temp_dir().join(format!("rustudio-subsystem-test-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("not-pe.exe");
+        std::fs::write(&exe, vec![0u8; 256]).unwrap();
+        assert!(patch_pe_subsystem_console(&exe).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

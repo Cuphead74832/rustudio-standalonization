@@ -40,6 +40,9 @@ struct PlayerApp {
     profiler: Option<rustudio_profiler_ui::ProfilerWindow>,
     /// Standalone (exported game) runtime, when the exe carries a payload.
     standalone: Option<Box<crate::standalone::StandaloneApp>>,
+    /// Standalone shell hid the OS cursor (in game): tracked so it is
+    /// shown again exactly once on menu/config/unfocus/leave.
+    standalone_cursor_hidden: bool,
 }
 
 impl PlayerApp {
@@ -112,11 +115,15 @@ impl PlayerApp {
             && std::env::var_os("RUSTUDIO_NO_LAYOUT").is_none();
         game.show_core_gui = run.show_core_gui;
         game.allow_multi_window = false;
-        Self { game, host: PlayerHost::default(), run, multi_clients, network, last_frame: Instant::now(), last_work_ms: 0.0, applied_theme_rev: theme::rev(), profiler: None, standalone }
+        Self { game, host: PlayerHost::default(), run, multi_clients, network, last_frame: Instant::now(), last_work_ms: 0.0, applied_theme_rev: theme::rev(), profiler: None, standalone, standalone_cursor_hidden: false }
     }
 
-    /// Standalone frame: menu or session, no studio panels, no profiler,
-    /// no harness. Leaving a game returns to the menu (standalone.rs).
+    /// Standalone frame: menu or session, no studio panels, no profiler.
+    /// Leaving a game returns to the menu (standalone.rs). The harness
+    /// options a scripted run passes (--seconds/--screenshot/--log/
+    /// --result, timed clicks/keys) are honoured so an exported client
+    /// can be driven and checked headlessly; a plain launch passes none
+    /// and never finishes a "run".
     fn frame_standalone(&mut self, ui: &mut egui::Ui) {
         rustudio_core::sim_clock::advance();
         let ctx = ui.ctx().clone();
@@ -133,10 +140,92 @@ impl PlayerApp {
         let shift = self.run.input.shift;
         let mut standalone = self.standalone.take().expect("standalone");
         standalone.frame(&mut self.game, &mut self.host, ui, dt, shift);
+        let in_game = standalone.in_game();
         self.standalone = Some(standalone);
+        self.standalone_cursor(&ctx, in_game);
         self.game.scene.sync(&mut self.game.doc);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, self.game.viewport_rect);
+        self.run.end_value = self.host.end_value.take().or(self.run.end_value.take());
+        if self.game.is_playing() {
+            self.run.play_started.get_or_insert_with(rustudio_core::sim_clock::now);
+        }
+        if self.run.end_after.is_some()
+            || self.run.screenshot.is_some()
+            || self.run.result.is_some()
+            || self.run.end_value.is_some()
+        {
+            let reason = self
+                .run
+                .tick_before_shot(&mut self.game, self.last_work_ms)
+                .or_else(|| self.run.tick_shots(&self.game, &ctx, |_, _, _| {}));
+            if let Some(reason) = reason {
+                self.run.finish_run(&self.game, &ctx, reason, []);
+            }
+        }
+        self.last_work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         ctx.request_repaint();
+    }
+
+    /// Standalone cursor: while in game the engine mouse is the only
+    /// mouse. Icon/status changes inside the viewport (hovering
+    /// something clickable sets egui's PointingHand, a custom MouseIcon
+    /// draws the engine icon and sets CursorIcon::None) used to make
+    /// the real OS cursor suddenly reappear beside the in-game one.
+    /// So after the frame, in game + focused + no in-game menu open,
+    /// force the OS cursor hidden every frame (last writer wins over
+    /// any PointingHand set during the frame), and paint a plain arrow
+    /// when the engine drew no icon of its own. The OS cursor comes
+    /// back in the main menu / Connect / Config, when the in-game menu
+    /// frees it, and on window unfocus.
+    fn standalone_cursor(&mut self, ctx: &egui::Context, in_game: bool) {
+        let focused = ctx.input(|i| i.focused);
+        let hide = in_game && focused && !self.game.any_menu_open() && !self.game.touch_mode();
+        if hide {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+            if !self.standalone_cursor_hidden {
+                self.standalone_cursor_hidden = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
+            }
+            // Engine-drawn icon cases need no fallback: a custom
+            // MouseIcon is drawn by the viewport, LockCenter draws its
+            // icon in the middle, MouseIconEnabled=false draws none on
+            // purpose. Only the plain default mouse needs an arrow.
+            let engine_draws = self.game.lock_center_held()
+                || self.game.play.as_ref().is_none_or(|s| {
+                    !s.mouse_icon || s.cursor_image.is_some()
+                });
+            if !engine_draws {
+                if let Some(pos) = ctx
+                    .input(|i| i.pointer.latest_pos())
+                    .filter(|p| self.game.viewport_rect.contains(*p))
+                {
+                    let painter = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new("standalone-mouse"),
+                    ));
+                    let arrow: Vec<egui::Pos2> = [
+                        (0.0, 0.0),
+                        (0.0, 17.0),
+                        (4.5, 13.0),
+                        (7.0, 19.0),
+                        (9.5, 18.0),
+                        (7.0, 12.0),
+                        (12.0, 12.0),
+                    ]
+                    .iter()
+                    .map(|(x, y)| pos + egui::vec2(*x, *y))
+                    .collect();
+                    painter.add(egui::Shape::convex_polygon(
+                        arrow,
+                        egui::Color32::WHITE,
+                        egui::Stroke::new(1.0, egui::Color32::BLACK),
+                    ));
+                }
+            }
+        } else if self.standalone_cursor_hidden {
+            self.standalone_cursor_hidden = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
+        }
     }
 
     fn frame(&mut self, ui: &mut egui::Ui) {
@@ -324,6 +413,101 @@ impl eframe::App for PlayerApp {
         rustudio_core::telemetry::flush();
     }
 }
+
+/// Windows: give a Server standalone a console when it has none (a
+/// GUI-subsystem exe has no std handles: logs vanish, stdin `quit`
+/// can never be typed, and the server looks like a background task).
+/// New exports are patched to the CUI subsystem at export time and
+/// already have a console or a redirection; those are left exactly
+/// as launched (`server.exe > log.txt` keeps its redirect). Only a
+/// process with no usable stdout attaches to its parent's console
+/// (launched from a terminal) or allocates a fresh one (Explorer),
+/// then points stdin/stdout/stderr at it. No-op off Windows.
+#[cfg(windows)]
+fn ensure_server_console(title: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    type Handle = *mut core::ffi::c_void;
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    const ATTACH_PARENT_PROCESS: u32 = -1i32 as u32;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    const OPEN_EXISTING: u32 = 3;
+    extern "system" {
+        fn GetStdHandle(which: u32) -> Handle;
+        fn GetConsoleMode(handle: Handle, mode: *mut u32) -> i32;
+        fn AttachConsole(process_id: u32) -> i32;
+        fn AllocConsole() -> i32;
+        fn SetStdHandle(which: u32, handle: Handle) -> i32;
+        fn SetConsoleTitleW(title: *const u16) -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut core::ffi::c_void,
+            creation: u32,
+            flags: u32,
+            template: Handle,
+        ) -> Handle;
+    }
+    fn wide(text: &str) -> Vec<u16> {
+        OsStr::new(text).encode_wide().chain([0]).collect()
+    }
+    // SAFETY: plain Win32 console calls; handles are checked before use
+    // and intentionally leaked (they must live as long as the process).
+    unsafe {
+        let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+        let mut mode = 0u32;
+        let has_console = !stdout.is_null()
+            && stdout as isize != -1
+            && GetConsoleMode(stdout, &mut mode) != 0;
+        // A redirected stdout (file/pipe) is not a console but is a
+        // deliberate launch choice: keep it, and its stdin with it.
+        let redirected = !stdout.is_null() && stdout as isize != -1 && !has_console;
+        if has_console || redirected {
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 && AllocConsole() == 0 {
+            return;
+        }
+        let conin = wide("CONIN$");
+        let conout = wide("CONOUT$");
+        let input = CreateFileW(
+            conin.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            core::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            core::ptr::null_mut(),
+        );
+        let output = CreateFileW(
+            conout.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_WRITE,
+            core::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            core::ptr::null_mut(),
+        );
+        if !input.is_null() && input as isize != -1 {
+            SetStdHandle(STD_INPUT_HANDLE, input);
+        }
+        if !output.is_null() && output as isize != -1 {
+            SetStdHandle(STD_OUTPUT_HANDLE, output);
+            SetStdHandle(STD_ERROR_HANDLE, output);
+        }
+        let title = wide(&format!("{title} server"));
+        SetConsoleTitleW(title.as_ptr());
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_server_console(_title: &str) {}
 
 pub fn run() -> eframe::Result<()> {
     let argv: Vec<String> = std::env::args().collect();
@@ -604,6 +788,19 @@ pub fn run() -> eframe::Result<()> {
     };
     if standalone.as_ref().is_some_and(|app| app.is_server_template()) {
         {
+            // A Server standalone is a console program: exports patch
+            // the PE subsystem to CUI, but an older/GUI-subsystem exe
+            // (or one launched from Explorer) would run invisibly in
+            // the background with no logs and no stdin. Attach to the
+            // parent console or allocate one before anything prints.
+            // The client template stays GUI with no console.
+            ensure_server_console(
+                standalone
+                    .as_ref()
+                    .map(|app| app.window_title())
+                    .as_deref()
+                    .unwrap_or("Server"),
+            );
             rustudio_core::load_trace::init();
             rustudio_core::crash::install();
             let _ = rustudio_engine::runtime::process_start();

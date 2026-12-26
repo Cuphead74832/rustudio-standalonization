@@ -181,6 +181,13 @@ impl PeerLink {
         }
     }
 
+    pub(crate) fn remote_addr(&self) -> Option<std::net::SocketAddr> {
+        match self {
+            Self::Quic(link) => Some(link.remote_addr()),
+            Self::Local { .. } => None,
+        }
+    }
+
     fn send_welcome_doc(&self, doc: Document, player: Ref, update: Update) -> Result<(), String> {
         match self {
             Self::Local { tx, wake, in_flight, .. } => {
@@ -465,6 +472,10 @@ impl Peer {
 
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    pub(crate) fn remote_addr(&self) -> Option<std::net::SocketAddr> {
+        self.link.remote_addr()
     }
 
     /// A fresh peer over an existing link (standalone teleport: the guest
@@ -1188,7 +1199,13 @@ impl Network {
         bearer_key: [u8; 16],
         identity: (String, String, i64),
     ) -> Result<Self, String> {
-        let link = Link::connect_standalone(addr, bearer_key)?;
+        eprintln!("Connecting to standalone server at {addr} (UDP) as {} (UserId {})", identity.0, identity.2);
+        let link = Link::connect_standalone(addr, bearer_key)
+            .map_err(|e| {
+                eprintln!("Could not connect to standalone server at {addr}: {e}");
+                e
+            })?;
+        eprintln!("Connected to standalone server at {addr}; joining");
         let guest = Guest::new(GuestLink::Quic(link), None);
         guest.link.send(
             ToHost::StandaloneHello {
@@ -1371,6 +1388,7 @@ fn apply_standalone_identities(peers: &mut [Peer], game: &mut Game) {
     if !rustudio_engine::standalone::is_standalone() {
         return;
     }
+    let mut joined_logs: Vec<String> = Vec::new();
     for peer in peers.iter() {
         let Some((username, display_name, user_id)) = &peer.standalone_identity else {
             continue;
@@ -1400,6 +1418,7 @@ fn apply_standalone_identities(peers: &mut [Peer], game: &mut Game) {
             }
             name = format!("{name}_{n}");
         }
+        let joined_name = name.clone();
         if slot < s.client_names.len() {
             s.client_names[slot] = name.clone();
         }
@@ -1414,6 +1433,16 @@ fn apply_standalone_identities(peers: &mut [Peer], game: &mut Game) {
             s.client_user_ids[slot] = *user_id;
         }
         s.join_hold.remove(&peer.id);
+        joined_logs.push(format!(
+            "▶ {} joined the server (UserId {user_id}{})",
+            joined_name,
+            peer.remote_addr()
+                .map(|addr| format!(", from {addr}"))
+                .unwrap_or_default()
+        ));
+    }
+    for line in joined_logs {
+        game.info(line);
     }
 }
 
@@ -2427,6 +2456,8 @@ impl Guest {
                 w.client_joined = true;
             }
         });
+        game.info("Joined the server".to_string());
+        eprintln!("Joined the server (welcome received, in game)");
         Ok(())
     }
 

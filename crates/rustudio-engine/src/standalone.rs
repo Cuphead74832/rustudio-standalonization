@@ -14,6 +14,16 @@
 //!   as in the real client.
 //! - `TeleportService` resolves places against the payload's place list
 //!   instead of Roblox web APIs (`domains::web_social_teleport`).
+//! - Identity is established locally (export profile / config / the
+//!   players already in the game) and never resolved against Roblox:
+//!   name/id lookups, user-info, friends/groups, account identity and
+//!   avatar-by-user-id fetches answer from the local players or fail
+//!   offline, never with a real Roblox name/avatar
+//!   ([`blocks_identity_lookup`]; `domains::players_chat`,
+//!   `domains::players_chat_web`, `domains::avatar_web`,
+//!   `domains::web_social_http`, `domains::services_http`, `avatar`).
+//!   Studio sign-in/token behaviour is untouched: this only applies
+//!   once a standalone payload has entered standalone mode.
 
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -57,6 +67,16 @@ fn config_cell() -> &'static Mutex<Option<StandaloneConfig>> {
 /// Enters standalone mode. Call once, before any Play session starts.
 pub fn set_standalone(cfg: StandaloneConfig) {
     *config_cell().lock().unwrap_or_else(|e| e.into_inner()) = Some(cfg);
+}
+
+/// Whether real-Roblox identity lookups are blocked: standalone mode
+/// (engine flag, or the core asset layer's standalone-offline folder —
+/// the player sets both, either alone means an exported game). When
+/// true, a UserId/name/avatar must come from the established local
+/// identity (profile/config/players in the game) or fail offline;
+/// nothing may ask Roblox who a user is.
+pub fn blocks_identity_lookup() -> bool {
+    is_standalone() || rustudio_core::assets::standalone_offline_dir().is_some()
 }
 
 pub fn is_standalone() -> bool {

@@ -223,6 +223,38 @@ fn player_in_server(lua: &Lua, user: u64) -> bool {
             )
     })
 }
+/// Standalone `UserService:GetUserInfosByUserIdsAsync` answer, in the
+/// raw users-endpoint shape the Luau reads (`{data:[{id,name,
+/// displayName,hasVerifiedBadge}]}`): only players established in this
+/// game, by their local Name/DisplayName. Unknown ids are omitted
+/// (as banned/unknown users are), never resolved against Roblox.
+fn standalone_user_infos(lua: &Lua, ids: &[i64]) -> serde_json::Value {
+    let mut rows = Vec::new();
+    if let Ok(w) = world(lua) {
+        let d = w.d();
+        for &uid in ids {
+            if let Some(player) = d.dom.descendants().find(|i| {
+                i.class.as_str() == "Player"
+                    && matches!(
+                        i.properties.get(&"UserId".into()),
+                        Some(rbx_dom_weak::types::Variant::Int64(id)) if *id == uid
+                    )
+            }) {
+                let display = match player.properties.get(&"DisplayName".into()) {
+                    Some(rbx_dom_weak::types::Variant::String(v)) if !v.is_empty() => v.clone(),
+                    _ => player.name.clone(),
+                };
+                rows.push(serde_json::json!({
+                    "id": uid,
+                    "name": player.name,
+                    "displayName": display,
+                    "hasVerifiedBadge": false,
+                }));
+            }
+        }
+    }
+    serde_json::json!({ "data": rows })
+}
 fn read(lua: &Lua, name: &str, a: &mlua::Table) -> mlua::Result<Read> {
     Ok(match name {
         "CanPromptOptInAsync" => Read::CanPromptOptIn(id(a,1)?),
@@ -361,6 +393,19 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let request = read(lua, &name, &a)?;
             if let Read::Users(ref ids) = request {
                 let ids = ids.clone();
+                // Standalone: local players only, no users.roblox.com
+                // request (signed-in or the signed-out public fallback).
+                if crate::standalone::blocks_identity_lookup() {
+                    let body = standalone_user_infos(lua, &ids).to_string();
+                    let (tx, rx) = mpsc::channel();
+                    let mut jobs = lua.app_data_mut::<Jobs>().ok_or_else(|| rt_err("Web requests unavailable"))?;
+                    jobs.next += 1;
+                    let id = jobs.next;
+                    jobs.pending.insert(id, rx);
+                    drop(jobs);
+                    let _ = tx.send(Ok(body));
+                    return Ok(id);
+                }
                 let (tx, rx) = mpsc::channel();
                 let mut jobs = lua.app_data_mut::<Jobs>().ok_or_else(|| rt_err("Web requests unavailable"))?;
                 jobs.next += 1;

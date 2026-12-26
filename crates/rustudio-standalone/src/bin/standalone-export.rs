@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 use rustudio_standalone::{
-    export_standalone, ExportProfile, ExportRequest, TargetPlatform, TemplateKind,
+    export_standalone, ExportProfile, ExportRequest, PayloadKey, TargetPlatform, TemplateKind,
 };
 
 fn main() {
@@ -87,6 +87,8 @@ fn main() {
         output_dir: out,
         contents_dir: contents,
         extra_asset_dirs: Vec::new(),
+        // One fresh random payload key per CLI invocation.
+        session_key: Some(PayloadKey::generate()),
     };
     match export_standalone(&req) {
         Ok(report) => {

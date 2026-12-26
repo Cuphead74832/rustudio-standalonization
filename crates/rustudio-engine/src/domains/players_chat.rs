@@ -2026,6 +2026,20 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             // Local Studio test players (Server & Clients: Player1=-1, Player2=-2, ...)
             // have no Roblox web account; answer immediately without hitting Roblox APIs
             // or waiting on a signed-in session.
+            // Standalone: identity is the established local players
+            // only (players_chat.luau already answered name/id from
+            // them before calling web). Never resolve a UserId/name,
+            // friends or groups against Roblox: empty/false for the
+            // list-shaped lookups, "Unknown user" for name/id.
+            if crate::standalone::blocks_identity_lookup() {
+                return Ok(match kind.as_str() {
+                    "groups" | "friends_online" | "friends" => {
+                        (0, Value::Table(lua.create_table()?))
+                    }
+                    "friend" => (0, Value::Boolean(false)),
+                    _ => (1, Value::String(lua.create_string("Unknown user")?)),
+                });
+            }
             match kind.as_str() {
                 "groups" | "friends_online" | "friends" if int(&a) <= 0 => {
                     return Ok((0, Value::Table(lua.create_table()?)));

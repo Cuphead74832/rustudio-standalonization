@@ -33,9 +33,18 @@ use std::time::Instant;
 use rustudio_standalone::{
     export_standalone, is_offline_project, load_asset_server_config, reset_asset_server_config,
     save_asset_server_config, save_offline_project, scan_offline_project, AssetServerConfig,
-    ExportProfile, ExportRequest, OfflineProject, TargetPlatform, TeleportMode, TemplateKind,
-    DISCLAIMER_BUTTON, DISCLAIMER_DELAY_SECS, DISCLAIMER_TEXT,
+    ExportProfile, ExportRequest, OfflineProject, PayloadKey, TargetPlatform, TeleportMode,
+    TemplateKind, DISCLAIMER_BUTTON, DISCLAIMER_DELAY_SECS, DISCLAIMER_TEXT,
 };
+
+/// The payload obfuscation key for this studio session: generated fresh
+/// on first use after each studio start, shared by every export in the
+/// session, never persisted. Exports from a later studio start use a
+/// different key, so their ciphertext differs even for the same game.
+fn session_payload_key() -> PayloadKey {
+    static SESSION_KEY: std::sync::OnceLock<PayloadKey> = std::sync::OnceLock::new();
+    SESSION_KEY.get_or_init(PayloadKey::generate).clone()
+}
 use serde::{Deserialize, Serialize};
 
 use crate::app::Editor;
@@ -1264,10 +1273,13 @@ impl Editor {
                 .as_ref()
                 .map(|p| vec![p.root.join("assets")])
                 .unwrap_or_default(),
+            session_key: Some(session_payload_key()),
         };
-        // Force-unload + re-request every referenced asset before
-        // packing, so the export crawls anything only held in
-        // memory/cache (StarterCharacter included).
+        // Crawl referenced assets before packing, so the export packs
+        // anything only held in memory/cache (StarterCharacter
+        // included) — but ids already in the project's assets/ are
+        // skipped, not re-requested (unlike project creation and the
+        // manual Re-crawl, which force every id).
         let crawl_ids = self.standalone_project_asset_ids();
         self.game.assets.trim_memory();
         self.game.textures.evict_all_loose();
@@ -1278,7 +1290,7 @@ impl Editor {
         let spawned = std::thread::Builder::new()
             .name("standalone-export".into())
             .spawn(move || {
-                let crawl = rustudio_core::assets::force_recrawl_assets(&crawl_ids);
+                let crawl = rustudio_core::assets::export_crawl_assets(&crawl_ids);
                 let result = export_standalone(&request).map(|report| {
                     let mut msg = format!(
                         "Export finished: {} ({} place(s), {} asset(s){})",
@@ -1288,9 +1300,10 @@ impl Editor {
                         if report.single_file { ", single file" } else { "" }
                     );
                     msg.push_str(&format!(
-                        "\nAsset crawl: {} requested, {} cached, {} failed",
+                        "\nAsset crawl: {} requested, {} cached, {} already in project (skipped), {} failed",
                         crawl.requested,
                         crawl.cached,
+                        crawl.skipped,
                         crawl.failed.len()
                     ));
                     for (id, e) in crawl.failed.iter().take(5) {

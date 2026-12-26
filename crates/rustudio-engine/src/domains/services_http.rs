@@ -239,6 +239,19 @@ pub fn start_internal(req: Request) -> u64 {
         done().lock().unwrap().insert(id, Ok(resp));
         return id;
     }
+    // Standalone: CoreScript/internal requests to Roblox web services
+    // (user profiles, friends, groups, avatar-fetch, thumbnails…)
+    // never leave the machine — identity is established locally, and
+    // a UserId must not resolve to a real Roblox name/avatar. Fail
+    // offline at once, as an unreachable web does. Non-Roblox URLs
+    // (a game's own backend) are unaffected.
+    if crate::standalone::blocks_identity_lookup() && is_roblox_domain(&req.url) {
+        done()
+            .lock()
+            .unwrap()
+            .insert(id, Err("HttpError: ConnectFail".to_string()));
+        return id;
+    }
     #[cfg(target_arch = "wasm32")]
     {
         wasm_bindgen_futures::spawn_local(async move {

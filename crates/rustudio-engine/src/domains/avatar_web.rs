@@ -68,8 +68,18 @@ pub fn http_error(status: u16) -> String {
     format!("HTTP {status} ({})", reason(status))
 }
 
-/// Starts a request; poll it with [`poll`].
+/// Starts a request; poll it with [`poll`]. In a standalone these
+/// AvatarEditorService/avatar-API requests never leave the machine:
+/// the job completes at once as signed-out (HTTP 401), the same
+/// graceful failure an offline Studio gives.
 pub fn start(method: &str, url: String, body: Option<String>) -> u64 {
+    if crate::standalone::blocks_identity_lookup() {
+        let mut j = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        let id = j.next;
+        j.next += 1;
+        j.done.insert(id, Some(Err(http_error(401))));
+        return id;
+    }
     let id = {
         let mut j = JOBS.lock().unwrap_or_else(|e| e.into_inner());
         let id = j.next;
@@ -131,6 +141,16 @@ static ASSETS: std::sync::LazyLock<Mutex<(u64, HashMap<u64, Option<Bytes>>)>> =
 /// MeshPart head), then the content URL it answers with. Disk-cached per
 /// (id, format). Poll with [`poll_asset`].
 pub fn start_asset(id: u64, format: Option<String>) -> u64 {
+    if format.is_some() && crate::standalone::blocks_identity_lookup() {
+        // A format variant (e.g. avatar_meshpart_head) only exists via
+        // the asset-delivery batch lookup; a standalone serves the
+        // bundled plain asset or nothing.
+        let mut g = ASSETS.lock().unwrap_or_else(|e| e.into_inner());
+        let j = g.0;
+        g.0 += 1;
+        g.1.insert(j, Some(Err(http_error(401))));
+        return j;
+    }
     let job = {
         let mut g = ASSETS.lock().unwrap_or_else(|e| e.into_inner());
         let j = g.0;
@@ -244,12 +264,20 @@ mod prefetch {
     }
 
     pub fn cached_user_avatar(uid: u64) -> Option<Option<rustudio_account::avatar::AvatarInfo>> {
+        if crate::standalone::blocks_identity_lookup() {
+            return Some(None);
+        }
         let g = USER_AVATARS.lock().ok()?;
         let (at, info) = g.get(&uid)?;
         fresh(*at, info.is_some()).then(|| info.clone())
     }
 
     pub fn fetch_user_avatar_cached(uid: u64) -> Option<rustudio_account::avatar::AvatarInfo> {
+        // Standalone: never fetch a real user's avatar by UserId; the
+        // established local look (world.avatar) is the only avatar.
+        if crate::standalone::blocks_identity_lookup() {
+            return None;
+        }
         if let Some(hit) = cached_user_avatar(uid) {
             return hit;
         }
@@ -274,12 +302,18 @@ mod prefetch {
     }
 
     pub fn cached_outfit_avatar(oid: u64) -> Option<Option<rustudio_account::avatar::AvatarInfo>> {
+        if crate::standalone::blocks_identity_lookup() {
+            return Some(None);
+        }
         let g = OUTFIT_AVATARS.lock().ok()?;
         let (at, info) = g.get(&oid)?;
         fresh(*at, info.is_some()).then(|| info.clone())
     }
 
     pub fn fetch_outfit_avatar_cached(oid: u64) -> Option<rustudio_account::avatar::AvatarInfo> {
+        if crate::standalone::blocks_identity_lookup() {
+            return None;
+        }
         if let Some(hit) = cached_outfit_avatar(oid) {
             return hit;
         }
@@ -306,6 +340,8 @@ mod prefetch {
             }
         }
         let bytes = match format {
+            // Standalone: no asset-delivery format lookup (see start_asset).
+            Some(_) if crate::standalone::blocks_identity_lookup() => None,
             Some(fmt) => crate::avatar::asset_in_format(id, fmt),
             None => {
                 // Local-only / ledger / disk cache / network fetch (same order as load_asset).
@@ -351,7 +387,10 @@ mod prefetch {
     }
 
     pub fn start_user_avatar(uid: u64) -> u64 {
-        if uid == 0 || cached_user_avatar(uid).is_some() {
+        if uid == 0
+            || crate::standalone::blocks_identity_lookup()
+            || cached_user_avatar(uid).is_some()
+        {
             return 0;
         }
         let (job, done) = alloc_job();
@@ -363,7 +402,10 @@ mod prefetch {
     }
 
     pub fn start_outfit_avatar(oid: u64) -> u64 {
-        if oid == 0 || cached_outfit_avatar(oid).is_some() {
+        if oid == 0
+            || crate::standalone::blocks_identity_lookup()
+            || cached_outfit_avatar(oid).is_some()
+        {
             return 0;
         }
         let (job, done) = alloc_job();

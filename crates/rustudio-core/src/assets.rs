@@ -348,6 +348,10 @@ pub fn cached_bytes(id: &str, doc_dir: Option<&std::path::Path>) -> Option<Vec<u
         return Some((*b).clone());
     }
     if let Some(a) = asset_ref(id) {
+        // In-memory bundle (single-file standalone) first: no disk copy.
+        if let Some(b) = crate::studio_vfs::read_rbx_asset(a.id) {
+            return Some((*b).clone());
+        }
         if a.version.is_none() || standalone_offline_dir().is_some() {
             if let Some(b) = priority_local_asset(a.id) {
                 return Some(b);
@@ -2198,7 +2202,8 @@ pub fn wait_for_session(max: std::time::Duration) -> bool {
 /// Whether an asset can be had: already on disk, or a session can fetch it
 /// (never in offline mode: there the cache and the local store are all).
 pub fn reachable(id: u64) -> bool {
-    priority_local_asset_path(id).is_some()
+    crate::studio_vfs::read_rbx_asset(id).is_some()
+        || priority_local_asset_path(id).is_some()
         || (standalone_offline_dir().is_none()
             && (cache_path(AssetRef { id, version: None }).exists()
                 || local_asset_path(id).is_some()
@@ -3356,11 +3361,14 @@ fn download_asset_bytes_with_status(id: u64) -> Result<(Vec<u8>, Option<u16>), S
 }
 
 
-/// Outcome of [`force_recrawl_assets`].
+/// Outcome of [`force_recrawl_assets`] / [`export_crawl_assets`].
 #[derive(Debug, Default, Clone)]
 pub struct RecrawlReport {
     /// Unique asset ids a request was made for.
     pub requested: usize,
+    /// Ids not requested because the offline project already holds them
+    /// ([`export_crawl_assets`] only; always 0 for a force re-crawl).
+    pub skipped: usize,
     /// Ids whose successful (HTTP 200 / official-delivery success)
     /// response was written to the disk cache and, when an offline
     /// project is open, into its `assets/` folder.
@@ -3374,10 +3382,10 @@ pub struct RecrawlReport {
 /// Server prefix when set, else official delivery signed-in or out),
 /// bypassing the in-memory store, the disk cache, the offline project's
 /// `assets/` folder, the local store/ledger and the refusal memo. Used
-/// when an offline project is created and before export, so assets that
-/// were only ever served from memory/cache actually get crawled into
-/// the project. Only successful responses are cached (HTTP 200 on the
-/// Asset Server path; official delivery success is a 2xx by
+/// when an offline project is created and for the manual Re-crawl, so
+/// assets that were only ever served from memory/cache actually get
+/// crawled into the project. Only successful responses are cached (HTTP
+/// 200 on the Asset Server path; official delivery success is a 2xx by
 /// construction); failures write nothing.
 #[cfg(target_arch = "wasm32")]
 pub fn force_recrawl_assets(_ids: &[u64]) -> RecrawlReport {
@@ -3386,15 +3394,75 @@ pub fn force_recrawl_assets(_ids: &[u64]) -> RecrawlReport {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn force_recrawl_assets(ids: &[u64]) -> RecrawlReport {
+    recrawl_assets(ids, false)
+}
+
+/// Export-time crawl: like [`force_recrawl_assets`], except an id the
+/// offline project's `assets/` folder already holds (a non-empty `<id>`
+/// or `<id>.<ext>` file, however it got there) is skipped with no
+/// request at all. Missing ids are requested and cached exactly as a
+/// force re-crawl caches them; failures write nothing, so a failed id
+/// is requested again on the next export. With no offline project open
+/// there is nothing to skip against and every id is requested.
+#[cfg(target_arch = "wasm32")]
+pub fn export_crawl_assets(_ids: &[u64]) -> RecrawlReport {
+    RecrawlReport::default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn export_crawl_assets(ids: &[u64]) -> RecrawlReport {
+    recrawl_assets(ids, true)
+}
+
+/// Ids the offline project's `assets/` folder already holds: non-empty
+/// `<id>` / `<id>.<ext>` files (partial `<id>.<pid>.<seq>.tmp` writes
+/// and empty files do not count as crawled).
+#[cfg(not(target_arch = "wasm32"))]
+fn project_asset_ids_present() -> HashSet<u64> {
+    let mut present = HashSet::new();
+    let Some(dir) = offline_project_assets_dir() else {
+        return present;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return present;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".tmp") {
+            continue;
+        }
+        let stem = name.split('.').next().unwrap_or("");
+        if let Ok(id) = stem.parse::<u64>() {
+            if id != 0 && entry.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+                present.insert(id);
+            }
+        }
+    }
+    present
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn recrawl_assets(ids: &[u64], skip_project_existing: bool) -> RecrawlReport {
+    let present = if skip_project_existing {
+        project_asset_ids_present()
+    } else {
+        HashSet::new()
+    };
     let mut unique: Vec<u64> = Vec::new();
     let mut seen: HashSet<u64> = HashSet::new();
+    let mut skipped = 0;
     for &id in ids {
         if id != 0 && seen.insert(id) {
-            unique.push(id);
+            if present.contains(&id) {
+                skipped += 1;
+            } else {
+                unique.push(id);
+            }
         }
     }
     let mut report = RecrawlReport {
         requested: unique.len(),
+        skipped,
         ..Default::default()
     };
     if unique.is_empty() || standalone_offline_dir().is_some() {
@@ -8086,6 +8154,59 @@ mod tests {
             !project_assets.join("222222").exists(),
             "404 must not be cached into the project"
         );
+        assert_eq!(report.skipped, 0, "force re-crawl skips nothing");
+
+        // Export crawl: ids already in the project's assets/ (plain or
+        // with an extension) are not re-requested; missing ids are, and
+        // a 404 is still not cached. 111111 was cached by the force
+        // crawl above; add 333333.png by hand and an empty 555555
+        // (empty does not count as crawled).
+        std::fs::write(project_assets.join("333333.png"), b"pic").unwrap();
+        std::fs::write(project_assets.join("555555"), b"").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+        let hits2 = hits.clone();
+        let server = std::thread::spawn(move || {
+            // Exactly the missing ids: 222222 (200) and 444444 (404),
+            // plus empty-file 555555 (404).
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                hits2.lock().unwrap().push(path.clone());
+                if path.ends_with("222222") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nnewer",
+                    );
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope",
+                    );
+                }
+            }
+        });
+        let prev_prefix = asset_server_prefix();
+        let prev_project = offline_project_assets_dir();
+        set_asset_server_prefix(Some(format!("http://127.0.0.1:{port}/v1/asset?id=")));
+        set_offline_project_assets_dir(Some(project_assets.clone()));
+        let report = export_crawl_assets(&[111111, 333333, 222222, 444444, 555555]);
+        set_asset_server_prefix(prev_prefix);
+        set_offline_project_assets_dir(prev_project);
+        server.join().unwrap();
+        let hits = hits.lock().unwrap().clone();
+        assert_eq!(hits.len(), 3, "only missing ids requested: {hits:?}");
+        assert!(!hits.iter().any(|h| h.ends_with("id=111111")), "existing id re-requested: {hits:?}");
+        assert!(!hits.iter().any(|h| h.ends_with("id=333333")), "existing <id>.png re-requested: {hits:?}");
+        assert_eq!(report.skipped, 2);
+        assert_eq!(report.requested, 3);
+        assert_eq!(report.cached, 1);
+        assert_eq!(report.failed.len(), 2);
+        assert_eq!(std::fs::read(project_assets.join("111111")).unwrap(), b"fresh", "skipped file untouched");
+        assert_eq!(std::fs::read(project_assets.join("222222")).unwrap(), b"newer");
+        assert!(!project_assets.join("444444").exists(), "404 must not be cached into the project");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
