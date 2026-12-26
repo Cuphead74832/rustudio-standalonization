@@ -49,3 +49,22 @@ Plan: ~/memory/topics/rustudio.md. Login/token for official asset delivery MUST 
 - Fix: tools/standalone/build-windows.sh (clang/lld, static libgcc,
   static win32 libstdc++ via search-dir trick). Exes import no mingw DLLs.
 - Player verified under Wine: --help exit 0, usage printed.
+
+## Fix round 2026-12-26 (Cuppy report 01:06-01:08)
+Items: force recrawl on project create/load-missing/export + script ids
++ StarterCharacter pass; menu bar/year/checkmark removed; Export
+Profiles window reformatted; copy during playtest; profiles moved into
+offline project; export gated to offline projects; single-file fixes
+(contents root, runtime env, one file only, stale extraction); icon
+embedded in Windows exe (editpe) + menu/window icon.
+Verification 2026-12-26: core recrawl counting-server test + script/
+StarterCharacter enumeration test pass; rustudio-standalone 9 tests
+pass; Linux release studio+player build; Windows clang/lld build
+38m10s, no mingw DLL imports; Wine player --help exit 0; Linux
+single-file server export = exactly one file, runs headless, clean
+quit, no DataStore savefile, contents root layout extracted; Windows
+single-file server export = one exe, RT_ICON x6 + RT_GROUP_ICON
+resource present, extracted payload under Wine. Clipboard playtest
+test compile was stopped after ~30min (not run); fix is code-reviewed
++ studio compiles. Export Profiles window not screenshot-verified
+(no GPU). Not client-verified.

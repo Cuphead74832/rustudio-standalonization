@@ -115,6 +115,13 @@ fn serialize_inner(payload: &Payload) -> Result<Vec<u8>, String> {
             write_bytes(&mut out, bytes);
         }
     }
+    match &payload.icon {
+        Some(icon) => {
+            write_u32(&mut out, 1);
+            write_bytes(&mut out, icon);
+        }
+        None => write_u32(&mut out, 0),
+    }
     Ok(out)
 }
 
@@ -186,6 +193,16 @@ fn deserialize_inner(bytes: &[u8]) -> Result<Payload, String> {
         }
         sections.push(section);
     }
+    // Icon section (absent in payloads written before it existed).
+    let icon = if reader.pos < bytes.len() {
+        match reader.u32()? {
+            0 => None,
+            1 => Some(reader.bytes()?),
+            _ => return Err("payload icon flag is invalid".to_string()),
+        }
+    } else {
+        None
+    };
     if reader.pos != bytes.len() {
         return Err("payload has trailing bytes".to_string());
     }
@@ -195,6 +212,7 @@ fn deserialize_inner(bytes: &[u8]) -> Result<Payload, String> {
         places,
         assets: sections.next().unwrap(),
         contents: sections.next().unwrap(),
+        icon,
     })
 }
 

@@ -14,3 +14,4 @@ rbx_binary = "3"
 rbx_dom_weak = "4"
 mlua = { version = "0.12", features = ["luau"] }
 dirs = "6"
+editpe = "0.2"

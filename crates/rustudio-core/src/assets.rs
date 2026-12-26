@@ -2649,6 +2649,11 @@ impl LocationCache {
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&key);
     }
+
+    fn remove_ids(&self, ids: &HashSet<u64>) {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|key, _| !ids.contains(&key.asset.id));
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2895,6 +2900,67 @@ fn download_public_batched(id: u64) -> DownloadResult {
     }
 }
 
+
+/// Every asset id mentioned in a string: `rbxassetid://<id>` anywhere in
+/// the text (not just a whole-string content id), legacy
+/// `roblox.com/asset/?id=<id>` links, and numeric script loads
+/// (`require(<id>)`, `LoadAsset(<id>)`) that content-property scans miss.
+fn scan_string_asset_ids(text: &str, push: &mut impl FnMut(u64)) {
+    for marker in ["rbxassetid://", "roblox.com/asset/?id=", "roblox.com/asset?id="] {
+        let mut rest = text;
+        while let Some(at) = rest.find(marker) {
+            rest = &rest[at + marker.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(id) = digits.parse::<u64>() {
+                if id != 0 {
+                    push(id);
+                }
+            }
+        }
+    }
+    for marker in ["require(", "LoadAsset(", "loadAsset("] {
+        let mut rest = text;
+        while let Some(at) = rest.find(marker) {
+            rest = rest[at + marker.len()..].trim_start();
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            // Asset ids are long; a short number is a local require index
+            // or a plain argument, not a cloud asset.
+            if digits.len() >= 6 {
+                if let Ok(id) = digits.parse::<u64>() {
+                    if id != 0 {
+                        push(id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Int64 properties that hold a cloud asset id (HumanoidDescription body
+/// parts/clothing, CharacterMesh ids, avatar overrides). Only scanned in
+/// StarterCharacter/StarterPlayer/HumanoidDescription subtrees, where a
+/// playtest crawl can miss the player's own assets.
+fn is_int64_asset_prop(class: &str, prop: &str) -> bool {
+    matches!(
+        prop,
+        "Shirt"
+            | "Pants"
+            | "GraphicTShirt"
+            | "Face"
+            | "Head"
+            | "Torso"
+            | "LeftArm"
+            | "RightArm"
+            | "LeftLeg"
+            | "RightLeg"
+            | "MeshId"
+            | "BaseTextureId"
+            | "OverlayTextureId"
+            | "AssetId"
+    ) || (class.contains("Description") && prop.ends_with("Accessory"))
+        || prop.ends_with("Override")
+}
+
 /// Walks `doc` in priority order (`Workspace`, `StarterGui`, `Lighting`,
 /// `StarterPlayer`, `ReplicatedStorage`, `SoundService`, then remaining
 /// services) and collects all unique remote `AssetRef`s referenced by content
@@ -2903,35 +2969,70 @@ pub fn collect_document_asset_refs(doc: &crate::doc::Document) -> Vec<AssetRef> 
     use rbx_dom_weak::types::Variant;
     let mut seen: HashSet<AssetRef> = HashSet::new();
     let mut out: Vec<AssetRef> = Vec::new();
-    let mut visited_inst: HashSet<rbx_dom_weak::types::Ref> = HashSet::new();
+    let mut visited_inst: HashSet<(rbx_dom_weak::types::Ref, bool)> = HashSet::new();
 
-    let mut push_uri = |uri: &str| {
-        if let Some(a) = asset_ref(uri) {
-            if seen.insert(a) {
-                out.push(a);
-            }
-        }
-    };
-    let mut scan_inst = |r: rbx_dom_weak::types::Ref| {
-        if !visited_inst.insert(r) {
+    let scan_inst = |r: rbx_dom_weak::types::Ref, starter: bool,
+                         seen: &mut HashSet<AssetRef>,
+                         out: &mut Vec<AssetRef>,
+                         visited: &mut HashSet<(rbx_dom_weak::types::Ref, bool)>| {
+        if !visited.insert((r, starter)) {
             return;
         }
         let Some(inst) = doc.dom.get_by_ref(r) else {
             return;
         };
-        for (_, v) in &inst.properties {
+        let push_id = |id: u64, seen: &mut HashSet<AssetRef>, out: &mut Vec<AssetRef>| {
+            let a = AssetRef { id, version: None };
+            if seen.insert(a) {
+                out.push(a);
+            }
+        };
+        for (name, v) in &inst.properties {
             match v {
-                Variant::ContentId(c) => push_uri(c.as_str()),
+                Variant::ContentId(c) => {
+                    if let Some(a) = asset_ref(c.as_str()) {
+                        if seen.insert(a) {
+                            out.push(a);
+                        }
+                    }
+                    scan_string_asset_ids(c.as_str(), &mut |id| push_id(id, seen, out));
+                }
                 Variant::Content(c) => {
                     if let Some(uri) = c.as_uri() {
-                        push_uri(uri);
+                        if let Some(a) = asset_ref(uri) {
+                            if seen.insert(a) {
+                                out.push(a);
+                            }
+                        }
+                        scan_string_asset_ids(uri, &mut |id| push_id(id, seen, out));
                     }
                 }
-                Variant::Font(f) => push_uri(&f.family),
-                Variant::String(s)
-                    if s.contains("rbxassetid://") || s.contains("roblox.com/asset") =>
-                {
-                    push_uri(s);
+                Variant::Font(f) => {
+                    if let Some(a) = asset_ref(&f.family) {
+                        if seen.insert(a) {
+                            out.push(a);
+                        }
+                    }
+                    scan_string_asset_ids(&f.family, &mut |id| push_id(id, seen, out));
+                }
+                Variant::String(text) => {
+                    // Script Source and any other string: embedded
+                    // rbxassetid links and numeric require/LoadAsset ids.
+                    scan_string_asset_ids(text, &mut |id| push_id(id, seen, out));
+                    if starter && name.contains("Accessory") {
+                        // HumanoidDescription accessory lists are
+                        // comma-separated asset ids in a string.
+                        for part in text.split(',') {
+                            if let Ok(id) = part.trim().parse::<u64>() {
+                                if id != 0 {
+                                    push_id(id, seen, out);
+                                }
+                            }
+                        }
+                    }
+                }
+                Variant::Int64(id) if starter && *id > 0 && is_int64_asset_prop(inst.class.as_str(), name) => {
+                    push_id(*id as u64, seen, out);
                 }
                 _ => {}
             }
@@ -2950,12 +3051,32 @@ pub fn collect_document_asset_refs(doc: &crate::doc::Document) -> Vec<AssetRef> 
     for svc_name in priority_services {
         if let Some(svc) = doc.find_child(root, svc_name) {
             for r in doc.subtree(svc) {
-                scan_inst(r);
+                scan_inst(r, svc_name == "StarterPlayer", &mut seen, &mut out, &mut visited_inst);
             }
         }
     }
     for inst in doc.dom.descendants() {
-        scan_inst(inst.referent());
+        scan_inst(inst.referent(), false, &mut seen, &mut out, &mut visited_inst);
+    }
+    // StarterCharacter pass: wherever a StarterCharacter (or a
+    // HumanoidDescription) lives, scan its whole subtree with the
+    // player-asset rules, in case playtest crawling missed the player's
+    // own meshes/clothing/accessories.
+    let starter_roots: Vec<rbx_dom_weak::types::Ref> = doc
+        .dom
+        .descendants()
+        .filter(|inst| {
+            inst.name == "StarterCharacter"
+                || inst.class == "StarterPlayer"
+                || inst.class == "HumanoidDescription"
+                || inst.class == "CharacterMesh"
+        })
+        .map(|inst| inst.referent())
+        .collect();
+    for r in starter_roots {
+        for sub in doc.subtree(r) {
+            scan_inst(sub, true, &mut seen, &mut out, &mut visited_inst);
+        }
     }
     out
 }
@@ -3232,6 +3353,99 @@ fn download_asset_bytes_with_status(id: u64) -> Result<(Vec<u8>, Option<u16>), S
     result
         .map(|bytes| (bytes, None))
         .map_err(|error| download_error(id, error))
+}
+
+
+/// Outcome of [`force_recrawl_assets`].
+#[derive(Debug, Default, Clone)]
+pub struct RecrawlReport {
+    /// Unique asset ids a request was made for.
+    pub requested: usize,
+    /// Ids whose successful (HTTP 200 / official-delivery success)
+    /// response was written to the disk cache and, when an offline
+    /// project is open, into its `assets/` folder.
+    pub cached: usize,
+    /// Ids whose request failed or did not return 200. Nothing is
+    /// cached for these, in particular not into the offline project.
+    pub failed: Vec<(u64, String)>,
+}
+
+/// Force-unload + reload: re-request EVERY id from the network (Asset
+/// Server prefix when set, else official delivery signed-in or out),
+/// bypassing the in-memory store, the disk cache, the offline project's
+/// `assets/` folder, the local store/ledger and the refusal memo. Used
+/// when an offline project is created and before export, so assets that
+/// were only ever served from memory/cache actually get crawled into
+/// the project. Only successful responses are cached (HTTP 200 on the
+/// Asset Server path; official delivery success is a 2xx by
+/// construction); failures write nothing.
+#[cfg(target_arch = "wasm32")]
+pub fn force_recrawl_assets(_ids: &[u64]) -> RecrawlReport {
+    RecrawlReport::default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn force_recrawl_assets(ids: &[u64]) -> RecrawlReport {
+    let mut unique: Vec<u64> = Vec::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+    for &id in ids {
+        if id != 0 && seen.insert(id) {
+            unique.push(id);
+        }
+    }
+    let mut report = RecrawlReport {
+        requested: unique.len(),
+        ..Default::default()
+    };
+    if unique.is_empty() || standalone_offline_dir().is_some() {
+        return report;
+    }
+    // Unload: forget refusals and resolved CDN locations so every id
+    // really goes back out on the wire.
+    forget_refusal_ids(&unique);
+    RESOLVED_LOCATIONS.remove_ids(&seen);
+
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Mutex<Vec<(u64, Result<usize, String>)>> = Mutex::new(Vec::new());
+    let workers = unique.len().min(8);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&id) = unique.get(i) else { break };
+                let result = download_asset_bytes_with_status(id).and_then(|(bytes, status)| {
+                    if status.is_some_and(|status| status != 200) {
+                        return Err(format!("asset {id}: HTTP {}", status.unwrap()));
+                    }
+                    if bytes.is_empty() {
+                        return Err(format!("asset {id}: empty response"));
+                    }
+                    write_cache(AssetRef { id, version: None }, &bytes);
+                    // Into the offline project, overwriting any stale
+                    // entry (keeping a user-placed extension name).
+                    if let Some(dir) = offline_project_assets_dir() {
+                        let path = store_entry(Some(&dir), id)
+                            .unwrap_or_else(|| dir.join(id.to_string()));
+                        write_cache_file(&path, &bytes)
+                            .map_err(|e| format!("asset {id}: caching into project: {e}"))?;
+                    }
+                    Ok(bytes.len())
+                });
+                if let Ok(mut g) = results.lock() {
+                    g.push((id, result));
+                }
+            });
+        }
+    });
+    let mut done = results.into_inner().unwrap_or_else(|e| e.into_inner());
+    done.sort_by_key(|(id, _)| *id);
+    for (id, result) in done {
+        match result {
+            Ok(_) => report.cached += 1,
+            Err(e) => report.failed.push((id, e)),
+        }
+    }
+    report
 }
 
 /// Any content id's bytes, blocking (background threads): generated
@@ -7765,6 +7979,114 @@ mod tests {
         let pos_ws = ids.iter().position(|&id| id == 111111).unwrap();
         let pos_rs = ids.iter().position(|&id| id == 333333).unwrap();
         assert!(pos_ws < pos_rs, "Workspace assets should precede ReplicatedStorage: {ids:?}");
+    }
+
+    #[test]
+    fn collect_document_asset_refs_scans_scripts_and_starter_character() {
+        use rbx_dom_weak::{InstanceBuilder, types::Variant};
+        let mut doc = crate::doc::Document::new_place();
+        let root = doc.dom.root_ref();
+        let sss = doc.find_child(root, "ServerScriptService").unwrap();
+        doc.insert(
+            sss,
+            InstanceBuilder::new("Script")
+                .with_name("Loader")
+                .with_property(
+                    "Source",
+                    Variant::String(
+                        "local m = require(123456789) local x = game:GetService('InsertService'):LoadAsset(987654321) local t = 'rbxassetid://555555'"
+                            .to_string(),
+                    ),
+                ),
+        );
+        let sp = doc.find_child(root, "StarterPlayer").unwrap();
+        let starter = doc.insert(
+            sp,
+            InstanceBuilder::new("Model").with_name("StarterCharacter"),
+        );
+        doc.insert(
+            starter,
+            InstanceBuilder::new("HumanoidDescription")
+                .with_name("HumanoidDescription")
+                .with_property("Shirt", Variant::Int64(444444))
+                .with_property("Face", Variant::Int64(333333))
+                .with_property("HairAccessory", Variant::String("111222, 333444".to_string())),
+        );
+        doc.insert(
+            starter,
+            InstanceBuilder::new("CharacterMesh")
+                .with_name("Mesh")
+                .with_property("MeshId", Variant::Int64(222333)),
+        );
+        let ids: Vec<u64> = collect_document_asset_refs(&doc).iter().map(|a| a.id).collect();
+        for want in [123456789, 987654321, 555555, 444444, 333333, 111222, 333444, 222333] {
+            assert!(ids.contains(&want), "missing {want} in {ids:?}");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn force_recrawl_rerequests_and_caches_only_success() {
+        use std::io::{Read, Write};
+        // Counting asset server: 111111 -> 200, anything else -> 404.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+        let hits2 = hits.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                hits2.lock().unwrap().push(path.clone());
+                if path.ends_with("111111") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfresh",
+                    );
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope",
+                    );
+                }
+            }
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "rustudio-recrawl-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project_assets = dir.join("assets");
+        std::fs::create_dir_all(&project_assets).unwrap();
+        // Stale copies in project + disk cache must not stop the request.
+        std::fs::write(project_assets.join("111111"), b"stale").unwrap();
+        write_cache(AssetRef { id: 111111, version: None }, b"stale-cache");
+        let prev_prefix = asset_server_prefix();
+        let prev_project = offline_project_assets_dir();
+        set_asset_server_prefix(Some(format!("http://127.0.0.1:{port}/v1/asset?id=")));
+        set_offline_project_assets_dir(Some(project_assets.clone()));
+        let report = force_recrawl_assets(&[111111, 222222]);
+        set_asset_server_prefix(prev_prefix);
+        set_offline_project_assets_dir(prev_project);
+        server.join().unwrap();
+        let hits = hits.lock().unwrap().clone();
+        assert_eq!(hits.len(), 2, "both ids re-requested: {hits:?}");
+        assert!(hits.iter().any(|h| h.ends_with("id=111111")));
+        assert!(hits.iter().any(|h| h.ends_with("id=222222")));
+        assert_eq!(report.requested, 2);
+        assert_eq!(report.cached, 1);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, 222222);
+        assert_eq!(std::fs::read(project_assets.join("111111")).unwrap(), b"fresh");
+        assert!(
+            !project_assets.join("222222").exists(),
+            "404 must not be cached into the project"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

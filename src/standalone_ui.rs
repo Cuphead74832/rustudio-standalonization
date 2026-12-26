@@ -54,7 +54,9 @@ fn config_file() -> PathBuf {
 }
 
 /// One export profile as edited in the window. Persisted as JSON in the
-/// config dir; converted to `rustudio_standalone::ExportProfile` on export.
+/// offline project (`export-profiles.json` in its root), never in the
+/// studio's own config; converted to `rustudio_standalone::ExportProfile`
+/// on export.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProfileDraft {
@@ -155,12 +157,43 @@ impl ProfileDraft {
     }
 }
 
+/// Export profiles as stored in the offline project folder.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Persisted {
     profiles: Vec<ProfileDraft>,
     selected: usize,
+}
+
+/// The only standalone state the studio itself keeps: whether the
+/// one-time export disclaimer was acknowledged.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct DisclaimerPersisted {
     disclaimer_acknowledged: bool,
+}
+
+/// Where an offline project keeps its export profiles.
+fn project_profiles_file(root: &Path) -> PathBuf {
+    root.join("export-profiles.json")
+}
+
+/// The Studio contents root to ship in an export: the folder holding
+/// `content/`, `ExtraContent/` and `PlatformContent/` (not `content/`
+/// itself, which is what `assets::content_dir` returns).
+fn studio_contents_root() -> Option<PathBuf> {
+    if let Some(dir) = rustudio_core::default_scripts::studio_dir() {
+        if dir.join("content").is_dir() {
+            return Some(dir);
+        }
+    }
+    let content = rustudio_core::assets::content_dir();
+    if let Some(parent) = content.parent() {
+        if parent.join("ExtraContent").is_dir() && content.is_dir() {
+            return Some(parent.to_path_buf());
+        }
+    }
+    content.is_dir().then_some(content)
 }
 
 enum TeamMsg {
@@ -190,8 +223,11 @@ pub struct StandaloneUi {
     profiles: Vec<ProfileDraft>,
     selected: usize,
     disclaimer_acknowledged: bool,
-    loaded: bool,
+    disclaimer_loaded: bool,
+    /// Project root the in-memory profiles belong to.
+    profiles_project: Option<PathBuf>,
     export_rx: Option<Receiver<Result<String, String>>>,
+    crawl_rx: Option<Receiver<String>>,
     notice: Option<String>,
     // Offline project of the open place, if any
     pub offline: Option<OfflineProject>,
@@ -219,8 +255,10 @@ impl Default for StandaloneUi {
             profiles: Vec::new(),
             selected: 0,
             disclaimer_acknowledged: false,
-            loaded: false,
+            disclaimer_loaded: false,
+            profiles_project: None,
             export_rx: None,
+            crawl_rx: None,
             notice: None,
             offline: None,
             offline_checked_path: None,
@@ -237,16 +275,31 @@ impl Default for StandaloneUi {
 }
 
 impl StandaloneUi {
-    fn ensure_loaded(&mut self) {
-        if self.loaded {
-            return;
+    /// Loads the disclaimer flag (studio config) and, when the open
+    /// offline project changed, that project's export profiles from
+    /// `<project>/export-profiles.json`. Profiles are never read from
+    /// or written to the studio's own config.
+    fn ensure_loaded(&mut self, project_root: Option<&Path>) {
+        if !self.disclaimer_loaded {
+            self.disclaimer_loaded = true;
+            if let Ok(text) = std::fs::read_to_string(config_file()) {
+                if let Ok(p) = serde_json::from_str::<DisclaimerPersisted>(&text) {
+                    self.disclaimer_acknowledged = p.disclaimer_acknowledged;
+                }
+            }
         }
-        self.loaded = true;
-        if let Ok(text) = std::fs::read_to_string(config_file()) {
-            if let Ok(p) = serde_json::from_str::<Persisted>(&text) {
-                self.profiles = p.profiles;
-                self.selected = p.selected;
-                self.disclaimer_acknowledged = p.disclaimer_acknowledged;
+        let root = project_root.map(|p| p.to_path_buf());
+        if self.profiles_project != root {
+            self.profiles_project = root.clone();
+            self.profiles = Vec::new();
+            self.selected = 0;
+            if let Some(root) = &root {
+                if let Ok(text) = std::fs::read_to_string(project_profiles_file(root)) {
+                    if let Ok(p) = serde_json::from_str::<Persisted>(&text) {
+                        self.profiles = p.profiles;
+                        self.selected = p.selected;
+                    }
+                }
             }
         }
         if self.profiles.is_empty() {
@@ -255,10 +308,23 @@ impl StandaloneUi {
         self.selected = self.selected.min(self.profiles.len() - 1);
     }
 
+    /// Saves profiles into the offline project folder (no-op without a
+    /// project: there is nowhere they are allowed to live).
     fn persist(&self) {
+        let Some(root) = &self.profiles_project else {
+            return;
+        };
         let p = Persisted {
             profiles: self.profiles.clone(),
             selected: self.selected,
+        };
+        if let Ok(text) = serde_json::to_string_pretty(&p) {
+            let _ = std::fs::write(project_profiles_file(root), text);
+        }
+    }
+
+    fn persist_disclaimer(&self) {
+        let p = DisclaimerPersisted {
             disclaimer_acknowledged: self.disclaimer_acknowledged,
         };
         let f = config_file();
@@ -346,8 +412,118 @@ impl Editor {
         self.standalone.asset_open = true;
     }
 
+    fn standalone_ensure_profiles(&mut self) {
+        self.standalone_refresh_offline(false);
+        let root = self.standalone.offline.as_ref().map(|p| p.root.clone());
+        self.standalone.ensure_loaded(root.as_deref());
+    }
+
+    /// Every asset id referenced by the open place and every other place
+    /// in the offline project (StarterCharacter pass included, via
+    /// `collect_document_asset_refs`).
+    fn standalone_project_asset_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut push = |id: u64, ids: &mut Vec<u64>| {
+            if id != 0 && seen.insert(id) {
+                ids.push(id);
+            }
+        };
+        for a in rustudio_core::assets::collect_document_asset_refs(&self.game.doc) {
+            push(a.id, &mut ids);
+        }
+        if let Some(proj) = &self.standalone.offline {
+            for entry in &proj.places {
+                let path = proj.root.join(&entry.file_name);
+                if self.game.doc.path.as_deref() == Some(path.as_path()) {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if let Ok(doc) = rustudio_core::doc::Document::from_place_bytes(
+                        &bytes,
+                        entry.file_name.clone(),
+                    ) {
+                        for a in rustudio_core::assets::collect_document_asset_refs(&doc) {
+                            push(a.id, &mut ids);
+                        }
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    /// Force-unload + re-request assets in the background: every id is
+    /// fetched from the network again (bypassing memory/disk/project
+    /// caches), and only successful responses land in the project's
+    /// `assets/` folder. `only_missing` limits it to ids the project
+    /// does not already hold.
+    fn standalone_start_crawl(&mut self, only_missing: bool, why: &str) {
+        if self.standalone.crawl_rx.is_some() {
+            return;
+        }
+        let Some(proj) = self.standalone.offline.clone() else {
+            return;
+        };
+        let mut ids = self.standalone_project_asset_ids();
+        if only_missing {
+            let assets_dir = proj.root.join("assets");
+            ids.retain(|id| {
+                !std::fs::read_dir(&assets_dir).is_ok_and(|entries| {
+                    entries.flatten().any(|e| {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        name == id.to_string()
+                            || name
+                                .strip_prefix(&id.to_string())
+                                .is_some_and(|rest| rest.starts_with('.'))
+                    })
+                })
+            });
+        }
+        if ids.is_empty() {
+            return;
+        }
+        // Unload in-memory copies so the reload really re-requests.
+        self.game.assets.trim_memory();
+        self.game.textures.evict_all_loose();
+        let (tx, rx) = channel();
+        self.standalone.crawl_rx = Some(rx);
+        let why = why.to_string();
+        self.system(format!(
+            "Crawling {} asset(s) into {} ({why}); re-requesting every one",
+            ids.len(),
+            proj.root.join("assets").display()
+        ));
+        let _ = std::thread::Builder::new()
+            .name("standalone-crawl".into())
+            .spawn(move || {
+                let report = rustudio_core::assets::force_recrawl_assets(&ids);
+                let mut msg = format!(
+                    "Asset crawl ({why}): {} requested, {} cached into the project, {} failed",
+                    report.requested,
+                    report.cached,
+                    report.failed.len()
+                );
+                for (id, e) in report.failed.iter().take(5) {
+                    msg.push_str(&format!("\n  asset {id}: {e}"));
+                }
+                if report.failed.len() > 5 {
+                    msg.push_str(&format!("\n  … and {} more", report.failed.len() - 5));
+                }
+                let _ = tx.send(msg);
+            });
+    }
+
     pub fn standalone_open_export(&mut self) {
-        self.standalone.ensure_loaded();
+        self.standalone_ensure_profiles();
+        if self.standalone.offline.is_none() {
+            // Standalones export from an offline project only: profiles,
+            // places and crawled assets all live there.
+            let msg = "Export to Standalone needs an offline project:                        use File > Save as Offline Project first, then export from it.";
+            self.standalone.notice = Some(msg.into());
+            self.warn(msg);
+            return;
+        }
         // Prefill a fresh profile from the open place.
         let sel = self.standalone.selected;
         let p = &mut self.standalone.profiles[sel];
@@ -372,6 +548,7 @@ impl Editor {
                 }
             }
         }
+        self.standalone.persist();
         if !self.standalone.disclaimer_acknowledged {
             self.standalone.disclaimer_open = true;
             self.standalone.disclaimer_started = Some(Instant::now());
@@ -433,6 +610,9 @@ impl Editor {
         self.open_path(place_path);
         self.standalone_refresh_offline(true);
         self.ui.panel_requests.push((crate::app::Tab::FileSync, Some(true)));
+        // Force-unload + re-request every asset so the new project
+        // actually crawls them (they may only exist in memory/cache).
+        self.standalone_start_crawl(false, "offline project created");
     }
 
     /// Detect whether the open place sits inside an offline project and, if
@@ -461,6 +641,15 @@ impl Editor {
         });
         let changed = found.as_ref().map(|p| &p.root) != self.standalone.offline.as_ref().map(|p| &p.root);
         self.standalone.offline = found;
+        if changed {
+            let root = self.standalone.offline.as_ref().map(|p| p.root.clone());
+            self.standalone.ensure_loaded(root.as_deref());
+            if !force && root.is_some() {
+                // Project load: force-request anything the project does
+                // not already hold (bypassing memory/disk caches).
+                self.standalone_start_crawl(true, "offline project loaded");
+            }
+        }
         if changed || force {
             match &self.standalone.offline {
                 Some(proj) => {
@@ -498,6 +687,7 @@ impl Editor {
             Some(place) => {
                 self.open_path(place);
                 self.standalone_refresh_offline(true);
+                self.standalone_start_crawl(true, "offline project loaded");
                 true
             }
             None => {
@@ -553,6 +743,20 @@ impl Editor {
         }
         self.standalone_refresh_offline(false);
         self.standalone_team_tick(ctx);
+        if let Some(rx) = &self.standalone.crawl_rx {
+            match rx.try_recv() {
+                Ok(msg) => {
+                    self.standalone.crawl_rx = None;
+                    self.system(msg);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.standalone.crawl_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                }
+            }
+        }
         if let Some(rx) = &self.standalone.export_rx {
             match rx.try_recv() {
                 Ok(Ok(msg)) => {
@@ -695,7 +899,7 @@ impl Editor {
             self.standalone.disclaimer_open = false;
             self.standalone.disclaimer_started = None;
             self.standalone.disclaimer_acknowledged = true;
-            self.standalone.persist();
+            self.standalone.persist_disclaimer();
             self.standalone.export_open = true;
         }
     }
@@ -704,7 +908,7 @@ impl Editor {
         if !self.standalone.export_open {
             return;
         }
-        self.standalone.ensure_loaded();
+        self.standalone_ensure_profiles();
         let mut open = true;
         let mut do_export = false;
         let mut pick: Option<crate::file_dialog::Purpose> = None;
@@ -712,12 +916,15 @@ impl Editor {
         egui::Window::new("Export Profiles")
             .collapsible(false)
             .open(&mut open)
-            .default_width(760.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_size([740.0, 580.0])
+            .min_size([560.0, 420.0])
+            .max_size([900.0, 720.0])
             .show(ctx, |ui| {
                 ui.horizontal_top(|ui| {
                     // Profile list
                     ui.vertical(|ui| {
-                        ui.set_width(170.0);
+                        ui.set_width(150.0);
                         ui.strong("Profiles");
                         let names: Vec<String> =
                             self.standalone.profiles.iter().map(|p| p.name.clone()).collect();
@@ -753,159 +960,146 @@ impl Editor {
                                 self.standalone.persist();
                             }
                         });
+                        ui.add_space(8.0);
+                        ui.label("Profiles are saved in the offline project (export-profiles.json).");
                     });
                     ui.separator();
-                    // Selected profile fields
-                    let sel = self.standalone.selected;
-                    let p = &mut self.standalone.profiles[sel];
-                    let mut changed = false;
-                    egui::ScrollArea::vertical()
-                        .max_height(560.0)
-                        .show(ui, |ui| {
-                            egui::Grid::new("export_profile_fields")
-                                .num_columns(2)
-                                .spacing([10.0, 6.0])
-                                .show(ui, |ui| {
-                                    fn row(
-                                        ui: &mut egui::Ui,
-                                        label: &str,
-                                        v: &mut String,
-                                        changed: &mut bool,
-                                    ) {
-                                        ui.label(label);
-                                        *changed |= ui
-                                            .add(egui::TextEdit::singleline(v).desired_width(300.0))
-                                            .changed();
-                                        ui.end_row();
-                                    }
-                                    row(ui, "Profile name", &mut p.name, &mut changed);
-                                    row(ui, "Game name", &mut p.game_name, &mut changed);
-                                    row(ui, "Creator", &mut p.creator, &mut changed);
-                                    row(ui, "GameId", &mut p.game_id, &mut changed);
-                                    row(ui, "Main place id", &mut p.main_place_id, &mut changed);
-                                    row(ui, "Default UserId", &mut p.default_user_id, &mut changed);
-                                    row(ui, "Default username", &mut p.default_username, &mut changed);
-                                    row(ui, "Default display name", &mut p.default_display_name, &mut changed);
-                                    ui.label("Icon");
-                                    ui.horizontal(|ui| {
-                                        changed |= ui
-                                            .add(
-                                                egui::TextEdit::singleline(&mut p.icon_path)
-                                                    .desired_width(240.0),
-                                            )
-                                            .changed();
-                                        if ui.button("Browse…").clicked() {
-                                            pick = Some(crate::file_dialog::Purpose::ExportIcon);
-                                        }
-                                    });
-                                    ui.end_row();
-                                    ui.label("Platform");
-                                    egui::ComboBox::from_id_salt("export_platform")
-                                        .selected_text(p.platform.clone())
-                                        .show_ui(ui, |ui| {
-                                            for v in ["Windows", "Linux"] {
-                                                changed |= ui
-                                                    .selectable_value(&mut p.platform, v.into(), v)
+                    // Selected profile fields. Explicit vertical layout:
+                    // inheriting horizontal_top here is what stretched the
+                    // checkbox row off the right edge of the window.
+                    ui.vertical(|ui| {
+                        let sel = self.standalone.selected;
+                        let p = &mut self.standalone.profiles[sel];
+                        let mut changed = false;
+                        egui::ScrollArea::vertical()
+                            .max_height(450.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    let field_w = (ui.available_width() - 165.0).clamp(180.0, 420.0);
+                                    egui::Grid::new("export_profile_fields")
+                                        .num_columns(2)
+                                        .spacing([10.0, 6.0])
+                                        .show(ui, |ui| {
+                                            fn row(
+                                                ui: &mut egui::Ui,
+                                                label: &str,
+                                                v: &mut String,
+                                                w: f32,
+                                                changed: &mut bool,
+                                            ) {
+                                                ui.label(label);
+                                                *changed |= ui
+                                                    .add(egui::TextEdit::singleline(v).desired_width(w))
                                                     .changed();
+                                                ui.end_row();
                                             }
-                                        });
-                                    ui.end_row();
-                                    ui.label("Template");
-                                    egui::ComboBox::from_id_salt("export_template")
-                                        .selected_text(p.template.clone())
-                                        .show_ui(ui, |ui| {
-                                            for v in ["Client", "Server"] {
-                                                changed |= ui
-                                                    .selectable_value(&mut p.template, v.into(), v)
-                                                    .changed();
-                                            }
-                                        });
-                                    ui.end_row();
-                                    ui.label("Teleport mode");
-                                    egui::ComboBox::from_id_salt("export_teleport")
-                                        .selected_text(match p.teleport_mode.as_str() {
-                                            "HostTeleportsAll" => "Host teleports all",
-                                            "LocalTeleport" => "Local teleport",
-                                            _ => "Multi-instance (default)",
-                                        })
-                                        .show_ui(ui, |ui| {
-                                            for (v, label) in [
-                                                ("MultiInstance", "Multi-instance (default)"),
-                                                ("HostTeleportsAll", "Host teleports all"),
-                                                ("LocalTeleport", "Local teleport"),
+                                            row(ui, "Profile name", &mut p.name, field_w, &mut changed);
+                                            row(ui, "Game name", &mut p.game_name, field_w, &mut changed);
+                                            row(ui, "Creator", &mut p.creator, field_w, &mut changed);
+                                            row(ui, "GameId", &mut p.game_id, field_w, &mut changed);
+                                            row(ui, "Main place id", &mut p.main_place_id, field_w, &mut changed);
+                                            row(ui, "Default UserId", &mut p.default_user_id, field_w, &mut changed);
+                                            row(ui, "Default username", &mut p.default_username, field_w, &mut changed);
+                                            row(ui, "Default display name", &mut p.default_display_name, field_w, &mut changed);
+                                            for (label, value, purpose) in [
+                                                ("Icon", &mut p.icon_path, crate::file_dialog::Purpose::ExportIcon),
+                                                ("Template path", &mut p.template_path, crate::file_dialog::Purpose::ExportTemplate),
+                                                ("Output folder", &mut p.output_dir, crate::file_dialog::Purpose::ExportOutputDir),
+                                                ("Contents folder", &mut p.contents_dir, crate::file_dialog::Purpose::ExportContentsDir),
                                             ] {
-                                                changed |= ui
-                                                    .selectable_value(
-                                                        &mut p.teleport_mode,
-                                                        v.into(),
-                                                        label,
-                                                    )
-                                                    .changed();
+                                                ui.label(label);
+                                                ui.horizontal(|ui| {
+                                                    changed |= ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(value)
+                                                                .desired_width((field_w - 76.0).max(120.0)),
+                                                        )
+                                                        .changed();
+                                                    if ui.button("Browse…").clicked() {
+                                                        pick = Some(purpose);
+                                                    }
+                                                });
+                                                ui.end_row();
+                                            }
+                                            ui.label("Platform");
+                                            egui::ComboBox::from_id_salt("export_platform")
+                                                .selected_text(p.platform.clone())
+                                                .show_ui(ui, |ui| {
+                                                    for v in ["Windows", "Linux"] {
+                                                        changed |= ui
+                                                            .selectable_value(&mut p.platform, v.into(), v)
+                                                            .changed();
+                                                    }
+                                                });
+                                            ui.end_row();
+                                            ui.label("Template");
+                                            egui::ComboBox::from_id_salt("export_template")
+                                                .selected_text(p.template.clone())
+                                                .show_ui(ui, |ui| {
+                                                    for v in ["Client", "Server"] {
+                                                        changed |= ui
+                                                            .selectable_value(&mut p.template, v.into(), v)
+                                                            .changed();
+                                                    }
+                                                });
+                                            ui.end_row();
+                                            ui.label("Teleport mode");
+                                            egui::ComboBox::from_id_salt("export_teleport")
+                                                .selected_text(match p.teleport_mode.as_str() {
+                                                    "HostTeleportsAll" => "Host teleports all",
+                                                    "LocalTeleport" => "Local teleport",
+                                                    _ => "Multi-instance (default)",
+                                                })
+                                                .show_ui(ui, |ui| {
+                                                    for (v, label) in [
+                                                        ("MultiInstance", "Multi-instance (default)"),
+                                                        ("HostTeleportsAll", "Host teleports all"),
+                                                        ("LocalTeleport", "Local teleport"),
+                                                    ] {
+                                                        changed |= ui
+                                                            .selectable_value(
+                                                                &mut p.teleport_mode,
+                                                                v.into(),
+                                                                label,
+                                                            )
+                                                            .changed();
+                                                    }
+                                                });
+                                            ui.end_row();
+                                        });
+                                    ui.add_space(10.0);
+                                    ui.strong("Options");
+                                    egui::Grid::new("export_profile_options")
+                                        .num_columns(2)
+                                        .spacing([18.0, 6.0])
+                                        .show(ui, |ui| {
+                                            for (i, (label, v)) in [
+                                                ("Allow multiplayer", &mut p.allow_multiplayer),
+                                                ("Single-file executable", &mut p.single_file),
+                                                ("Embed places in the executable", &mut p.embed_places),
+                                                ("Compile scripts to bytecode", &mut p.bytecode_scripts),
+                                                ("Encrypt / obfuscate", &mut p.obfuscate),
+                                                (
+                                                    "Allow changing identity in Config",
+                                                    &mut p.allow_config_identity,
+                                                ),
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            {
+                                                changed |= ui.checkbox(v, label).changed();
+                                                if i % 2 == 1 {
+                                                    ui.end_row();
+                                                }
                                             }
                                         });
-                                    ui.end_row();
-                                    ui.label("Template path");
-                                    ui.horizontal(|ui| {
-                                        changed |= ui
-                                            .add(
-                                                egui::TextEdit::singleline(&mut p.template_path)
-                                                    .desired_width(240.0),
-                                            )
-                                            .changed();
-                                        if ui.button("Browse…").clicked() {
-                                            pick =
-                                                Some(crate::file_dialog::Purpose::ExportTemplate);
-                                        }
-                                    });
-                                    ui.end_row();
-                                    ui.label("Output folder");
-                                    ui.horizontal(|ui| {
-                                        changed |= ui
-                                            .add(
-                                                egui::TextEdit::singleline(&mut p.output_dir)
-                                                    .desired_width(240.0),
-                                            )
-                                            .changed();
-                                        if ui.button("Browse…").clicked() {
-                                            pick =
-                                                Some(crate::file_dialog::Purpose::ExportOutputDir);
-                                        }
-                                    });
-                                    ui.end_row();
-                                    ui.label("Contents folder");
-                                    ui.horizontal(|ui| {
-                                        changed |= ui
-                                            .add(
-                                                egui::TextEdit::singleline(&mut p.contents_dir)
-                                                    .desired_width(240.0),
-                                            )
-                                            .changed();
-                                        if ui.button("Browse…").clicked() {
-                                            pick = Some(
-                                                crate::file_dialog::Purpose::ExportContentsDir,
-                                            );
-                                        }
-                                    });
-                                    ui.end_row();
                                 });
-                            ui.add_space(6.0);
-                            for (label, v) in [
-                                ("Allow multiplayer", &mut p.allow_multiplayer),
-                                ("Single-file executable", &mut p.single_file),
-                                ("Embed places in the executable", &mut p.embed_places),
-                                ("Compile scripts to bytecode", &mut p.bytecode_scripts),
-                                ("Encrypt / obfuscate", &mut p.obfuscate),
-                                (
-                                    "Allow changing identity in Config",
-                                    &mut p.allow_config_identity,
-                                ),
-                            ] {
-                                changed |= ui.checkbox(v, label).changed();
-                            }
-                        });
-                    if changed {
-                        self.standalone.persist();
-                    }
+                            });
+                        if changed {
+                            self.standalone.persist();
+                        }
+                    });
                 });
                 ui.separator();
                 if let Some(proj) = &self.standalone.offline {
@@ -915,21 +1109,22 @@ impl Editor {
                         proj.places.len()
                     ));
                 } else {
-                    ui.label("No offline project open: only the current place is packed.");
+                    ui.label("No offline project open. Save as Offline Project first; standalones only export from an offline project.");
                 }
                 if let Some(notice) = &self.standalone.notice {
-                    ui.label(notice.clone());
+                    ui.add(egui::Label::new(notice.clone()).wrap());
                 }
                 ui.horizontal(|ui| {
+                    let can_export = !busy && self.standalone.offline.is_some();
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Export"))
+                        .add_enabled(can_export, egui::Button::new("Export"))
                         .clicked()
                     {
                         do_export = true;
                     }
                     if busy {
                         ui.spinner();
-                        ui.label("Exporting…");
+                        ui.label("Crawling assets, then exporting…");
                     }
                 });
             });
@@ -963,7 +1158,7 @@ impl Editor {
         purpose: &crate::file_dialog::Purpose,
         path: PathBuf,
     ) {
-        self.standalone.ensure_loaded();
+        self.standalone_ensure_profiles();
         let sel = self.standalone.selected;
         let p = &mut self.standalone.profiles[sel];
         match purpose {
@@ -988,7 +1183,13 @@ impl Editor {
         if self.standalone.export_rx.is_some() {
             return;
         }
-        self.standalone.ensure_loaded();
+        self.standalone_ensure_profiles();
+        if self.standalone.offline.is_none() {
+            let msg = "Export to Standalone needs an offline project:                        use File > Save as Offline Project first, then export from it.";
+            self.standalone.notice = Some(msg.into());
+            self.warn(msg);
+            return;
+        }
         let draft = self.standalone.profiles[self.standalone.selected].clone();
         // Bundled templates live in templates/ beside the studio exe
         // (windows-client.exe, windows-server.exe, linux-client,
@@ -1050,10 +1251,10 @@ impl Editor {
             template_path,
             output_dir: PathBuf::from(draft.output_dir.trim()),
             contents_dir: if draft.contents_dir.trim().is_empty() {
-                // Default: the studio's downloaded contents, so the
-                // standalone runs fully offline.
-                let dir = rustudio_core::assets::content_dir();
-                dir.is_dir().then_some(dir)
+                // Default: the whole Studio contents root (content/ +
+                // ExtraContent/ + PlatformContent/), so the standalone
+                // runs fully offline.
+                studio_contents_root()
             } else {
                 Some(PathBuf::from(draft.contents_dir.trim()))
             },
@@ -1064,13 +1265,20 @@ impl Editor {
                 .map(|p| vec![p.root.join("assets")])
                 .unwrap_or_default(),
         };
+        // Force-unload + re-request every referenced asset before
+        // packing, so the export crawls anything only held in
+        // memory/cache (StarterCharacter included).
+        let crawl_ids = self.standalone_project_asset_ids();
+        self.game.assets.trim_memory();
+        self.game.textures.evict_all_loose();
         let (tx, rx) = channel();
         self.standalone.export_rx = Some(rx);
-        self.standalone.notice = Some("Exporting…".into());
+        self.standalone.notice = Some("Crawling assets, then exporting…".into());
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new()
             .name("standalone-export".into())
             .spawn(move || {
+                let crawl = rustudio_core::assets::force_recrawl_assets(&crawl_ids);
                 let result = export_standalone(&request).map(|report| {
                     let mut msg = format!(
                         "Export finished: {} ({} place(s), {} asset(s){})",
@@ -1079,6 +1287,15 @@ impl Editor {
                         report.assets_packed,
                         if report.single_file { ", single file" } else { "" }
                     );
+                    msg.push_str(&format!(
+                        "\nAsset crawl: {} requested, {} cached, {} failed",
+                        crawl.requested,
+                        crawl.cached,
+                        crawl.failed.len()
+                    ));
+                    for (id, e) in crawl.failed.iter().take(5) {
+                        msg.push_str(&format!("\n  asset {id}: {e}"));
+                    }
                     for w in &report.warnings {
                         msg.push_str(&format!("\nWarning: {w}"));
                     }
@@ -1154,7 +1371,24 @@ impl Editor {
                      does the same for the open place.",
                 );
                 ui.separator();
-                ui.strong("Assets");
+                ui.horizontal(|ui| {
+                    ui.strong("Assets");
+                    if ui
+                        .add_enabled(
+                            self.standalone.crawl_rx.is_none(),
+                            egui::Button::new("Re-crawl all assets"),
+                        )
+                        .on_hover_text(
+                            "Unload and re-request every referenced asset,                              caching successful responses into assets/",
+                        )
+                        .clicked()
+                    {
+                        self.standalone_start_crawl(false, "manual re-crawl");
+                    }
+                    if self.standalone.crawl_rx.is_some() {
+                        ui.spinner();
+                    }
+                });
                 let assets_dir = proj.root.join("assets");
                 match std::fs::read_dir(&assets_dir) {
                     Ok(entries) => {

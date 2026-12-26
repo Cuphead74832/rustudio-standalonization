@@ -164,7 +164,8 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// - `<output>/contents/...` plus `<output>/contents/gameasseting/<asset>`
 ///   in a folder export; nothing in single-file mode.
 /// - `<output>/places/<PlaceId>.rbxl` when places are not embedded.
-/// - `<output>/export-manifest.json`: the manifest, for inspection.
+/// - `<output>/export-manifest.json`: the manifest, for inspection
+///   (folder exports only; single-file writes just the exe).
 ///
 /// DataStore savefiles are never copied or packed, in any mode.
 pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
@@ -176,17 +177,26 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
             req.template_path.display()
         ));
     }
-    if let Some(icon) = &profile.icon_path {
-        if icon.is_file() {
-            warnings.push(
-                "icon_path is set but embedding an icon into the exe is not implemented yet; \
-                 the template's icon is kept"
-                    .to_string(),
-            );
-        } else {
+    // The profile icon rides in the payload (menu + window icon in every
+    // mode) and, on Windows, is embedded as the exe's icon resource.
+    let icon_bytes: Option<Vec<u8>> = match &profile.icon_path {
+        Some(icon) if icon.is_file() => match std::fs::read(icon) {
+            Ok(bytes) if !bytes.is_empty() => Some(bytes),
+            Ok(_) => {
+                warnings.push(format!("icon {} is empty; ignored", icon.display()));
+                None
+            }
+            Err(e) => {
+                warnings.push(format!("icon {} could not be read ({e}); ignored", icon.display()));
+                None
+            }
+        },
+        Some(icon) => {
             warnings.push(format!("icon {} does not exist; ignored", icon.display()));
+            None
         }
-    }
+        None => None,
+    };
 
     // Places: every .rbxl in the offline project, plus the current place.
     let mut place_files: Vec<(PlaceEntry, PathBuf)> = Vec::new();
@@ -280,8 +290,17 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
     // ended up inside it.
     let mut contents: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     if let Some(dir) = &req.contents_dir {
-        if dir.is_dir() {
-            gather_files(dir, &mut contents, &mut warnings)?;
+        // Accept either the Studio root (content/ + ExtraContent/ +
+        // PlatformContent/) or its content/ subfolder; ship the root.
+        let root = if dir.file_name().is_some_and(|n| n == "content")
+            && dir.parent().is_some_and(|parent| parent.join("ExtraContent").is_dir())
+        {
+            dir.parent().unwrap().to_path_buf()
+        } else {
+            dir.clone()
+        };
+        if root.is_dir() {
+            gather_files(&root, &mut contents, &mut warnings)?;
         } else {
             warnings.push(format!("contents folder {} does not exist", dir.display()));
         }
@@ -341,12 +360,36 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
         places: payload_places,
         assets: payload_assets,
         contents: payload_contents,
+        icon: icon_bytes,
     };
     let exe_path = req.output_dir.join(exe_file_name(profile));
-    append_payload_to_exe(&req.template_path, &exe_path, &payload)?;
+    // Windows: embed the profile icon as the exe's .ico resource before
+    // appending the payload (the template ships no resource section).
+    let mut icon_template: Option<PathBuf> = None;
+    if profile.platform == TargetPlatform::Windows {
+        if let Some(icon) = &profile.icon_path {
+            if icon.is_file() {
+                match embed_windows_icon(&req.template_path, icon, &req.output_dir) {
+                    Ok(path) => icon_template = Some(path),
+                    Err(e) => warnings.push(format!(
+                        "could not embed icon {} into the exe ({e}); template icon kept",
+                        icon.display()
+                    )),
+                }
+            }
+        }
+    }
+    let template_for_payload = icon_template.as_deref().unwrap_or(&req.template_path);
+    let append_result = append_payload_to_exe(template_for_payload, &exe_path, &payload);
+    if let Some(path) = &icon_template {
+        let _ = std::fs::remove_file(path);
+    }
+    append_result?;
     // Runtime DLLs shipped beside the template (mingw libstdc++ etc.)
-    // travel with the exported game.
-    if let Some(template_dir) = req.template_path.parent() {
+    // travel with the exported game — except single-file, which must
+    // stay one file (current templates link statically and need none).
+    if !profile.single_file {
+        if let Some(template_dir) = req.template_path.parent() {
         if let Ok(entries) = std::fs::read_dir(template_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -357,14 +400,18 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
                 }
             }
         }
+        }
     }
 
-    let manifest_text = serde_json::to_string_pretty(&manifest)
+    // Single-file means one file: no sidecar manifest either.
+    if !profile.single_file {
+        let manifest_text = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("export manifest: {e}"))?;
-    write_file(
-        &req.output_dir.join("export-manifest.json"),
-        manifest_text.as_bytes(),
-    )?;
+        write_file(
+            &req.output_dir.join("export-manifest.json"),
+            manifest_text.as_bytes(),
+        )?;
+    }
 
     Ok(ExportReport {
         exe_path,
@@ -373,4 +420,29 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
         single_file: profile.single_file,
         warnings,
     })
+}
+
+/// Copies the template to a temp file in `out_dir` with `icon` embedded
+/// as its main icon resource (RT_GROUP_ICON/RT_ICON, the .ico Windows
+/// Explorer shows). Pure-Rust PE editing via editpe; works on templates
+/// with no resource section at all.
+fn embed_windows_icon(template: &Path, icon: &Path, out_dir: &Path) -> Result<PathBuf, String> {
+    let template_str = template.to_str().ok_or("template path is not UTF-8")?;
+    let icon_str = icon.to_str().ok_or("icon path is not UTF-8")?;
+    let mut image = editpe::Image::parse_file(template_str)
+        .map_err(|e| format!("parsing template: {e}"))?;
+    let mut resources = image.resource_directory().cloned().unwrap_or_default();
+    resources
+        .set_main_icon_file(icon_str)
+        .map_err(|e| format!("setting icon: {e}"))?;
+    image
+        .set_resource_directory(resources)
+        .map_err(|e| format!("writing resources: {e}"))?;
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("creating {}: {e}", out_dir.display()))?;
+    let tmp = out_dir.join(".template-with-icon.exe");
+    image
+        .write_file(tmp.to_str().ok_or("output path is not UTF-8")?)
+        .map_err(|e| format!("writing icon template: {e}"))?;
+    Ok(tmp)
 }

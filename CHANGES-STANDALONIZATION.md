@@ -33,3 +33,23 @@ Windows studio/templates import no libstdc++/libgcc/libwinpthread DLLs.
 Standalones are for personal use/preservation and sharing with friends;
 they include the contents folder and must not be publicly distributed or
 monetized. See the in-app export disclaimer.
+
+Fix round (2026-12-26, Cuppy's Windows test report):
+- Asset crawling force-unloads and re-requests every referenced asset on
+  offline-project creation, missing assets on project load, and all
+  assets before export (bypassing memory/disk/project caches); only
+  successful responses are cached into the project. Script numeric ids
+  (require/LoadAsset) and a StarterCharacter/HumanoidDescription pass
+  are included in enumeration. Project Tree has a Re-crawl button.
+- Standalone menu: no loading bar, no year, no creator checkmark.
+- Export Profiles window reformatted (bounded size, stacked options).
+- Ctrl+C copy works during playtest when Explorer/a Studio tool/the
+  Server view owns the keyboard; paste after Stop works.
+- Export profiles live in the offline project (export-profiles.json),
+  not the studio config. Standalones only export from an offline
+  project.
+- Single-file exports write literally one file; contents ship as the
+  whole Studio root (content/ + ExtraContent/ + PlatformContent/) and
+  the runtime resolves them from the bundle with no internet fetch.
+- Profile icon is embedded as the Windows exe icon resource and used
+  as menu/window icon on every platform.

@@ -731,9 +731,14 @@ pub fn run() -> eframe::Result<()> {
     if !bench_mode {
         wgpu_options.surface.present_mode = eframe::egui_wgpu::wgpu::PresentMode::AutoVsync;
     }
+    let mut viewport =
+        egui::ViewportBuilder::default().with_inner_size([width as f32, height as f32]);
+    if let Some(icon) = standalone.as_ref().and_then(|app| app.window_icon()) {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default().with_inner_size([width as f32, height as f32]),
+        viewport,
         wgpu_options,
         ..Default::default()
     };

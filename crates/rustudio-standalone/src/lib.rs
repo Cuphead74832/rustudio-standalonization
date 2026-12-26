@@ -177,6 +177,10 @@ pub struct Payload {
     pub places: Vec<(PlaceEntry, Vec<u8>)>,
     pub assets: Vec<(String, Vec<u8>)>,
     pub contents: Vec<(String, Vec<u8>)>,
+    /// The export profile's icon image bytes (png/jpg), for the menu and
+    /// the runtime window icon in every export mode. On Windows it is
+    /// also embedded as the exe's icon resource.
+    pub icon: Option<Vec<u8>>,
 }
 
 #[cfg(test)]
@@ -217,6 +221,7 @@ mod tests {
             places: vec![(entry, b"fake rbxl bytes".to_vec())],
             assets: vec![("456".to_string(), vec![1, 2, 3, 4])],
             contents: vec![("textures/a.txt".to_string(), b"hello".to_vec())],
+            icon: Some(vec![9, 8, 7]),
         }
     }
 
@@ -420,6 +425,10 @@ mod tests {
         assert_eq!(report.exe_path, out_single.join("My Game"));
         assert!(report.single_file);
         assert!(!out_single.join("contents").exists());
+        assert!(
+            !out_single.join("export-manifest.json").exists(),
+            "single-file writes just the exe"
+        );
         let payload = read_payload_from_exe(&report.exe_path).unwrap().unwrap();
         assert_eq!(payload.assets.len(), 1);
         assert_eq!(payload.contents.len(), 1);

@@ -3,7 +3,7 @@
 //!   --template <player-binary> --out <dir> [--project <offline-project-dir>]
 //!   [--contents <dir>] [--game-name <name>] [--creator <name>]
 //!   [--game-id <n>] [--main-place-id <n>] [--platform windows|linux]
-//!   [--kind client|server] [--single-file] [--no-multiplayer]
+//!   [--kind client|server] [--single-file] [--no-multiplayer] [--icon <png>]
 //!   [--no-embed] [--no-bytecode] [--no-obfuscate]
 
 use std::path::PathBuf;
@@ -57,6 +57,7 @@ fn main() {
                 }
             }
             "--single-file" => profile.single_file = true,
+            "--icon" => profile.icon_path = Some(PathBuf::from(next(&args, &mut i))),
             "--no-multiplayer" => profile.allow_multiplayer = false,
             "--no-embed" => profile.embed_places = false,
             "--no-bytecode" => profile.bytecode_scripts = false,

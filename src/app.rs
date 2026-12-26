@@ -3721,10 +3721,18 @@ impl Editor {
             return false;
         }
         // Test controls work even while typing in a script.
-        // While playing, unbind all Ctrl/Cmd shortcuts so game controls (e.g.
-        // Ctrl+WASD, Ctrl+S, Ctrl+C/V/D) don't trigger Studio actions or spam
-        // playtest warnings.
+        // While playing, unbind Ctrl/Cmd shortcuts so game controls (e.g.
+        // Ctrl+WASD, Ctrl+S, Ctrl+V/D) don't trigger Studio actions or spam
+        // playtest warnings. Copy is the one exception when the editor owns
+        // the keyboard (Explorer focused, a Studio tool picked, or the
+        // Server/Run view where the game is not consuming keys): copying is
+        // non-mutating, and the Studio workflow is click the character in
+        // Explorer during a playtest, Ctrl+C, Stop, Ctrl+V.
         let suppress_ctrl = self.game.is_playing();
+        let editor_owns_keys = self.explorer.focused
+            || self.game.studio_tool
+            || !self.game.play_game_input();
+        let copy_allowed = !suppress_ctrl || editor_owns_keys;
         let uses_ctrl = |ks: &egui::KeyboardShortcut| ks.modifiers.command || ks.modifiers.ctrl;
         let global_bindings = self.ui.shortcuts.global_bindings().to_vec();
         let mut fired_global: Option<&'static str> = None;
@@ -3829,7 +3837,7 @@ impl Editor {
         // most-modifiers-first so custom multi-modifier bindings always win.
         let mut non_global = self.ui.shortcuts.non_global_bindings().to_vec();
         if client_keys {
-            non_global.retain(|(_, a)| matches!(*a, "delete" | "rename"));
+            non_global.retain(|(_, a)| matches!(*a, "delete" | "rename" | "copy"));
         }
         let os_copy = self.ui.shortcuts.uses_os_clipboard_event("copy");
         let os_cut = self.ui.shortcuts.uses_os_clipboard_event("cut");
@@ -3885,7 +3893,7 @@ impl Editor {
                     if !enabled {
                         continue;
                     }
-                    if suppress_ctrl && uses_ctrl(&ks) {
+                    if suppress_ctrl && uses_ctrl(&ks) && !(action == "copy" && copy_allowed) {
                         continue;
                     }
                     // Don't pop up menus or toggle overlays (e.g. Alt+S / Alt+W /
@@ -3921,20 +3929,20 @@ impl Editor {
             }
             // egui turns default Ctrl+C/X/V into clipboard events.
             let paste_shift = std::mem::take(&mut self.pending_paste_into);
-            if !suppress_ctrl {
+            if copy_allowed {
                 for ev in &i.events {
                     match ev {
                         egui::Event::Copy if os_copy => triggered_editor.push("copy"),
-                        egui::Event::Cut if os_cut => triggered_editor.push("cut"),
+                        egui::Event::Cut if os_cut && !suppress_ctrl => triggered_editor.push("cut"),
                         // egui-winit sends Ctrl+V and Ctrl+Shift+V as Paste (or our
                         // raw_input_hook injects an empty Paste when the OS clipboard
                         // holds only custom binary MIME data); Shift means Paste Into.
-                        egui::Event::Paste(_) if (i.modifiers.shift || paste_shift) && os_paste_into => {
+                        egui::Event::Paste(_) if !suppress_ctrl && (i.modifiers.shift || paste_shift) && os_paste_into => {
                             if !triggered_editor.contains(&"paste_into") {
                                 triggered_editor.push("paste_into");
                             }
                         }
-                        egui::Event::Paste(_) if !(i.modifiers.shift || paste_shift) && os_paste => {
+                        egui::Event::Paste(_) if !suppress_ctrl && !(i.modifiers.shift || paste_shift) && os_paste => {
                             triggered_editor.push("paste");
                         }
                         _ => {}
@@ -9130,13 +9138,36 @@ mod insert_gui_tests {
             "Ctrl+Shift+K during play must not open Command Palette"
         );
 
-        // OS Copy event (Ctrl+C) must not copy selection during play.
+        // OS Copy event (Ctrl+C) with the game owning the keyboard must
+        // not copy the selection during play.
         ed.clipboard = None;
+        ed.explorer.focused = false;
         run_events(ed, vec![egui::Event::Copy], ctrl);
         assert!(
             ed.clipboard.is_none(),
-            "Ctrl+C during play must not copy selection"
+            "Ctrl+C during play with game focus must not copy selection"
         );
+
+        // With Explorer focused, Ctrl+C copies during play (the character
+        // workflow), and the copy pastes after Stop.
+        let play_ws = ed
+            .game
+            .doc
+            .find_child(ed.game.doc.dom.root_ref(), "Workspace")
+            .expect("Workspace");
+        let play_part = ed
+            .game
+            .doc
+            .find_named(play_ws, "PlayCtrlPart")
+            .expect("part replicated to play doc");
+        ed.game.doc.selection = vec![play_part];
+        ed.explorer.focused = true;
+        run_events(ed, vec![egui::Event::Copy], ctrl);
+        assert!(
+            ed.clipboard.is_some(),
+            "Ctrl+C with Explorer focused during play must copy"
+        );
+        ed.explorer.focused = false;
 
         // Non-Ctrl global shortcut (F1) still opens Command Palette while playing.
         run_events(
@@ -9156,9 +9187,22 @@ mod insert_gui_tests {
         );
         ed.ui.command_palette.open = false;
 
-        // After stopping playtest, Ctrl+Shift+K works again.
+        // After stopping playtest, the in-play copy pastes into the edit doc.
         ed.stop_play();
         assert!(!ed.game.is_playing());
+        let edit_ws = ed
+            .game
+            .doc
+            .find_child(ed.game.doc.dom.root_ref(), "Workspace")
+            .expect("Workspace");
+        let before_paste = ed.game.doc.dom.get_by_ref(edit_ws).unwrap().children().len();
+        ed.game.doc.selection = vec![edit_ws];
+        ed.paste(false);
+        assert_eq!(
+            ed.game.doc.dom.get_by_ref(edit_ws).unwrap().children().len(),
+            before_paste + 1,
+            "copy made during play must paste after Stop"
+        );
         run_events(
             ed,
             vec![egui::Event::Key {

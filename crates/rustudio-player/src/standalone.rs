@@ -219,7 +219,9 @@ mod imp {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64) {
+        // Compare contents, not just length: a re-exported game in the
+        // same folder must not serve stale same-size places/assets.
+        if std::fs::read(&path).is_ok_and(|existing| existing == bytes) {
             return;
         }
         let _ = std::fs::write(&path, bytes);
@@ -250,6 +252,9 @@ mod imp {
         let Some(payload) = payload else {
             return Ok(None);
         };
+        // A standalone never fetches anything: no Studio-content
+        // download, no asset delivery (bundled gameasseting only).
+        std::env::set_var("RUSTUDIO_NO_STUDIO_FETCH", "1");
         let profile = payload.manifest.profile.clone();
         let main_place_id = if payload.manifest.main_place_id != 0 {
             payload.manifest.main_place_id
@@ -313,7 +318,8 @@ mod imp {
         for (path, bytes) in &payload.assets {
             write_extracted(&cache_dir.join("contents").join("gameasseting"), path, bytes);
         }
-        let icon_bytes = payload
+        let icon_bytes = payload.icon.clone().or_else(|| {
+            payload
             .assets
             .iter()
             .chain(payload.contents.iter())
@@ -322,7 +328,8 @@ mod imp {
                 lower.contains("icon")
                     && (lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg"))
             })
-            .map(|(_, bytes)| bytes.clone());
+            .map(|(_, bytes)| bytes.clone())
+        });
         // Folder exports keep contents/ (with gameasseting/) beside the
         // exe; single-file exports serve everything from the cache.
         let beside_gameasseting = exe_dir.join("contents").join("gameasseting");
@@ -335,9 +342,20 @@ mod imp {
         rustudio_core::assets::set_standalone_offline(Some(offline_dir));
         // Bundled contents (PlayerScripts etc.) resolve from the export's
         // contents folder, beside the exe or extracted to the cache.
+        // Root layout: contents/{content,ExtraContent,PlatformContent}.
+        // Legacy exports packed only the content/ subfolder's files
+        // directly under contents/; point content_dir at that instead of
+        // falling back to whatever Studio content this machine has.
         for contents in [exe_dir.join("contents"), cache_dir.join("contents")] {
             if contents.join("ExtraContent/scripts/PlayerScripts").is_dir() {
                 std::env::set_var("RUSTUDIO_STUDIO_DIR", &contents);
+                if contents.join("content").is_dir() {
+                    std::env::set_var("RUSTUDIO_CONTENT_DIR", contents.join("content"));
+                }
+                break;
+            }
+            if contents.join("fonts").is_dir() || contents.join("textures").is_dir() {
+                std::env::set_var("RUSTUDIO_CONTENT_DIR", &contents);
                 break;
             }
         }
@@ -1136,6 +1154,19 @@ mod imp {
             self.rt.game_name.clone()
         }
 
+        /// The profile icon as a window icon (Linux templates and the
+        /// running window on Windows; the exe resource is set at export).
+        pub fn window_icon(&self) -> Option<egui::IconData> {
+            let bytes = self.rt.icon_bytes.as_ref()?;
+            let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+            let (width, height) = img.dimensions();
+            Some(egui::IconData {
+                rgba: img.into_raw(),
+                width,
+                height,
+            })
+        }
+
         fn live_ids(&self, place_id: u64) -> Option<(u64, u64)> {
             live_ids(&self.rt, place_id)
         }
@@ -1501,22 +1532,13 @@ mod imp {
         }
 
         /// Joinscript-style menu: black background, icon in tilted frames,
-        /// game name large, creator under it, year top-right, thin bar
-        /// along the bottom. Buttons in exact order: Play, Play Offline,
+        /// game name large, creator under it. Buttons in exact order: Play, Play Offline,
         /// Connect, Config (Play/Connect absent without multiplayer).
         fn menu_frame(&mut self, game: &mut Game, host: &mut dyn GameHost, ui: &mut egui::Ui) {
             let ctx = ui.ctx().clone();
             let rect = ui.available_rect_before_wrap();
             let painter = ui.painter().clone();
             painter.rect_filled(rect, 0.0, egui::Color32::BLACK);
-            let year = chrono::Local::now().format("%Y").to_string();
-            painter.text(
-                egui::pos2(rect.right() - 18.0, rect.top() + 14.0),
-                egui::Align2::RIGHT_TOP,
-                year,
-                egui::FontId::proportional(15.0),
-                egui::Color32::from_gray(170),
-            );
             let cx = rect.center().x;
             let icon_size = 150.0_f32.min(rect.height() * 0.24);
             let icon_center = egui::pos2(cx, rect.top() + rect.height() * 0.20);
@@ -1569,29 +1591,11 @@ mod imp {
                 painter.text(
                     egui::pos2(cx, name_y + 40.0),
                     egui::Align2::CENTER_CENTER,
-                    format!("by {}  ✓", self.rt.creator),
+                    format!("by {}", self.rt.creator),
                     egui::FontId::proportional(19.0),
                     egui::Color32::from_gray(190),
                 );
             }
-            // Thin progress-style bar along the bottom.
-            let bar_y = rect.bottom() - 26.0;
-            painter.rect_filled(
-                egui::Rect::from_min_max(egui::pos2(rect.left() + 40.0, bar_y), egui::pos2(rect.right() - 40.0, bar_y + 3.0)),
-                1.5,
-                egui::Color32::from_gray(55),
-            );
-            let t = (self.started.elapsed().as_secs_f32() * 0.25) % 1.0;
-            let bar_w = rect.width() - 80.0;
-            painter.rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(rect.left() + 40.0, bar_y),
-                    egui::pos2(rect.left() + 40.0 + bar_w * t, bar_y + 3.0),
-                ),
-                1.5,
-                egui::Color32::WHITE,
-            );
-
             let mut y = name_y + 92.0;
             let button_w = 320.0_f32.min(rect.width() - 80.0);
             let mut button = |ui: &mut egui::Ui, label: &str, y: f32| -> bool {
