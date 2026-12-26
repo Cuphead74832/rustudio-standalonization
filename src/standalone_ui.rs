@@ -184,6 +184,25 @@ impl ProfileDraft {
     }
 }
 
+/// Unique name for a duplicated export profile: `"<name> copy"`, then
+/// `"<name> copy 2"`, `"<name> copy 3"`, … — the first candidate not
+/// already taken by an existing profile.
+fn unique_duplicate_profile_name(name: &str, existing: &[&str]) -> String {
+    let base = if name.trim().is_empty() {
+        "Profile"
+    } else {
+        name
+    };
+    let first = format!("{base} copy");
+    if !existing.contains(&first.as_str()) {
+        return first;
+    }
+    (2..)
+        .map(|n| format!("{base} copy {n}"))
+        .find(|candidate| !existing.contains(&candidate.as_str()))
+        .expect("an unused duplicate name always exists")
+}
+
 /// Export profiles as stored in the offline project folder.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -1415,7 +1434,9 @@ impl Editor {
                                 self.standalone.persist();
                             }
                         }
-                        ui.horizontal(|ui| {
+                        // Wrapped: Add + Remove + Duplicate do not fit
+                        // the 150px profile column on one row.
+                        ui.horizontal_wrapped(|ui| {
                             if ui.button("Add").clicked() {
                                 let mut p = ProfileDraft::default();
                                 p.name = format!("Profile {}", self.standalone.profiles.len() + 1);
@@ -1436,6 +1457,29 @@ impl Editor {
                                     .selected
                                     .min(self.standalone.profiles.len() - 1);
                                 self.standalone.persist();
+                            }
+                            if ui.button("Duplicate").clicked() {
+                                if let Some(mut copy) = self
+                                    .standalone
+                                    .profiles
+                                    .get(self.standalone.selected)
+                                    .cloned()
+                                {
+                                    let existing: Vec<&str> = self
+                                        .standalone
+                                        .profiles
+                                        .iter()
+                                        .map(|p| p.name.as_str())
+                                        .collect();
+                                    copy.name =
+                                        unique_duplicate_profile_name(&copy.name, &existing);
+                                    drop(existing);
+                                    let insert_at = (self.standalone.selected + 1)
+                                        .min(self.standalone.profiles.len());
+                                    self.standalone.profiles.insert(insert_at, copy);
+                                    self.standalone.selected = insert_at;
+                                    self.standalone.persist();
+                                }
                             }
                         });
                         ui.add_space(8.0);
@@ -2239,5 +2283,50 @@ impl Editor {
             }
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unique_duplicate_profile_name;
+
+    #[test]
+    fn duplicate_name_is_copy_when_free() {
+        assert_eq!(
+            unique_duplicate_profile_name("Windows Client", &["Windows Client"]),
+            "Windows Client copy"
+        );
+        assert_eq!(unique_duplicate_profile_name("Solo", &[]), "Solo copy");
+    }
+
+    #[test]
+    fn duplicate_name_numbers_past_collisions() {
+        assert_eq!(
+            unique_duplicate_profile_name("X", &["X", "X copy"]),
+            "X copy 2"
+        );
+        assert_eq!(
+            unique_duplicate_profile_name("X", &["X", "X copy", "X copy 2"]),
+            "X copy 3"
+        );
+        // A gap is reused rather than skipping to the end.
+        assert_eq!(
+            unique_duplicate_profile_name("X", &["X", "X copy", "X copy 3"]),
+            "X copy 2"
+        );
+        // Duplicating a copy stacks another "copy".
+        assert_eq!(
+            unique_duplicate_profile_name("X copy", &["X", "X copy"]),
+            "X copy copy"
+        );
+    }
+
+    #[test]
+    fn duplicate_name_falls_back_for_blank_name() {
+        assert_eq!(unique_duplicate_profile_name("", &[""]), "Profile copy");
+        assert_eq!(
+            unique_duplicate_profile_name("  ", &["Profile copy"]),
+            "Profile copy 2"
+        );
     }
 }

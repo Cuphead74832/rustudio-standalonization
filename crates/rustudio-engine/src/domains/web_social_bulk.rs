@@ -7,6 +7,9 @@ use super::*;
 
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     let ctx = lua.create_table()?;
+    // Standalone (exported game) purchase prompts say the purchase is
+    // emulated instead of calling it a Studio test purchase.
+    ctx.set("standalone", crate::standalone::is_standalone())?;
     ctx.set(
         "server",
         lua.create_function(|lua, ()| Ok(world(lua)?.side == Side::Server))?,
@@ -197,7 +200,7 @@ local function render(req)
     end
     list.CanvasSize=UDim2.fromOffset(0,#req.items*28)
     local total_lbl=Instance.new('TextLabel');total_lbl.Name='Price';total_lbl.BackgroundTransparency=1;total_lbl.Position=UDim2.fromOffset(16,216);total_lbl.Size=UDim2.new(1,-32,0,24);total_lbl.TextColor3=Color3.fromRGB(230,230,230);total_lbl.TextSize=16;total_lbl.Text=total>0 and ('Total: R$ '..tostring(total)) or 'Total: Free';total_lbl.Parent=frame
-    local disclaimer=Instance.new('TextLabel');disclaimer.Name='TestPurchaseText';disclaimer.BackgroundTransparency=1;disclaimer.Position=UDim2.fromOffset(16,242);disclaimer.Size=UDim2.new(1,-32,0,34);disclaimer.TextColor3=Color3.fromRGB(190,190,190);disclaimer.TextSize=14;disclaimer.TextWrapped=true;disclaimer.Text='This is a test purchase. Your account will not be charged.';disclaimer.Parent=frame
+    local disclaimer=Instance.new('TextLabel');disclaimer.Name='TestPurchaseText';disclaimer.BackgroundTransparency=1;disclaimer.Position=UDim2.fromOffset(16,242);disclaimer.Size=UDim2.new(1,-32,0,34);disclaimer.TextColor3=Color3.fromRGB(190,190,190);disclaimer.TextSize=14;disclaimer.TextWrapped=true;disclaimer.Text=ctx.standalone and 'This purchase is emulated, you will not be charged. Enjoy :)' or 'This is a test purchase. Your account will not be charged.';disclaimer.Parent=frame
     local cancel=Instance.new('TextButton');cancel.Name='Cancel';cancel.Modal=true;cancel.Size=UDim2.fromOffset(204,40);cancel.Position=UDim2.fromOffset(16,284);cancel.Text='Cancel';cancel.TextSize=18;cancel.Parent=frame
     local buy=Instance.new('TextButton');buy.Name='BuyAll';buy.Modal=true;buy.Size=UDim2.fromOffset(204,40);buy.Position=UDim2.fromOffset(240,284);buy.Text='Buy All';buy.TextSize=18;buy.Parent=frame
     cancel.Activated:Connect(function()module.close(req.token)end)

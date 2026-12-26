@@ -244,34 +244,41 @@ impl PeerLink {
     }
 
     fn recv(&self, joined: bool) -> Result<Option<(ToHost, usize)>, String> {
-        match self {
-            Self::Quic(link) => {
-                let Some(data) = link.recv()? else { return Ok(None) };
-                if data.len() > MAX_GUEST_PACKET_BYTES {
-                    return Err("invalid client packet".into());
-                }
-                let bytes = data.len();
-                let msg = decode_within::<ToHost>(&data, MAX_GUEST_FRAME_BYTES)?;
-                // A standalone guest's identity Hello is the one packet
-                // allowed before the join snapshot goes out.
-                if !joined && !matches!(msg, ToHost::StandaloneHello { .. }) {
-                    return Err("invalid client packet".into());
-                }
-                Ok(Some((msg, bytes)))
-            }
-            Self::Local { rx, .. } => match rx.try_recv() {
-                Ok(msg) => {
-                    if !joined && !matches!(msg, ToHost::StandaloneHello { .. }) {
+        // Before the join snapshot goes out only a standalone guest's
+        // identity Hello is accepted; anything else is dropped, not
+        // an error. A teleporting guest keeps sending input from the
+        // old place until it processes the teleport frame, and
+        // erroring on those packets dropped the destination peer,
+        // leaving the client frozen on the loading screen.
+        for _ in 0..1024 {
+            match self {
+                Self::Quic(link) => {
+                    let Some(data) = link.recv()? else { return Ok(None) };
+                    if data.len() > MAX_GUEST_PACKET_BYTES {
                         return Err("invalid client packet".into());
                     }
-                    Ok(Some((msg, 0)))
+                    let bytes = data.len();
+                    let msg = decode_within::<ToHost>(&data, MAX_GUEST_FRAME_BYTES)?;
+                    if !joined && !matches!(msg, ToHost::StandaloneHello { .. }) {
+                        continue;
+                    }
+                    return Ok(Some((msg, bytes)));
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Err("Play client disconnected".into())
-                }
-            },
+                Self::Local { rx, .. } => match rx.try_recv() {
+                    Ok(msg) => {
+                        if !joined && !matches!(msg, ToHost::StandaloneHello { .. }) {
+                            continue;
+                        }
+                        return Ok(Some((msg, 0)));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        return Err("Play client disconnected".into());
+                    }
+                },
+            }
         }
+        Ok(None)
     }
 }
 
@@ -481,7 +488,24 @@ impl Peer {
     /// A fresh peer over an existing link (standalone teleport: the guest
     /// rejoins another place instance on the same connection, exactly
     /// like a normal join).
-    pub(crate) fn rejoin(id: u64, link: PeerLink, identity: Option<(String, String, i64)>) -> Self {
+    pub(crate) fn rejoin(id: u64, link: PeerLink, identity: Option<(String, String, i64)>, drain_stale: bool) -> Self {
+        // Drain stale guest packets queued from the previous place
+        // (input/calls/bodies referencing its instances). The
+        // destination instance's peer receiving them errored and was
+        // dropped, leaving the teleported client frozen on the
+        // loading screen with its connection dead. The guest's Hello
+        // / teleport request were already consumed by the source
+        // peer / limbo poll before the move.
+        // Only for a teleport rejoin: a fresh join's Hello may
+        // already be queued on the link and must not be drained.
+        if drain_stale {
+            for _ in 0..4096 {
+                match link.recv(true) {
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+        }
         let mut peer = Self::new(id, link);
         peer.standalone_identity = identity;
         peer
@@ -3140,7 +3164,10 @@ impl Guest {
         let start = Instant::now();
         let mut live = false;
         for delivered in 0..recv_limit {
-            if delivered > 0 && game.play.is_some() && start.elapsed() >= budget {
+            // Budget applies during a chunked join too (play is None
+            // then): draining 32 snapshot chunks in one frame froze
+            // the client on teleport to a large place.
+            if delivered > 0 && start.elapsed() >= budget {
                 break;
             }
             let Some(msg) = self.link.recv()? else { break };
@@ -3190,7 +3217,7 @@ impl Guest {
         let recv_start = Instant::now();
         let mut host_msgs_drained = 0u32;
         for delivered in 0..recv_limit {
-            if delivered > 0 && game.play.is_some() {
+            if delivered > 0 {
                 if let Some(budget) = recv_budget {
                     if recv_start.elapsed() >= budget {
                         break;
@@ -9027,6 +9054,121 @@ mod parallel_solo_parity_tests {
             }
             assert_eq!(host.run_luau(Side::Server, "table.clear(_G.got)"), None);
         }
+    }
+
+    /// Standalone guest teleport: the host sends the teleport
+    /// instruction, the guest drops its session and rejoins the
+    /// destination instance over the same link like a normal join,
+    /// then teleports back. Regression test for the client lockup
+    /// (fans ramping) on teleport while the host teleported fine:
+    /// every leg must complete in bounded steps/time, with the old
+    /// place fully unloaded (its marker gone from the guest doc).
+    #[test]
+    fn guest_teleport_rejoin_there_and_back_completes() {
+        fn dest_host(marker: &str) -> Game {
+            let mut host = Game::new(None);
+            host.fixed_dt = Some(1.0 / 60.0);
+            host.keep_game_settings = false;
+            host.doc.ensure_services();
+            let ws = host.doc.workspace().unwrap();
+            host.doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name(marker)
+                    .with_property("Anchored", true)
+                    .with_property("Size", Vector3::new(256.0, 2.0, 256.0))
+                    .with_property(
+                        "CFrame",
+                        CFrame::new(Vector3::new(0.0, -1.0, 0.0), CFrame::identity().orientation),
+                    ),
+            );
+            host.start_play_solo_hosted(RunMode::Play, &mut (), false, None);
+            host.server_front();
+            if let Some(s) = host.play.as_mut() {
+                s.showing = Side::Server;
+            }
+            host.shown_front();
+            host
+        }
+        fn guest_has(pair: &LocalSoloPair, marker: &str) -> bool {
+            let in_doc = |doc: &Document| {
+                doc.workspace()
+                    .is_some_and(|ws| doc.find_named(ws, marker).is_some())
+            };
+            in_doc(&pair.guest_game.doc)
+                || pair
+                    .guest_game
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.other_doc.as_ref())
+                    .is_some_and(in_doc)
+        }
+        let started = Instant::now();
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ws = doc.workspace().unwrap();
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("OriginMarker")
+                    .with_property("Anchored", true),
+            );
+            let sp = doc.find_child(doc.dom.root_ref(), "StarterPlayer").unwrap();
+            let animate = InstanceBuilder::new("LocalScript").with_name("Animate");
+            match doc.find_child(sp, "StarterCharacterScripts") {
+                Some(scripts) => doc.dom.insert(scripts, animate),
+                None => doc.dom.insert(sp, InstanceBuilder::new("StarterCharacterScripts").with_child(animate)),
+            };
+        });
+        pair.wait_character();
+        assert!(guest_has(&pair, "OriginMarker"));
+        let mut host_a = std::mem::replace(&mut pair.host, Game::new(None));
+        // Two legs: A -> B (DestMarker), then B -> A (OriginMarker).
+        for (place_id, marker, gone) in [(222u64, "DestMarker", "OriginMarker"), (111, "OriginMarker", "DestMarker")] {
+            let peer = pair.peers.pop().expect("peer");
+            peer.send_teleport(wire::StandaloneTeleport {
+                place_id,
+                source_place_id: if place_id == 222 { 111 } else { 222 },
+                data_json: None,
+                reserved: false,
+                load_local: false,
+                failed: None,
+            })
+            .expect("send teleport");
+            let link = peer.into_link();
+            // Guest consumes the teleport instruction: session dropped.
+            let kb = PlayKeyboard::unfocused();
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, 1.0 / 60.0, true)
+                .expect("guest teleport tick");
+            assert!(pair.guest_game.play.is_none(), "old session unloaded on teleport");
+            assert!(pair.guest.teleport_notice.take().is_some(), "teleport notice delivered");
+            // Destination instance: fresh slot, same link, normal join.
+            let mut dest = dest_host(marker);
+            let slot = dest.add_play_slot(&mut (), true).unwrap_or_else(|| panic!("dest slot for {marker}, client_count {:?}", dest.play.as_ref().map(|s| s.client_count)));
+            let id = dest.play.as_ref().unwrap().client_ids[slot];
+            pair.peers = vec![Peer::rejoin(id, link, Some(("Player".into(), "Player".into(), 1)), true)];
+            pair.host = dest;
+            let mut joined = false;
+            for _ in 0..600 {
+                pair.step(&kb);
+                if pair.guest_game.play.is_some() && guest_has(&pair, marker) {
+                    joined = true;
+                    break;
+                }
+            }
+            assert!(joined, "guest rejoined destination place {place_id}");
+            assert!(
+                !guest_has(&pair, gone),
+                "previous place fully unloaded ({gone} gone); doc ws children: {:?}; other ws children: {:?}",
+                pair.guest_game.doc.workspace().map(|ws| pair.guest_game.doc.dom.get_by_ref(ws).map(|i| i.children().iter().filter_map(|c| pair.guest_game.doc.dom.get_by_ref(*c).map(|x| x.name.clone())).collect::<Vec<_>>())),
+                pair.guest_game.play.as_ref().and_then(|s| s.other_doc.as_ref()).and_then(|d| d.workspace().map(|ws| d.dom.get_by_ref(ws).map(|i| i.children().iter().filter_map(|c| d.dom.get_by_ref(*c).map(|x| x.name.clone())).collect::<Vec<_>>()))),
+            );
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "guest teleport there and back took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

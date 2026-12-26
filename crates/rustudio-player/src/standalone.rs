@@ -701,7 +701,7 @@ mod imp {
                     match rendered.add_play_slot(host, true) {
                         Some(slot) => {
                             let cid = rendered.play.as_ref().map(|s| s.client_ids[slot]).unwrap_or(0);
-                            self.instances[idx].peers.push(Peer::rejoin(cid, PeerLink::Quic(link), None));
+                            self.instances[idx].peers.push(Peer::rejoin(cid, PeerLink::Quic(link), None, false));
                             rendered.info(format!("Player connecting from {peer_addr}"));
                         }
                         None => eprintln!(
@@ -713,7 +713,7 @@ mod imp {
                     let slot = game.add_play_slot(host, true);
                     if let Some(slot) = slot {
                         let cid = game.play.as_ref().map(|s| s.client_ids[slot]).unwrap_or(0);
-                        self.instances[idx].peers.push(Peer::rejoin(cid, PeerLink::Quic(link), None));
+                        self.instances[idx].peers.push(Peer::rejoin(cid, PeerLink::Quic(link), None, false));
                         game.info(format!("Player connecting from {peer_addr}"));
                     } else {
                         eprintln!(
@@ -761,7 +761,7 @@ mod imp {
             if self.is_rendered(idx) {
                 let slot = rendered.add_play_slot(host, true)?;
                 let cid = rendered.play.as_ref()?.client_ids[slot];
-                self.instances[idx].peers.push(Peer::rejoin(cid, link, identity));
+                self.instances[idx].peers.push(Peer::rejoin(cid, link, identity, true));
                 Some(cid)
             } else {
                 let mut game = self.instances[idx].game.take()?;
@@ -769,7 +769,7 @@ mod imp {
                 let cid = slot.and_then(|slot| game.play.as_ref().map(|s| s.client_ids[slot]));
                 self.instances[idx].game = Some(game);
                 let cid = cid?;
-                self.instances[idx].peers.push(Peer::rejoin(cid, link, identity));
+                self.instances[idx].peers.push(Peer::rejoin(cid, link, identity, true));
                 Some(cid)
             }
         }
@@ -1500,15 +1500,21 @@ mod imp {
                         self.menu_frame(game, host, ui);
                         return;
                     }
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::new().fill(egui::Color32::BLACK))
-                        .show(ui, |ui| {
-                            game.player_viewport(ui, rustudio_core::time::Instant::now());
-                        });
                     if self.loading.is_some()
                         || rustudio_engine::play_teleport::in_flight()
                     {
+                        // Loading/teleporting: the overlay covers the
+                        // screen, so rendering the old place's viewport
+                        // underneath only burns CPU/GPU (fans ramping,
+                        // client appearing frozen) and starves the
+                        // guest tick that drains the join snapshot.
                         self.loading_overlay(ui);
+                    } else {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::new().fill(egui::Color32::BLACK))
+                            .show(ui, |ui| {
+                                game.player_viewport(ui, rustudio_core::time::Instant::now());
+                            });
                     }
                 }
             }
@@ -1697,6 +1703,7 @@ mod imp {
                     self.to_menu(game, host);
                 }
             } else {
+                eprintln!("Teleporting to place {} (waiting for destination join)", tp.place_id);
                 self.loading = Some("Teleporting".into());
             }
         }
@@ -1906,7 +1913,7 @@ mod imp {
                     egui::Color32::from_gray(200),
                 );
             }
-            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
 
         fn loading_overlay(&mut self, ui: &mut egui::Ui) {
@@ -1943,7 +1950,7 @@ mod imp {
                 1.5,
                 egui::Color32::WHITE,
             );
-            ui.ctx().request_repaint();
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
         }
 
         /// Server template: headless main-place server, immediately.

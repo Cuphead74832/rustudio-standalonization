@@ -389,10 +389,10 @@ impl Update {
 }
 
 /// Places with more instances than this join in several snapshot frames.
-pub(super) const JOIN_CHUNK_INSTANCES: usize = 4096;
+pub(super) const JOIN_CHUNK_INSTANCES: usize = 1024;
 /// A snapshot frame stops growing once its estimated plain size reaches
 /// this (a single larger instance, such as a big terrain grid, still goes).
-pub(super) const JOIN_CHUNK_MAX_PLAIN_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const JOIN_CHUNK_MAX_PLAIN_BYTES: usize = 1024 * 1024;
 /// Largest number of instances a guest accepts in its join snapshot.
 const MAX_BOOTSTRAP_INSTANCES: usize = 4_000_000;
 

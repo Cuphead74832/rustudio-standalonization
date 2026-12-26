@@ -95,3 +95,23 @@ no files created; Windows clang/lld build green, SizeOfStackReserve
 0x4000000; exported Windows server subsystem CUI, Wine console output
 to UDP bind (Wine UDP unsupported), no cache files. Maintainer-name
 grep over source tree: zero hits.
+
+## Edit round 4 (2026-12-26)
+1 Export Profiles Duplicate button (deep copy, unique copy/numbered
+name, selected, persisted); 2 client teleport lockup root-caused:
+destination peer (joined=false) errored "invalid client packet" on
+the guest's continuous in-flight input from the previous place and
+was dropped, leaving the client on the loading screen rendering the
+old viewport at unpaced repaint (fans). Fixes: pre-join non-Hello
+packets dropped not errored, stale queue drained on teleport rejoin
+(fresh-join Hello never drained), guest recv budget applies during
+chunked join, join chunks 1024 instances/1 MiB, viewport skipped
+under loading overlay, standalone repaint paced ~120fps/menu 60fps,
+teleport diagnostics line. 3 standalone purchase text exact
+emulated string in regular/bulk/subscription prompts, Studio
+unchanged; error "has not been charged" lines left (true both modes).
+Evidence: new guest teleport there-and-back regression test passes
+(0.88s, previous marker gone each leg); duplicate-name unit tests
+pass; standalone crate tests pass. Real UDP client->server teleport
+not reproducible in this VM (UDP seccomp-blocked); in-process local
+link only, not client-verified.

@@ -158,7 +158,18 @@ impl PlayerApp {
             }
         }
         self.last_work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
-        ctx.request_repaint();
+        // Pace standalone repaints: an unconditional request_repaint
+        // spins as fast as the GPU allows wherever vsync does not cap
+        // it (menu/loading screens especially), ramping fans and
+        // starving network ticks. ~120 fps ceiling; vsync still caps
+        // lower-refresh displays.
+        let work = frame_start.elapsed();
+        let target = std::time::Duration::from_micros(8_333);
+        if work >= target {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(target - work);
+        }
     }
 
     fn frame(&mut self, ui: &mut egui::Ui) {

@@ -99,6 +99,9 @@ pub fn engine_message(
 }
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     let ctx = lua.create_table()?;
+    // Standalone (exported game) purchase prompts say the purchase is
+    // emulated instead of calling it a Studio test purchase.
+    ctx.set("standalone", crate::standalone::is_standalone())?;
     ctx.set(
         "connection",
         lua.create_function(|lua, disconnect: mlua::Function| connection(lua, disconnect))?,
@@ -531,7 +534,7 @@ local function render_subscription(request)
     else
         label('Features','Discounts on items and avatars\nCustomize with profile frames and app themes\nFree private servers\nSend Robux for free',76,148)
         label('Price',request.display_price or '',228,40,22)
-        label('LegalDisclosure',request.trial and ('By clicking “Try it for free,” you agree to the Roblox Subscription Terms. Your free trial will end in '..request.trial..' and you will be charged automatically each month and can cancel at any time.') or 'By subscribing, you agree to the Roblox Subscription Terms. You will be charged automatically each month and can cancel at any time.',276,66,14)
+        label('LegalDisclosure',ctx.standalone and 'This purchase is emulated, you will not be charged. Enjoy :)' or (request.trial and ('By clicking “Try it for free,” you agree to the Roblox Subscription Terms. Your free trial will end in '..request.trial..' and you will be charged automatically each month and can cancel at any time.') or 'By subscribing, you agree to the Roblox Subscription Terms. You will be charged automatically each month and can cancel at any time.'),276,66,14)
     end
     local close=Instance.new('TextButton');close.Name='CloseAffordance';close.Text='×';close.Size=UDim2.fromOffset(32,32);close.Position=UDim2.new(1,-40,0,8);close.Parent=frame
     close.Activated:Connect(function()module.close(request.token)end)
@@ -556,7 +559,7 @@ local function render(request)
     local prompt_verb=request.kind=='Subscription' and 'subscribe to' or 'buy'
     local label=Instance.new('TextLabel');label.Name='Message';label.Size=UDim2.new(1,-32,0,76);label.Position=UDim2.fromOffset(16,56);label.BackgroundTransparency=1;label.TextColor3=Color3.new(1,1,1);label.TextSize=18;label.TextWrapped=true;label.Text=request.error and (request.message or 'Your purchase failed because something went wrong. Your account has not been charged. Please try again later.') or ('Would you like to '..prompt_verb..' "'..(request.name or tostring(request.id or ''))..'"?');label.Parent=frame
     local price=Instance.new('TextLabel');price.Name='Price';price.Size=UDim2.new(1,-32,0,28);price.Position=UDim2.fromOffset(16,138);price.BackgroundTransparency=1;price.TextColor3=Color3.fromRGB(230,230,230);price.TextSize=16;price.Text=price_text(request);price.Visible=not request.error;price.Parent=frame
-    local disclaimer=Instance.new('TextLabel');disclaimer.Name='TestPurchaseText';disclaimer.Size=UDim2.new(1,-32,0,42);disclaimer.Position=UDim2.fromOffset(16,172);disclaimer.BackgroundTransparency=1;disclaimer.TextColor3=Color3.fromRGB(190,190,190);disclaimer.TextSize=14;disclaimer.TextWrapped=true;disclaimer.Text='This is a test purchase. Your account will not be charged.';disclaimer.Visible=not request.error;disclaimer.Parent=frame
+    local disclaimer=Instance.new('TextLabel');disclaimer.Name='TestPurchaseText';disclaimer.Size=UDim2.new(1,-32,0,42);disclaimer.Position=UDim2.fromOffset(16,172);disclaimer.BackgroundTransparency=1;disclaimer.TextColor3=Color3.fromRGB(190,190,190);disclaimer.TextSize=14;disclaimer.TextWrapped=true;disclaimer.Text=ctx.standalone and 'This purchase is emulated, you will not be charged. Enjoy :)' or 'This is a test purchase. Your account will not be charged.';disclaimer.Visible=not request.error;disclaimer.Parent=frame
     local cancel=Instance.new('TextButton');cancel.Name='Cancel';cancel.Modal=true;cancel.Size=UDim2.fromOffset(192,40);cancel.Position=UDim2.fromOffset(16,248);cancel.Text=request.error and 'OK' or 'Cancel';cancel.TextSize=18;cancel.Parent=frame
     local buy=Instance.new('TextButton');buy.Name='Buy';buy.Modal=true;buy.Size=UDim2.fromOffset(192,40);buy.Position=UDim2.fromOffset(232,248);buy.Text=request.kind=='Subscription' and 'Subscribe' or 'Buy';buy.TextSize=18;buy.Visible=not request.error;buy.Parent=frame
     local close=Instance.new('TextButton');close.Name='CloseAffordance';close.Text='×';close.Size=UDim2.fromOffset(32,32);close.Position=UDim2.new(1,-40,0,8);close.Parent=frame

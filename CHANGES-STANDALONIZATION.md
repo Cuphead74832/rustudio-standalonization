@@ -89,3 +89,16 @@ Edit round 2 (2026-12-26, the test report):
   no double place parse); client teleport fully unloads previous place
   (terrain/grass/sky/GUI/sounds); chat microphone button never created
   (no voice backend: eligibility and default voice always off).
+- Edit round 4: Export Profiles Duplicate button (deep copy, unique
+  "X copy"/numbered name, copy becomes selected, persisted to the
+  project export-profiles.json); client teleport lockup fixed (the
+  destination instance's peer errored on the guest's in-flight input
+  packets from the previous place and was dropped, freezing the
+  client on the loading screen — pre-join non-Hello packets are now
+  dropped, stale queued packets drained on teleport rejoin, guest
+  snapshot drain is time-budgeted during chunked joins with smaller
+  join chunks, the old place's viewport is not rendered under the
+  loading overlay, and standalone repaints are paced); standalone
+  purchase prompts say "This purchase is emulated, you will not be
+  charged. Enjoy :)" (regular, bulk, and subscription prompts;
+  Studio text unchanged).
