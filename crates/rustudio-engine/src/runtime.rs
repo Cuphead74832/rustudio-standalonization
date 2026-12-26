@@ -2519,7 +2519,9 @@ impl World {
             guest_touch_interest: None,
             unreliable_rate: remote_xfer::UnreliableRateTracker::default(),
             time: 0.0,
-            is_studio: true,
+            // A standalone (exported game) is not Studio: anything that
+            // detects running in Studio must answer false there.
+            is_studio: !crate::standalone::is_standalone(),
             load_module_enabled: false,
             distributed_game_time: 0.0,
             time_advanced_this_frame: false,
@@ -20120,19 +20122,64 @@ fn native_drain(lua: &Lua) {
 
 /// Compiles a script's Source with `script` bound in its own environment,
 /// in Luau VM `vm` (`globals_parity::actor_vm`; None: the main one).
+/// Standalone exports store pre-compiled script bytecode in Source as
+/// this marker + base64 (BinaryString Source does not survive the
+/// reflection-DB binary reader). Keep in sync with
+/// rustudio-standalone's place transform.
+const BYTECODE_SOURCE_PREFIX: &str = "\\0RUSTUDIO-BYTECODE-V1:";
+
+fn decode_bytecode_source(source: &str) -> Option<Vec<u8>> {
+    let b64 = source.strip_prefix(BYTECODE_SOURCE_PREFIX)?;
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = b64.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        if chunk.len() < 2 { return None; }
+        let v: Vec<Option<u8>> = chunk.iter().map(|&c| if c == b'=' { None } else { val(c) }).collect();
+        let a = v[0]?; let b = v[1]?;
+        out.push((a << 2) | (b >> 4));
+        if let Some(c) = v.get(2).copied().flatten() {
+            out.push(((b & 15) << 4) | (c >> 2));
+            if let Some(d) = v.get(3).copied().flatten() {
+                out.push(((c & 3) << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
 fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Function> {
-    let (source, name, core) = {
+    let (source, bytecode, name, core) = {
         let mut w = world(lua)?;
-        let src = match w.queued_sources.remove(&r) {
-            Some(s) => s,
+        // Standalone exports store pre-compiled Luau bytecode in Source as
+        // a BinaryString (it is not valid UTF-8, so the binary reader keeps
+        // it as bytes); load it as a binary chunk below.
+        let (src, bytecode) = match w.queued_sources.remove(&r) {
+            Some(s) => match decode_bytecode_source(&s) {
+                Some(b) => (String::new(), Some(b)),
+                None => (s, None),
+            },
             None => match w.d().prop(r, "Source") {
-                Some(Variant::String(s)) => s,
-                _ => String::new(),
+                Some(Variant::String(s)) => match decode_bytecode_source(&s) {
+                    Some(b) => (String::new(), Some(b)),
+                    None => (s, None),
+                },
+                Some(Variant::BinaryString(b)) => (String::new(), Some(AsRef::<[u8]>::as_ref(&b).to_vec())),
+                _ => (String::new(), None),
             },
         };
         // A name with a NUL in it (an Place B script) can't be a chunk
         // name; Studio runs the script all the same.
-        (src, w.full_name(r).replace('\0', ""), w.core_scripts.modules.get(&r).cloned())
+        (src, bytecode, w.full_name(r).replace('\0', ""), w.core_scripts.modules.get(&r).cloned())
     };
     let memory_category=domains::assets_cloud::scene::begin(lua,r)?;
     let result=(|| {
@@ -20151,6 +20198,12 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
     // A module from Studio's data model patch (CorePackages, RobloxGui's
     // Modules): Roblox's own bytecode.
     if let Some(b) = core {
+        return lua.load(&b[..]).set_mode(mlua::chunk::ChunkMode::Binary)
+            .set_name(place_chunk_name(&name))
+            .set_environment(env)
+            .into_function();
+    }
+    if let Some(b) = &bytecode {
         return lua.load(&b[..]).set_mode(mlua::chunk::ChunkMode::Binary)
             .set_name(place_chunk_name(&name))
             .set_environment(env)
@@ -20262,19 +20315,24 @@ pub(crate) fn load_module_for_debug(lua: &Lua, args: Variadic<Value>) -> mlua::R
     let Some(r) = opt_inst(&args[0]) else {
         return Err(rt_err("Attempted to call loadmodule with invalid argument(s)."));
     };
-    let (is_mod, source, name) = {
+    let (is_mod, source, bytecode, name) = {
         let w = world(lua)?;
         let Some(i) = w.d().dom.get_by_ref(r) else {
             return Err(rt_err("Attempted to call loadmodule with invalid argument(s)."));
         };
         if i.class.as_str() != "ModuleScript" {
-            (false, String::new(), String::new())
+            (false, String::new(), None, String::new())
         } else {
-            let src = match w.d().prop(r, "Source") {
-                Some(Variant::String(s)) => s,
-                _ => String::new(),
+            // BinaryString Source = pre-compiled standalone bytecode.
+            let (src, bytecode) = match w.d().prop(r, "Source") {
+                Some(Variant::String(s)) => match decode_bytecode_source(&s) {
+                    Some(b) => (String::new(), Some(b)),
+                    None => (s, None),
+                },
+                Some(Variant::BinaryString(b)) => (String::new(), Some(AsRef::<[u8]>::as_ref(&b).to_vec())),
+                _ => (String::new(), None),
             };
-            (true, src, w.full_name(r).replace('\0', ""))
+            (true, src, bytecode, w.full_name(r).replace('\0', ""))
         }
     };
     if !is_mod {
@@ -20283,8 +20341,10 @@ pub(crate) fn load_module_for_debug(lua: &Lua, args: Variadic<Value>) -> mlua::R
     let env = crate::globals_parity::new_env_in(lua, Some(inst_value(lua, r)?), None)?;
     domains::script_env(lua, r, &env)?;
     let chunk_label = place_chunk_name(&name);
-    let loaded = match lua
-        .load(&source)
+    let loaded = match match &bytecode {
+        Some(b) => lua.load(&b[..]).set_mode(mlua::chunk::ChunkMode::Binary),
+        None => lua.load(&source),
+    }
         .set_name(chunk_label.clone())
         .set_environment(env.clone())
         .into_function()

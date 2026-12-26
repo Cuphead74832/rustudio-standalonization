@@ -653,9 +653,9 @@ impl Editor {
             return 24.0;
         }
         let label = if waiting > 0 {
-            format!("File Sync {waiting}")
+            format!("Project Tree {waiting}")
         } else {
-            "File Sync".into()
+            "Project Tree".into()
         };
         let galley = ui
             .painter()
@@ -666,7 +666,7 @@ impl Editor {
     /// The top bar's File Sync button (drawn right to left, left of MCP).
     /// Directly toggles/focuses the unified File Sync dock panel (no popover).
     pub fn file_sync_top_button(&mut self, ui: &mut egui::Ui, compact: bool) {
-        let open = self.ui.panels_open.contains("File Sync");
+        let open = self.ui.panels_open.contains("Project Tree");
         let visible = open
             && ui
                 .ctx()
@@ -714,7 +714,7 @@ impl Editor {
                 );
             }
             self.ui_rects.insert("filesync.button", r);
-            if resp.on_hover_text(format!("File Sync: {text}")).clicked() {
+            if resp.on_hover_text(format!("Project Tree: {text}")).clicked() {
                 self.ui
                     .panel_requests
                     .push((crate::app::Tab::FileSync, Some(!visible)));
@@ -723,9 +723,9 @@ impl Editor {
         }
 
         let label = if waiting > 0 {
-            format!("File Sync {waiting}")
+            format!("Project Tree {waiting}")
         } else {
-            "File Sync".into()
+            "Project Tree".into()
         };
         let galley = ui
             .painter()
@@ -750,7 +750,7 @@ impl Editor {
             theme::text(),
         );
         self.ui_rects.insert("filesync.button", r);
-        if resp.on_hover_text(format!("File Sync: {text}")).clicked() {
+        if resp.on_hover_text(format!("Project Tree: {text}")).clicked() {
             self.ui
                 .panel_requests
                 .push((crate::app::Tab::FileSync, Some(!visible)));
@@ -801,7 +801,7 @@ impl Editor {
         } else if let Some(p) = &self.project {
             p.name.clone()
         } else {
-            "File Sync".into()
+            "Project Tree".into()
         };
 
         let subtitle = if let Some(a) = &self.file_sync.att {

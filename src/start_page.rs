@@ -1256,6 +1256,8 @@ impl Editor {
             I("Open from File…", "Ctrl+O", "open"),
             I("Open Folder…", "", "open_folder"),
             I("Open from Roblox…", "Ctrl+Shift+O", "open_roblox"),
+            I("Asset Server", "", "asset_server"),
+            I("Local Team Create", "", "local_team_create"),
             Sub("Recent", &[]),
             S,
             I("Studio Settings…", "Alt+S", "studio_settings"),

@@ -119,16 +119,8 @@ pub fn show_animation_clip_menu(ui: &mut Ui, state: &mut EditorState) -> Option<
         }
     });
 
-    // 3b. Publish to Roblox... (top-level, matching Roblox Studio)
+    // Publish to Roblox removed (standalonization); Import stays.
     let has_clip = state.animation_data.is_some();
-    if ui
-        .add_enabled(has_clip, egui::Button::new("Publish to Roblox..."))
-        .clicked()
-    {
-        cmd = Some(MenuCommand::PublishToRoblox);
-        ui.close();
-    }
-
     ui.separator();
 
     // 4. Import submenu
@@ -149,13 +141,6 @@ pub fn show_animation_clip_menu(ui: &mut Ui, state: &mut EditorState) -> Option<
 
     // 5. Export submenu
     ui.menu_button("Export", |ui| {
-        if ui
-            .add_enabled(has_clip, egui::Button::new("Publish to Roblox..."))
-            .clicked()
-        {
-            cmd = Some(MenuCommand::PublishToRoblox);
-            ui.close();
-        }
         if ui.button("Export to File (.rbxm)...").clicked() {
             cmd = Some(MenuCommand::ExportRbxm);
             ui.close();

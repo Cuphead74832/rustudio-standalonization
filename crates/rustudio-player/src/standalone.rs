@@ -1,0 +1,1935 @@
+//! Standalone runtime (Slice C): an exported game running from the player
+//! binary with an embedded payload (`rustudio-standalone` crate).
+//!
+//! Startup: if the current exe carries a payload (or `--standalone-payload
+//! <file>` is given, a dev override), the player enters standalone mode:
+//! places/assets/contents are extracted to a runtime cache beside the exe
+//! (temp dir when that is not writable, e.g. single-file on read-only
+//! media), assets resolve offline only, the DataStore savefile lives
+//! beside the exe, `RunService:IsStudio()` is false, the dev console
+//! cannot send server commands, and there are no studio panels/profiler.
+//!
+//! Client template: joinscript-style menu (Play / Play Offline / Connect /
+//! Config, in that order; Play and Connect vanish when the profile
+//! disallows multiplayer). Play hosts a server on the default port and
+//! joins it locally; Play Offline opens no sockets at all; Connect joins
+//! a standalone server by ip:port; Config edits username/display/UserId
+//! when the profile allows it, persisted beside the exe (read-only
+//! tolerant). Leaving a game returns to the menu.
+//!
+//! Server template: no menu, headless, main place server starts at once
+//! on `--port` (default [`DEFAULT_PORT`]), console log lines on stdout,
+//! stdin lines run as server Luau (`quit`/`stop` shuts down).
+//!
+//! TeleportService: solo/offline unloads and loads the sibling
+//! `<PlaceId>.rbxl` from the payload with a loading screen. Multiplayer
+//! default (MultiInstance, also the only server-template mode): the host
+//! runs a separate replication instance per place on the same
+//! listener/port; a teleported guest rejoins that instance on the same
+//! connection exactly like a normal join (existing replication
+//! untouched), and empty instances unload. HostTeleportsAll moves
+//! everyone with the host and rejects other teleports; LocalTeleport
+//! loads the place locally for the teleported player while the
+//! connection stays open for the return (other players who teleport to
+//! the same place do NOT meet there — each loads their own copy; that is
+//! the known limit of this mode). A missing place file fires
+//! TeleportInitFailed and the player stays.
+
+#[cfg(target_arch = "wasm32")]
+mod stub {
+    use crate::game::Game;
+    pub fn local_identity() -> Option<(String, String, i64)> {
+        None
+    }
+    pub fn slot_identity(_game: &Game) -> Option<(String, String, i64)> {
+        None
+    }
+    pub fn is_active() -> bool {
+        false
+    }
+}
+#[cfg(target_arch = "wasm32")]
+pub use stub::*;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod imp {
+    use std::collections::HashMap;
+    use std::io::Write as _;
+    use std::net::SocketAddr;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, OnceLock, RwLock};
+    use std::time::{Duration, Instant};
+
+    use rustudio_core::doc::Document;
+    use rustudio_engine::play_teleport::{Arrival, Request};
+    use rustudio_engine::runtime::RunMode;
+    use rustudio_engine::standalone::TeleportMode as EngineTeleportMode;
+    use rustudio_standalone::{Payload, TemplateKind, TeleportMode};
+
+    use crate::game::{Game, GameHost};
+    use crate::play::network::{tick_host, Network, Peer, PeerLink};
+    use crate::play_link::Listener;
+
+    /// Default standalone server port (Play hosting, Connect prefill,
+    /// server template without `--port`). UDP/QUIC, like Network Play.
+    pub const DEFAULT_PORT: u16 = 53640;
+
+    pub type Identity = (String, String, i64);
+
+    #[derive(Clone, serde::Serialize, serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Config {
+        username: String,
+        display_name: String,
+        user_id: i64,
+        port: u16,
+        connect_host: String,
+        connect_port: u16,
+    }
+
+    struct Runtime {
+        game_name: String,
+        creator: String,
+        game_id: u64,
+        main_place_id: u64,
+        default_identity: Identity,
+        allow_config_identity: bool,
+        allow_multiplayer: bool,
+        single_file: bool,
+        template: TemplateKind,
+        teleport_mode: TeleportMode,
+        /// (place_id, name, rbxl bytes) for every place in the payload.
+        places: Vec<(u64, String, Vec<u8>)>,
+        exe_dir: PathBuf,
+        cache_dir: PathBuf,
+        config: Mutex<Config>,
+        icon_bytes: Option<Vec<u8>>,
+        cli_port: Option<u16>,
+    }
+
+    static RUNTIME: OnceLock<RwLock<Option<Arc<Runtime>>>> = OnceLock::new();
+
+    fn runtime() -> Option<Arc<Runtime>> {
+        RUNTIME
+            .get_or_init(|| RwLock::new(None))
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn is_active() -> bool {
+        runtime().is_some()
+    }
+
+    fn config_identity(rt: &Runtime) -> Identity {
+        let cfg = rt.config.lock().unwrap_or_else(|e| e.into_inner());
+        if rt.allow_config_identity && !cfg.username.trim().is_empty() {
+            let username = cfg.username.trim().to_string();
+            let display = if cfg.display_name.trim().is_empty() {
+                username.clone()
+            } else {
+                cfg.display_name.trim().to_string()
+            };
+            let user_id = if cfg.user_id != 0 { cfg.user_id } else { rt.default_identity.2 };
+            (username, display, user_id)
+        } else {
+            rt.default_identity.clone()
+        }
+    }
+
+    /// The local player's identity (profile defaults, or Config edits
+    /// when the profile allows them).
+    pub fn local_identity() -> Option<Identity> {
+        runtime().map(|rt| config_identity(&rt))
+    }
+
+    /// Identity of the session's active client slot, for player creation.
+    pub fn slot_identity(game: &Game) -> Option<Identity> {
+        let rt = runtime()?;
+        if let Some(s) = game.play.as_ref() {
+            if let Some(name) = s.client_names.get(s.active_client).filter(|n| !n.is_empty()) {
+                let display = s
+                    .client_display_names
+                    .get(s.active_client)
+                    .filter(|d| !d.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| name.clone());
+                let user_id = s
+                    .client_user_ids
+                    .get(s.active_client)
+                    .copied()
+                    .unwrap_or_else(|| config_identity(&rt).2);
+                return Some((name.clone(), display, user_id));
+            }
+        }
+        Some(config_identity(&rt))
+    }
+
+    pub fn place_document(place_id: u64) -> Option<Document> {
+        let rt = runtime()?;
+        let (_, name, bytes) = rt.places.iter().find(|(id, _, _)| *id == place_id)?;
+        Document::from_place_bytes(bytes, name.clone()).ok()
+    }
+
+    fn bearer_key(rt: &Runtime) -> [u8; 16] {
+        // Game-derived join key: keeps other games' clients from joining
+        // by accident. Not a secret (it is in every copy of the game).
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in rt
+            .game_id
+            .to_le_bytes()
+            .iter()
+            .chain(rt.game_name.as_bytes())
+            .chain(rt.creator.as_bytes())
+        {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let mut out = [0u8; 16];
+        let mut x = h;
+        for chunk in out.chunks_mut(8) {
+            // splitmix64
+            x = x.wrapping_add(0x9e3779b97f4a7c15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+        }
+        out
+    }
+
+    fn sanitize(rel: &str) -> Option<PathBuf> {
+        let mut out = PathBuf::new();
+        for part in rel.replace('\\', "/").split('/') {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." || part.contains(':') {
+                return None;
+            }
+            out.push(part);
+        }
+        (!out.as_os_str().is_empty()).then_some(out)
+    }
+
+    fn write_extracted(root: &Path, rel: &str, bytes: &[u8]) {
+        let Some(rel) = sanitize(rel) else { return };
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64) {
+            return;
+        }
+        let _ = std::fs::write(&path, bytes);
+    }
+
+    fn dir_writable(dir: &Path) -> bool {
+        if std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+        let probe = dir.join(".write-probe");
+        let ok = std::fs::write(&probe, b"").is_ok();
+        let _ = std::fs::remove_file(&probe);
+        ok
+    }
+
+    /// Detects a standalone payload and, when present, enters standalone
+    /// mode (engine flags, offline assets, DataStore dir, extraction).
+    /// `args` is the full argv; `--standalone-payload <file>` and
+    /// `--port <n>` are consumed by the caller.
+    pub fn detect(payload_file: Option<PathBuf>, cli_port: Option<u16>) -> Result<Option<StandaloneApp>, String> {
+        let payload: Option<Payload> = match &payload_file {
+            Some(path) => Some(
+                rustudio_standalone::read_payload_from_exe(path)?
+                    .ok_or_else(|| format!("no standalone payload in {}", path.display()))?,
+            ),
+            None => rustudio_standalone::read_payload_from_current_exe()?,
+        };
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        let profile = payload.manifest.profile.clone();
+        let main_place_id = if payload.manifest.main_place_id != 0 {
+            payload.manifest.main_place_id
+        } else {
+            profile.main_place_id
+        };
+        let exe_dir_early = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        // Embedded places, plus any manifest place kept beside the exe
+        // in places/ (profile.embed_places off).
+        let mut places: Vec<(u64, String, Vec<u8>)> = payload
+            .places
+            .iter()
+            .map(|(entry, bytes)| (entry.place_id, entry.file_name.clone(), bytes.clone()))
+            .collect();
+        for entry in &payload.manifest.places {
+            if !places.iter().any(|(id, _, _)| *id == entry.place_id) {
+                if let Some(rel) = sanitize(&entry.file_name) {
+                    if let Ok(bytes) = std::fs::read(exe_dir_early.join("places").join(rel)) {
+                        places.push((entry.place_id, entry.file_name.clone(), bytes));
+                    }
+                }
+            }
+        }
+        if places.is_empty() {
+            return Err("standalone payload contains no places".into());
+        }
+        let main_place_id = if places.iter().any(|(id, _, _)| *id == main_place_id) {
+            main_place_id
+        } else {
+            places[0].0
+        };
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        // Runtime cache beside the exe when writable, else temp (DVD /
+        // read-only single-file). DataStores and config still target the
+        // exe dir and tolerate read-only there.
+        let beside = exe_dir.join(".standalone-cache");
+        let cache_dir = if dir_writable(&beside) {
+            beside
+        } else {
+            let tmp = std::env::temp_dir().join(format!(
+                "rustudio-standalone-{}-{}",
+                profile.game_id,
+                std::process::id()
+            ));
+            let _ = std::fs::create_dir_all(&tmp);
+            tmp
+        };
+        for (id, _name, bytes) in &places {
+            write_extracted(&cache_dir, &format!("places/{id}.rbxl"), bytes);
+        }
+        for (path, bytes) in &payload.contents {
+            write_extracted(&cache_dir.join("contents"), path, bytes);
+        }
+        // Game assets live in contents/gameasseting, as in a folder export.
+        for (path, bytes) in &payload.assets {
+            write_extracted(&cache_dir.join("contents").join("gameasseting"), path, bytes);
+        }
+        let icon_bytes = payload
+            .assets
+            .iter()
+            .chain(payload.contents.iter())
+            .find(|(path, _)| {
+                let lower = path.to_ascii_lowercase();
+                lower.contains("icon")
+                    && (lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg"))
+            })
+            .map(|(_, bytes)| bytes.clone());
+        // Folder exports keep contents/ (with gameasseting/) beside the
+        // exe; single-file exports serve everything from the cache.
+        let beside_gameasseting = exe_dir.join("contents").join("gameasseting");
+        let offline_dir = if !profile.single_file && beside_gameasseting.is_dir() {
+            beside_gameasseting
+        } else {
+            cache_dir.join("contents").join("gameasseting")
+        };
+        let _ = std::fs::create_dir_all(&offline_dir);
+        rustudio_core::assets::set_standalone_offline(Some(offline_dir));
+        // Bundled contents (PlayerScripts etc.) resolve from the export's
+        // contents folder, beside the exe or extracted to the cache.
+        for contents in [exe_dir.join("contents"), cache_dir.join("contents")] {
+            if contents.join("ExtraContent/scripts/PlayerScripts").is_dir() {
+                std::env::set_var("RUSTUDIO_STUDIO_DIR", &contents);
+                break;
+            }
+        }
+        rustudio_engine::runtime::domains::data::set_datastore_savefile_dir(Some(exe_dir.clone()));
+        rustudio_engine::standalone::set_datastore_savefile_dir(Some(exe_dir.clone()));
+        rustudio_engine::standalone::set_standalone(rustudio_engine::standalone::StandaloneConfig {
+            game_id: profile.game_id,
+            place_ids: places.iter().map(|(id, _, _)| *id).collect(),
+            teleport_mode: match profile.teleport_mode {
+                TeleportMode::HostTeleportsAll => EngineTeleportMode::HostTeleportsAll,
+                TeleportMode::LocalTeleport => EngineTeleportMode::LocalTeleport,
+                TeleportMode::MultiInstance => EngineTeleportMode::MultiInstance,
+            },
+            server_template: profile.template == TemplateKind::Server,
+        });
+        let config = std::fs::read_to_string(exe_dir.join("standalone-config.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Config>(&text).ok())
+            .unwrap_or_default();
+        let username = if profile.default_username.trim().is_empty() {
+            "Player".to_string()
+        } else {
+            profile.default_username.trim().to_string()
+        };
+        let display = if profile.default_display_name.trim().is_empty() {
+            username.clone()
+        } else {
+            profile.default_display_name.trim().to_string()
+        };
+        let rt = Arc::new(Runtime {
+            game_name: if profile.game_name.trim().is_empty() {
+                "Game".to_string()
+            } else {
+                profile.game_name.clone()
+            },
+            creator: profile.creator.clone(),
+            game_id: profile.game_id,
+            main_place_id,
+            default_identity: (
+                username,
+                display,
+                if profile.default_user_id != 0 {
+                    profile.default_user_id as i64
+                } else {
+                    1
+                },
+            ),
+            allow_config_identity: profile.allow_config_identity,
+            allow_multiplayer: profile.allow_multiplayer,
+            single_file: profile.single_file,
+            template: profile.template,
+            teleport_mode: profile.teleport_mode,
+            places,
+            exe_dir,
+            cache_dir,
+            config: Mutex::new(config),
+            icon_bytes,
+            cli_port,
+        });
+        *RUNTIME
+            .get_or_init(|| RwLock::new(None))
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(rt.clone());
+        Ok(Some(StandaloneApp::new(rt)))
+    }
+
+    fn save_config(rt: &Runtime) {
+        let cfg = rt.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Ok(text) = serde_json::to_string_pretty(&cfg) {
+            // Read-only tolerant: a DVD standalone keeps running.
+            let _ = std::fs::write(rt.exe_dir.join("standalone-config.json"), text);
+        }
+    }
+
+    // ------------------------------------------------------------ instances
+
+    struct Instance {
+        id: u64,
+        place_id: u64,
+        /// None for the rendered instance (its Game is the app's).
+        game: Option<Game>,
+        peers: Vec<Peer>,
+        /// The local player is in this instance.
+        local: bool,
+        /// LocalTeleport solo copy (no networking for this place).
+        solo_local: bool,
+    }
+
+    struct Limbo {
+        peer: Peer,
+        identity: Identity,
+        from_place: u64,
+    }
+
+    /// Host side: one listener/port, one replication instance per place.
+    struct HostManager {
+        listener: Listener,
+        instances: Vec<Instance>,
+        limbo: Vec<Limbo>,
+        next_id: u64,
+        rendered_id: u64,
+        has_local: bool,
+        port: u16,
+    }
+
+    fn live_ids(rt: &Runtime, place_id: u64) -> Option<(u64, u64)> {
+        Some((rt.game_id, place_id))
+    }
+
+    fn new_instance_game(rt: &Runtime, place_id: u64, host: &mut dyn GameHost, solo: bool) -> Option<Game> {
+        let doc = place_document(place_id)?;
+        let mut game = Game::new(None);
+        game.doc = doc;
+        game.show_core_gui = true;
+        game.allow_multi_window = false;
+        if solo {
+            game.start_play(RunMode::Play, host, false, live_ids(rt, place_id));
+        } else {
+            game.start_play_multi(0, host, false, live_ids(rt, place_id));
+        }
+        game.is_playing().then_some(game)
+    }
+
+    /// Moves the rendering/input apparatus from the old rendered Game to
+    /// the new one when the local player switches place instance.
+    fn transfer_render(from: &mut Game, to: &mut Game) {
+        to.render_state = from.render_state.take();
+        to.renderer = from.renderer.take();
+        std::mem::swap(&mut to.scene, &mut from.scene);
+        std::mem::swap(&mut to.vf_scene, &mut from.vf_scene);
+        std::mem::swap(&mut to.gui, &mut from.gui);
+        std::mem::swap(&mut to.meshes, &mut from.meshes);
+        std::mem::swap(&mut to.textures, &mut from.textures);
+        std::mem::swap(&mut to.effects, &mut from.effects);
+        std::mem::swap(&mut to.draw_cache, &mut from.draw_cache);
+        std::mem::swap(&mut to.vf_draw_cache, &mut from.vf_draw_cache);
+        std::mem::swap(&mut to.assets, &mut from.assets);
+        to.viewport_rect = from.viewport_rect;
+        to.view_panel = from.view_panel;
+        to.show_core_gui = from.show_core_gui;
+        to.keep_game_settings = from.keep_game_settings;
+        to.fixed_dt = from.fixed_dt;
+        to.frame_no = from.frame_no;
+    }
+
+    impl HostManager {
+        fn instance(&self, id: u64) -> Option<usize> {
+            self.instances.iter().position(|i| i.id == id)
+        }
+
+        fn hosted_place(&self, place_id: u64, exclude: u64) -> Option<u64> {
+            self.instances
+                .iter()
+                .filter(|i| i.place_id == place_id && !i.solo_local && i.id != exclude)
+                .map(|i| i.id)
+                .max()
+        }
+
+        fn create_instance(
+            &mut self,
+            rt: &Runtime,
+            place_id: u64,
+            host: &mut dyn GameHost,
+            solo: bool,
+        ) -> Option<u64> {
+            let game = new_instance_game(rt, place_id, host, solo)?;
+            let id = self.next_id;
+            self.next_id += 1;
+            self.instances.push(Instance {
+                id,
+                place_id,
+                game: Some(game),
+                peers: Vec::new(),
+                local: solo,
+                solo_local: false,
+            });
+            Some(id)
+        }
+
+        /// The main-place instance new joiners land in (recreated when it
+        /// unloaded while everyone was teleported away).
+        fn ensure_main(&mut self, rt: &Runtime, host: &mut dyn GameHost) -> Option<u64> {
+            if let Some(id) = self.hosted_place(rt.main_place_id, u64::MAX) {
+                return Some(id);
+            }
+            // The rendered instance may be the main place (Play hosting).
+            if let Some(inst) = self.instances.iter().find(|i| i.id == self.rendered_id) {
+                if inst.place_id == rt.main_place_id && !inst.solo_local {
+                    return Some(inst.id);
+                }
+            }
+            self.create_instance(rt, rt.main_place_id, host, false)
+        }
+
+        fn accept_new(&mut self, rt: &Runtime, rendered: &mut Game, host: &mut dyn GameHost) {
+            while let Some(link) = self.listener.accept() {
+                let Some(main_id) = self.ensure_main(rt, host) else {
+                    continue;
+                };
+                let idx = self.instance(main_id).expect("main instance");
+                let is_rendered = main_id == self.rendered_id;
+                let slot = if is_rendered {
+                    rendered.add_play_slot(host, true)
+                } else {
+                    let mut game = self.instances[idx].game.take().expect("instance game");
+                    let slot = game.add_play_slot(host, true);
+                    if let Some(slot) = slot {
+                        let cid = game.play.as_ref().map(|s| s.client_ids[slot]).unwrap_or(0);
+                        self.instances[idx].peers.push(Peer::rejoin(cid, PeerLink::Quic(link), None));
+                    }
+                    self.instances[idx].game = Some(game);
+                    continue;
+                };
+                if let Some(slot) = slot {
+                    let cid = rendered.play.as_ref().map(|s| s.client_ids[slot]).unwrap_or(0);
+                    self.instances[idx].peers.push(Peer::rejoin(cid, PeerLink::Quic(link), None));
+                }
+            }
+        }
+
+        fn poll_limbo(&mut self, rt: &Runtime, rendered: &mut Game, host: &mut dyn GameHost) {
+            let mut i = 0;
+            while i < self.limbo.len() {
+                match self.limbo[i].peer.poll_hello() {
+                    Ok(Some(identity)) => {
+                        let limbo = self.limbo.remove(i);
+                        let dest = self
+                            .hosted_place(limbo.from_place, u64::MAX)
+                            .or_else(|| self.ensure_main(rt, host));
+                        if let Some(dest) = dest {
+                            self.add_peer_to(dest, rendered, host, limbo.peer, Some(identity));
+                        }
+                    }
+                    Ok(None) => i += 1,
+                    Err(_) => {
+                        self.limbo.remove(i);
+                    }
+                }
+            }
+        }
+
+        /// Adds an existing peer link as a fresh slot in an instance
+        /// (teleport rejoin / limbo return). Returns the client_id.
+        fn add_peer_to(
+            &mut self,
+            dest_id: u64,
+            rendered: &mut Game,
+            host: &mut dyn GameHost,
+            peer: Peer,
+            identity: Option<Identity>,
+        ) -> Option<u64> {
+            let idx = self.instance(dest_id)?;
+            let link = peer.into_link();
+            if dest_id == self.rendered_id {
+                let slot = rendered.add_play_slot(host, true)?;
+                let cid = rendered.play.as_ref()?.client_ids[slot];
+                self.instances[idx].peers.push(Peer::rejoin(cid, link, identity));
+                Some(cid)
+            } else {
+                let mut game = self.instances[idx].game.take()?;
+                let slot = game.add_play_slot(host, true);
+                let cid = slot.and_then(|slot| game.play.as_ref().map(|s| s.client_ids[slot]));
+                self.instances[idx].game = Some(game);
+                let cid = cid?;
+                self.instances[idx].peers.push(Peer::rejoin(cid, link, identity));
+                Some(cid)
+            }
+        }
+
+        fn tick(
+            &mut self,
+            rt: &Runtime,
+            rendered: &mut Game,
+            host: &mut dyn GameHost,
+            ctx: &egui::Context,
+            dt: f32,
+            shift: bool,
+        ) {
+            self.accept_new(rt, rendered, host);
+            self.poll_limbo(rt, rendered, host);
+            let mut requests: Vec<(u64, Request)> = Vec::new();
+            let ids: Vec<u64> = self.instances.iter().map(|i| i.id).collect();
+            for id in ids {
+                let Some(idx) = self.instance(id) else { continue };
+                let solo_local = self.instances[idx].solo_local;
+                let mut peers = std::mem::take(&mut self.instances[idx].peers);
+                if id == self.rendered_id {
+                    rendered.pre_capture_focused_client_input(ctx);
+                    if solo_local {
+                        let step = rendered.play_step(dt);
+                        rendered.play_tick(ctx, step, host, true, shift);
+                    } else {
+                        let _ = tick_host(None, &mut peers, rendered, host, ctx, dt, shift, false);
+                    }
+                } else if let Some(mut game) = self.instances[idx].game.take() {
+                    let _ = tick_host(None, &mut peers, &mut game, host, ctx, dt, shift, false);
+                    if let Some(idx2) = self.instance(id) {
+                        self.instances[idx2].game = Some(game);
+                    }
+                }
+                // Guest client-side teleport requests ride their peer.
+                for peer in peers.iter_mut() {
+                    if let Some((place_id, data_json, reserved)) = peer.standalone_teleport.take() {
+                        let user_id = peer.standalone_identity.as_ref().map(|i| i.2).unwrap_or(0);
+                        requests.push((
+                            id,
+                            Request {
+                                place_id,
+                                universe_id: rt.game_id,
+                                source_place_id: self.instances[self.instance(id).unwrap_or(0)].place_id,
+                                source_universe_id: rt.game_id,
+                                data_json,
+                                reserved,
+                                user_ids: vec![user_id as u64],
+                            },
+                        ));
+                    }
+                }
+                if let Some(idx2) = self.instance(id) {
+                    self.instances[idx2].peers = peers;
+                }
+                // A server script's TeleportAsync in this instance.
+                if let Some(req) = rustudio_engine::play_teleport::take_request() {
+                    rustudio_engine::play_teleport::set_in_flight(true);
+                    requests.push((id, req));
+                }
+            }
+            for (src_id, req) in requests {
+                self.process_teleport(rt, rendered, host, src_id, req);
+            }
+            rustudio_engine::play_teleport::set_in_flight(false);
+            self.unload_empty(rt, host);
+        }
+
+        fn unload_empty(&mut self, rt: &Runtime, host: &mut dyn GameHost) {
+            let mut i = 0;
+            while i < self.instances.len() {
+                let inst = &self.instances[i];
+                let clients = inst
+                    .game
+                    .as_ref()
+                    .and_then(|g| g.play.as_ref())
+                    .map(|s| s.client_count)
+                    .unwrap_or(0);
+                // Empty instances unload, except a server template's main
+                // place (it runs with zero players, like a real server)
+                // and the rendered instance.
+                let keep = inst.id == self.rendered_id
+                    || inst.local
+                    || clients > 0
+                    || (!self.has_local && inst.place_id == rt.main_place_id && !inst.solo_local);
+                if keep {
+                    i += 1;
+                } else {
+                    let mut inst = self.instances.remove(i);
+                    if let Some(mut game) = inst.game.take() {
+                        game.stop_play(host);
+                    }
+                }
+            }
+        }
+
+        fn fail_teleport(&mut self, rendered: &mut Game, src_id: u64, req: &Request, msg: &str) {
+            let Some(idx) = self.instance(src_id) else { return };
+            for peer in &self.instances[idx].peers {
+                let uid = peer.standalone_identity.as_ref().map(|i| i.2 as u64);
+                if uid.is_some_and(|u| req.user_ids.contains(&u)) {
+                    let _ = peer.send_teleport(crate::play::network::StandaloneTeleport {
+                        place_id: req.place_id,
+                        source_place_id: req.source_place_id,
+                        data_json: None,
+                        reserved: false,
+                        load_local: false,
+                        failed: Some(msg.to_string()),
+                    });
+                }
+            }
+            rendered.error(format!("Teleport to place {} failed: {msg}", req.place_id));
+        }
+
+        /// Moves the local player from the rendered instance to `dest_id`
+        /// (an existing hosted instance, or a fresh solo instance when
+        /// `dest_id` is None and `solo_place` is set).
+        fn move_local(
+            &mut self,
+            rt: &Runtime,
+            rendered: &mut Game,
+            host: &mut dyn GameHost,
+            req: &Request,
+            dest_id: Option<u64>,
+            solo_place: Option<u64>,
+        ) -> bool {
+            let src_id = self.rendered_id;
+            let Some(src_idx) = self.instance(src_id) else { return false };
+            let src_solo = self.instances[src_idx].solo_local;
+            rustudio_engine::play_teleport::set_arrival(Some(Arrival::of(req)));
+            // Destination game, ready to become the rendered one.
+            let (dest_id, mut dest_game, dest_solo) = match (dest_id, solo_place) {
+                (Some(dest_id), _) => {
+                    let Some(idx) = self.instance(dest_id) else { return false };
+                    let Some(mut game) = self.instances[idx].game.take() else { return false };
+                    // Join the existing instance as its local client.
+                    let Some(slot) = game.add_play_slot(host, false) else {
+                        self.instances[idx].game = Some(game);
+                        return false;
+                    };
+                    if let Some(s) = game.play.as_mut() {
+                        s.viewed_client = slot;
+                        s.showing = rustudio_engine::runtime::Side::Client;
+                    }
+                    (dest_id, game, false)
+                }
+                (None, Some(place_id)) => {
+                    let Some(game) = new_instance_game(rt, place_id, host, true) else {
+                        return false;
+                    };
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    self.instances.push(Instance {
+                        id,
+                        place_id,
+                        game: None,
+                        peers: Vec::new(),
+                        local: true,
+                        solo_local: true,
+                    });
+                    (id, game, true)
+                }
+                (None, None) => return false,
+            };
+            // Leave the source instance's scene.
+            if !src_solo {
+                let local_uid = config_identity(rt).2;
+                let slot = rendered.play.as_ref().and_then(|s| {
+                    s.client_user_ids.iter().position(|&u| u == local_uid)
+                });
+                if let Some(slot) = slot {
+                    rendered.remove_play_client(slot, host);
+                }
+            }
+            std::mem::swap(rendered, &mut dest_game);
+            transfer_render(&mut dest_game, rendered);
+            // dest_game now holds the old rendered (source) game.
+            if src_solo {
+                dest_game.stop_play(host);
+                if let Some(idx) = self.instance(src_id) {
+                    self.instances.remove(idx);
+                }
+            } else if let Some(idx) = self.instance(src_id) {
+                self.instances[idx].game = Some(dest_game);
+                self.instances[idx].local = false;
+            }
+            if let Some(idx) = self.instance(dest_id) {
+                self.instances[idx].local = true;
+                self.instances[idx].solo_local = dest_solo;
+                self.instances[idx].game = None;
+            }
+            self.rendered_id = dest_id;
+            true
+        }
+
+        /// Moves one guest peer from its instance to `dest_id`, sending
+        /// the teleport instruction first so the fresh join snapshot
+        /// follows it on the same connection.
+        fn move_peer(
+            &mut self,
+            rendered: &mut Game,
+            host: &mut dyn GameHost,
+            src_id: u64,
+            peer_id: u64,
+            dest_id: u64,
+            req: &Request,
+            load_local: bool,
+        ) {
+            let Some(src_idx) = self.instance(src_id) else { return };
+            let Some(pos) = self.instances[src_idx].peers.iter().position(|p| p.id() == peer_id) else {
+                return;
+            };
+            let peer = self.instances[src_idx].peers.remove(pos);
+            let identity = peer.standalone_identity.clone();
+            let _ = peer.send_teleport(crate::play::network::StandaloneTeleport {
+                place_id: req.place_id,
+                source_place_id: req.source_place_id,
+                data_json: req.data_json.clone(),
+                reserved: req.reserved,
+                load_local,
+                failed: None,
+            });
+            // Remove its slot from the source instance.
+            let remove_from = |game: &mut Game, host: &mut dyn GameHost| {
+                let slot = game
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.client_ids.iter().position(|&id| id == peer_id));
+                if let Some(slot) = slot {
+                    game.remove_play_client(slot, host);
+                }
+            };
+            if src_id == self.rendered_id {
+                remove_from(rendered, host);
+            } else if let Some(idx) = self.instance(src_id) {
+                if let Some(mut game) = self.instances[idx].game.take() {
+                    remove_from(&mut game, host);
+                    if let Some(idx2) = self.instance(src_id) {
+                        self.instances[idx2].game = Some(game);
+                    }
+                }
+            }
+            if load_local {
+                self.limbo.push(Limbo {
+                    peer,
+                    identity: identity.unwrap_or_else(|| ("Player".into(), "Player".into(), 0)),
+                    from_place: req.source_place_id,
+                });
+            } else {
+                self.add_peer_to(dest_id, rendered, host, peer, identity);
+            }
+        }
+
+        fn process_teleport(
+            &mut self,
+            rt: &Runtime,
+            rendered: &mut Game,
+            host: &mut dyn GameHost,
+            src_id: u64,
+            req: Request,
+        ) {
+            let Some(src_idx) = self.instance(src_id) else { return };
+            let src_place = self.instances[src_idx].place_id;
+            let src_solo = self.instances[src_idx].solo_local;
+            if place_document(req.place_id).is_none() {
+                self.fail_teleport(
+                    rendered,
+                    src_id,
+                    &req,
+                    &format!("place {} is not part of this game", req.place_id),
+                );
+                return;
+            }
+            let local_uid = config_identity(rt).2 as u64;
+            let local_moving = self.has_local
+                && src_id == self.rendered_id
+                && req.user_ids.contains(&local_uid);
+            // Guest movers: peer ids whose identity is in the request.
+            let mut peer_movers: Vec<u64> = self.instances[src_idx]
+                .peers
+                .iter()
+                .filter(|p| {
+                    p.standalone_identity
+                        .as_ref()
+                        .is_some_and(|i| req.user_ids.contains(&(i.2 as u64)))
+                })
+                .map(|p| p.id())
+                .collect();
+            let mode = rustudio_engine::standalone::teleport_mode();
+            match mode {
+                EngineTeleportMode::HostTeleportsAll if self.has_local && !src_solo => {
+                    if !local_moving {
+                        self.fail_teleport(
+                            rendered,
+                            src_id,
+                            &req,
+                            "only the host can teleport in this game",
+                        );
+                        return;
+                    }
+                    // Everyone goes with the host.
+                    peer_movers = self.instances[src_idx].peers.iter().map(|p| p.id()).collect();
+                    self.move_all(rt, rendered, host, src_id, &req, peer_movers, true);
+                }
+                EngineTeleportMode::LocalTeleport if !src_solo => {
+                    for peer_id in peer_movers {
+                        self.move_peer(rendered, host, src_id, peer_id, src_id, &req, true);
+                    }
+                    if local_moving {
+                        self.move_local(rt, rendered, host, &req, None, Some(req.place_id));
+                    }
+                }
+                _ => {
+                    // MultiInstance (default; server template always), and
+                    // returns from a LocalTeleport solo copy.
+                    if src_solo {
+                        // Back to a hosted instance when the destination
+                        // is the main place or already hosted; otherwise
+                        // another local place.
+                        let hosted = self.hosted_place(req.place_id, src_id);
+                        if req.place_id == rt.main_place_id || hosted.is_some() {
+                            let dest = match hosted {
+                                Some(id) => Some(id),
+                                None => self.create_instance(rt, req.place_id, host, false),
+                            };
+                            if let Some(dest) = dest {
+                                self.move_local(rt, rendered, host, &req, Some(dest), None);
+                            }
+                        } else {
+                            self.move_local(rt, rendered, host, &req, None, Some(req.place_id));
+                        }
+                        return;
+                    }
+                    self.move_all(rt, rendered, host, src_id, &req, peer_movers, local_moving);
+                    let _ = src_place;
+                }
+            }
+        }
+
+        /// MultiInstance move: destination instance is shared by everyone
+        /// teleported to that place (a same-place teleport starts a fresh
+        /// instance, like a new server).
+        fn move_all(
+            &mut self,
+            rt: &Runtime,
+            rendered: &mut Game,
+            host: &mut dyn GameHost,
+            src_id: u64,
+            req: &Request,
+            peer_movers: Vec<u64>,
+            local_moving: bool,
+        ) {
+            let src_place = self
+                .instance(src_id)
+                .map(|idx| self.instances[idx].place_id)
+                .unwrap_or(0);
+            let existing = if req.place_id == src_place {
+                None
+            } else {
+                self.hosted_place(req.place_id, src_id)
+            };
+            let dest_id = match existing {
+                Some(id) => id,
+                None => {
+                    // A fresh instance; when the host is moving it starts
+                    // as the rendered solo session, else background.
+                    if local_moving {
+                        let Some(game) = new_instance_game(rt, req.place_id, host, true) else {
+                            self.fail_teleport(rendered, src_id, req, "could not start the destination place");
+                            return;
+                        };
+                        let id = self.next_id;
+                        self.next_id += 1;
+                        self.instances.push(Instance {
+                            id,
+                            place_id: req.place_id,
+                            game: Some(game),
+                            peers: Vec::new(),
+                            local: false,
+                            solo_local: false,
+                        });
+                        id
+                    } else {
+                        match self.create_instance(rt, req.place_id, host, false) {
+                            Some(id) => id,
+                            None => {
+                                self.fail_teleport(rendered, src_id, req, "could not start the destination place");
+                                return;
+                            }
+                        }
+                    }
+                }
+            };
+            for peer_id in peer_movers {
+                self.move_peer(rendered, host, src_id, peer_id, dest_id, req, false);
+            }
+            if local_moving {
+                if existing.is_some() {
+                    self.move_local(rt, rendered, host, req, Some(dest_id), None);
+                } else {
+                    // Fresh solo instance already holds the local player;
+                    // swap it into the rendered seat.
+                    self.swap_rendered_to(rendered, host, dest_id, req);
+                }
+            }
+        }
+
+        /// Makes a freshly created solo instance the rendered one (the
+        /// local player already joined it at creation).
+        fn swap_rendered_to(
+            &mut self,
+            rendered: &mut Game,
+            host: &mut dyn GameHost,
+            dest_id: u64,
+            req: &Request,
+        ) {
+            let src_id = self.rendered_id;
+            let Some(idx) = self.instance(dest_id) else { return };
+            let Some(mut dest_game) = self.instances[idx].game.take() else { return };
+            rustudio_engine::play_teleport::set_arrival(Some(Arrival::of(req)));
+            // Leave the source scene.
+            let local_uid = local_identity().map(|i| i.2).unwrap_or(0);
+            let slot = rendered
+                .play
+                .as_ref()
+                .and_then(|s| s.client_user_ids.iter().position(|&u| u == local_uid));
+            if let Some(slot) = slot {
+                rendered.remove_play_client(slot, host);
+            }
+            std::mem::swap(rendered, &mut dest_game);
+            transfer_render(&mut dest_game, rendered);
+            if let Some(idx) = self.instance(src_id) {
+                self.instances[idx].game = Some(dest_game);
+                self.instances[idx].local = false;
+            }
+            if let Some(idx) = self.instance(dest_id) {
+                self.instances[idx].local = true;
+                self.instances[idx].game = None;
+            }
+            self.rendered_id = dest_id;
+        }
+
+        fn shutdown(&mut self, rendered: &mut Game, host: &mut dyn GameHost) {
+            for mut inst in self.instances.drain(..) {
+                if let Some(mut game) = inst.game.take() {
+                    game.stop_play(host);
+                } else if inst.id == self.rendered_id && rendered.is_playing() {
+                    rendered.stop_play(host);
+                }
+            }
+            self.limbo.clear();
+        }
+    }
+
+    // ------------------------------------------------------------ app
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Screen {
+        Menu,
+        Connect,
+        Config,
+        InGame,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        None,
+        Offline,
+        Host,
+        Guest,
+        GuestLocal,
+    }
+
+    pub struct StandaloneApp {
+        rt: Arc<Runtime>,
+        screen: Screen,
+        kind: Kind,
+        manager: Option<HostManager>,
+        guest: Option<Network>,
+        notice: Option<String>,
+        loading: Option<String>,
+        connect_host: String,
+        connect_port: String,
+        cfg_username: String,
+        cfg_display: String,
+        cfg_user_id: String,
+        icon: Option<egui::TextureHandle>,
+        icon_tried: bool,
+        guest_local_return: u64,
+        started: Instant,
+    }
+
+    impl StandaloneApp {
+        fn new(rt: Arc<Runtime>) -> Self {
+            let cfg = rt.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let identity = config_identity(&rt);
+            Self {
+                connect_host: if cfg.connect_host.is_empty() {
+                    "127.0.0.1".into()
+                } else {
+                    cfg.connect_host.clone()
+                },
+                connect_port: if cfg.connect_port != 0 {
+                    cfg.connect_port.to_string()
+                } else {
+                    DEFAULT_PORT.to_string()
+                },
+                cfg_username: identity.0,
+                cfg_display: identity.1,
+                cfg_user_id: identity.2.to_string(),
+                rt,
+                screen: Screen::Menu,
+                kind: Kind::None,
+                manager: None,
+                guest: None,
+                notice: None,
+                loading: None,
+                icon: None,
+                icon_tried: false,
+                guest_local_return: 0,
+                started: Instant::now(),
+            }
+        }
+
+        pub fn is_server_template(&self) -> bool {
+            self.rt.template == TemplateKind::Server
+        }
+
+        pub fn window_title(&self) -> String {
+            self.rt.game_name.clone()
+        }
+
+        fn live_ids(&self, place_id: u64) -> Option<(u64, u64)> {
+            live_ids(&self.rt, place_id)
+        }
+
+        fn reset_doc(&self, game: &mut Game, place_id: u64) -> bool {
+            match place_document(place_id) {
+                Some(doc) => {
+                    game.doc = doc;
+                    game.reset_place_caches();
+                    game.show_core_gui = true;
+                    game.allow_multi_window = false;
+                    true
+                }
+                None => false,
+            }
+        }
+
+        fn to_menu(&mut self, game: &mut Game, host: &mut dyn GameHost) {
+            if let Some(mut manager) = self.manager.take() {
+                manager.shutdown(game, host);
+            }
+            self.guest = None;
+            if game.is_playing() {
+                game.stop_play(host);
+            }
+            rustudio_engine::play_teleport::clear_request();
+            rustudio_engine::play_teleport::set_in_flight(false);
+            rustudio_engine::play_teleport::set_arrival(None);
+            self.kind = Kind::None;
+            self.loading = None;
+            self.screen = Screen::Menu;
+            self.reset_doc(game, self.rt.main_place_id);
+        }
+
+        fn start_offline(&mut self, game: &mut Game, host: &mut dyn GameHost) {
+            if !self.reset_doc(game, self.rt.main_place_id) {
+                self.notice = Some("Main place is missing from the standalone.".into());
+                return;
+            }
+            rustudio_engine::play_teleport::set_arrival(None);
+            game.start_play(RunMode::Play, host, false, self.live_ids(self.rt.main_place_id));
+            if game.is_playing() {
+                self.kind = Kind::Offline;
+                self.screen = Screen::InGame;
+                self.notice = None;
+            } else {
+                self.notice = Some("Could not start the game.".into());
+            }
+        }
+
+        fn start_host(&mut self, game: &mut Game, host: &mut dyn GameHost) {
+            let want_port = self
+                .rt
+                .cli_port
+                .or_else(|| {
+                    let cfg = self.rt.config.lock().unwrap_or_else(|e| e.into_inner());
+                    (cfg.port != 0).then_some(cfg.port)
+                })
+                .unwrap_or(DEFAULT_PORT);
+            let key = bearer_key(&self.rt);
+            let listener = Listener::bind_standalone(
+                SocketAddr::from(([0, 0, 0, 0], want_port)),
+                key,
+            )
+            .or_else(|_| Listener::bind_standalone(SocketAddr::from(([0, 0, 0, 0], 0)), key));
+            let listener = match listener {
+                Ok(l) => l,
+                Err(e) => {
+                    self.notice = Some(format!("Could not host: {e}"));
+                    return;
+                }
+            };
+            let port = listener.addr().port();
+            if !self.reset_doc(game, self.rt.main_place_id) {
+                self.notice = Some("Main place is missing from the standalone.".into());
+                return;
+            }
+            rustudio_engine::play_teleport::set_arrival(None);
+            game.start_play(RunMode::Play, host, false, self.live_ids(self.rt.main_place_id));
+            if !game.is_playing() {
+                self.notice = Some("Could not start the game.".into());
+                return;
+            }
+            self.manager = Some(HostManager {
+                listener,
+                instances: vec![Instance {
+                    id: 1,
+                    place_id: self.rt.main_place_id,
+                    game: None,
+                    peers: Vec::new(),
+                    local: true,
+                    solo_local: false,
+                }],
+                limbo: Vec::new(),
+                next_id: 2,
+                rendered_id: 1,
+                has_local: true,
+                port,
+            });
+            self.kind = Kind::Host;
+            self.screen = Screen::InGame;
+            self.notice = Some(format!(
+                "Hosting on port {port}. Friends join with Connect: your IP, port {port}."
+            ));
+            game.info(format!("Standalone server listening on port {port} (UDP)"));
+        }
+
+        fn start_connect(&mut self, game: &mut Game, host: &mut dyn GameHost) {
+            let host_text = self.connect_host.trim().to_string();
+            let port: u16 = self.connect_port.trim().parse().unwrap_or(DEFAULT_PORT);
+            let addr: SocketAddr = match format!("{host_text}:{port}").parse() {
+                Ok(a) => a,
+                Err(_) => {
+                    // Hostname: resolve once.
+                    match std::net::ToSocketAddrs::to_socket_addrs(&(host_text.as_str(), port))
+                        .ok()
+                        .and_then(|mut it| it.next())
+                    {
+                        Some(a) => a,
+                        None => {
+                            self.notice = Some(format!("Could not resolve {host_text}:{port}"));
+                            return;
+                        }
+                    }
+                }
+            };
+            {
+                let mut cfg = self.rt.config.lock().unwrap_or_else(|e| e.into_inner());
+                cfg.connect_host = host_text;
+                cfg.connect_port = port;
+            }
+            save_config(&self.rt);
+            let identity = config_identity(&self.rt);
+            match Network::connect_standalone(addr, bearer_key(&self.rt), identity) {
+                Ok(network) => {
+                    self.reset_doc(game, self.rt.main_place_id);
+                    self.guest = Some(network);
+                    self.kind = Kind::Guest;
+                    self.screen = Screen::InGame;
+                    self.loading = Some(format!("Joining {addr}"));
+                    self.notice = None;
+                    let _ = host;
+                }
+                Err(e) => {
+                    self.notice = Some(format!("Could not connect to {addr}: {e}"));
+                }
+            }
+        }
+
+        fn leave_requested(game: &Game) -> bool {
+            game.play.as_ref().is_some_and(|s| s.game.leave_request)
+        }
+
+        /// One frame: menu, or the running session + viewport.
+        pub fn frame(
+            &mut self,
+            game: &mut Game,
+            host: &mut dyn GameHost,
+            ui: &mut egui::Ui,
+            dt: f32,
+            shift: bool,
+        ) {
+            let ctx = ui.ctx().clone();
+            match self.screen {
+                Screen::Menu | Screen::Connect | Screen::Config => {
+                    self.menu_frame(game, host, ui);
+                }
+                Screen::InGame => {
+                    self.game_frame(game, host, &ctx, dt, shift);
+                    if self.screen != Screen::InGame {
+                        self.menu_frame(game, host, ui);
+                        return;
+                    }
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(egui::Color32::BLACK))
+                        .show(ui, |ui| {
+                            game.player_viewport(ui, rustudio_core::time::Instant::now());
+                        });
+                    if self.loading.is_some()
+                        || rustudio_engine::play_teleport::in_flight()
+                    {
+                        self.loading_overlay(ui);
+                    }
+                }
+            }
+        }
+
+        fn game_frame(
+            &mut self,
+            game: &mut Game,
+            host: &mut dyn GameHost,
+            ctx: &egui::Context,
+            dt: f32,
+            shift: bool,
+        ) {
+            match self.kind {
+                Kind::Offline => {
+                    if Self::leave_requested(game) {
+                        self.to_menu(game, host);
+                        return;
+                    }
+                    let step = game.play_step(dt);
+                    game.pre_capture_focused_client_input(ctx);
+                    game.play_tick(ctx, step, host, true, shift);
+                    if game.poll_teleport() {
+                        self.loading = Some("Teleporting".into());
+                        game.stop_play(host);
+                        game.start_play(RunMode::Play, host, false, None);
+                        self.loading = None;
+                    }
+                }
+                Kind::Host => {
+                    if Self::leave_requested(game) {
+                        self.to_menu(game, host);
+                        return;
+                    }
+                    if let Some(manager) = self.manager.as_mut() {
+                        manager.tick(&self.rt, game, host, ctx, dt, shift);
+                    }
+                    game.drain_play_clients_for_render(None);
+                }
+                Kind::Guest => {
+                    if Self::leave_requested(game) {
+                        self.to_menu(game, host);
+                        return;
+                    }
+                    // Forward client-side teleports to the host.
+                    if let Some(req) = rustudio_engine::play_teleport::peek_request() {
+                        rustudio_engine::play_teleport::take_request();
+                        rustudio_engine::play_teleport::set_in_flight(true);
+                        self.loading = Some("Teleporting".into());
+                        if let Some(guest) = self.guest.as_mut() {
+                            let _ = guest.standalone_teleport_request(
+                                req.place_id,
+                                req.data_json.clone(),
+                                req.reserved,
+                            );
+                        }
+                    }
+                    let step = game.play_step(dt);
+                    let result = self
+                        .guest
+                        .as_mut()
+                        .map(|guest| guest.tick(game, host, ctx, step, shift));
+                    match result {
+                        Some(Err(e)) => {
+                            self.notice = Some(format!("Disconnected: {e}"));
+                            self.to_menu(game, host);
+                            return;
+                        }
+                        _ => {}
+                    }
+                    if game.is_playing() && self.loading.is_some() {
+                        // Joined (or rejoined) the destination instance.
+                        self.loading = None;
+                        rustudio_engine::play_teleport::set_in_flight(false);
+                    }
+                    if let Some(tp) = self.guest.as_mut().and_then(|g| g.take_teleport_notice()) {
+                        self.on_guest_teleport(game, host, tp);
+                    }
+                    game.drain_play_clients_for_render(None);
+                }
+                Kind::GuestLocal => {
+                    if Self::leave_requested(game) {
+                        self.to_menu(game, host);
+                        return;
+                    }
+                    // Teleport back to the hosted place: rejoin over the
+                    // still-open connection instead of loading locally.
+                    if let Some(req) = rustudio_engine::play_teleport::peek_request() {
+                        if req.place_id == self.guest_local_return
+                            || req.place_id == self.rt.main_place_id
+                        {
+                            rustudio_engine::play_teleport::take_request();
+                            rustudio_engine::play_teleport::set_in_flight(false);
+                            rustudio_engine::play_teleport::set_arrival(Some(Arrival::of(&req)));
+                            game.stop_play(host);
+                            self.reset_doc(game, req.place_id);
+                            let identity = config_identity(&self.rt);
+                            let rejoined = self
+                                .guest
+                                .as_mut()
+                                .map(|g| g.standalone_rejoin(identity));
+                            match rejoined {
+                                Some(Ok(())) => {
+                                    self.kind = Kind::Guest;
+                                    self.loading = Some("Returning".into());
+                                }
+                                _ => {
+                                    self.notice = Some("Connection to the server was lost.".into());
+                                    self.to_menu(game, host);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    let step = game.play_step(dt);
+                    game.pre_capture_focused_client_input(ctx);
+                    game.play_tick(ctx, step, host, true, shift);
+                    if game.poll_teleport() {
+                        game.stop_play(host);
+                        game.start_play(RunMode::Play, host, false, None);
+                    }
+                }
+                Kind::None => {
+                    self.screen = Screen::Menu;
+                }
+            }
+        }
+
+        fn on_guest_teleport(
+            &mut self,
+            game: &mut Game,
+            host: &mut dyn GameHost,
+            tp: crate::play::network::StandaloneTeleport,
+        ) {
+            rustudio_engine::play_teleport::set_in_flight(false);
+            if let Some(msg) = &tp.failed {
+                self.loading = None;
+                self.notice = Some(format!("Teleport failed: {msg}"));
+                game.error(format!("TeleportInitFailed: {msg}"));
+                return;
+            }
+            if tp.load_local {
+                // LocalTeleport: load the place locally; the connection
+                // stays open in limbo for the return.
+                self.guest_local_return = tp.source_place_id;
+                if game.is_playing() {
+                    game.stop_play(host);
+                }
+                rustudio_engine::play_teleport::set_arrival(Some(Arrival {
+                    source_place_id: tp.source_place_id,
+                    source_universe_id: self.rt.game_id,
+                    data_json: tp.data_json.clone(),
+                    members: None,
+                }));
+                if self.reset_doc(game, tp.place_id) {
+                    game.start_play(RunMode::Play, host, false, self.live_ids(tp.place_id));
+                    self.kind = Kind::GuestLocal;
+                    self.loading = None;
+                } else {
+                    self.notice = Some(format!("Place {} is missing from the standalone.", tp.place_id));
+                    self.to_menu(game, host);
+                }
+            } else {
+                self.loading = Some("Teleporting".into());
+            }
+        }
+
+        fn icon_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+            if !self.icon_tried {
+                self.icon_tried = true;
+                if let Some(bytes) = &self.rt.icon_bytes {
+                    if let Ok(img) = image::load_from_memory(bytes) {
+                        let rgba = img.to_rgba8();
+                        let size = [rgba.width() as usize, rgba.height() as usize];
+                        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                        self.icon = Some(ctx.load_texture("standalone-icon", color, egui::TextureOptions::LINEAR));
+                    }
+                }
+            }
+            self.icon.clone()
+        }
+
+        /// Joinscript-style menu: black background, icon in tilted frames,
+        /// game name large, creator under it, year top-right, thin bar
+        /// along the bottom. Buttons in exact order: Play, Play Offline,
+        /// Connect, Config (Play/Connect absent without multiplayer).
+        fn menu_frame(&mut self, game: &mut Game, host: &mut dyn GameHost, ui: &mut egui::Ui) {
+            let ctx = ui.ctx().clone();
+            let rect = ui.available_rect_before_wrap();
+            let painter = ui.painter().clone();
+            painter.rect_filled(rect, 0.0, egui::Color32::BLACK);
+            let year = chrono::Local::now().format("%Y").to_string();
+            painter.text(
+                egui::pos2(rect.right() - 18.0, rect.top() + 14.0),
+                egui::Align2::RIGHT_TOP,
+                year,
+                egui::FontId::proportional(15.0),
+                egui::Color32::from_gray(170),
+            );
+            let cx = rect.center().x;
+            let icon_size = 150.0_f32.min(rect.height() * 0.24);
+            let icon_center = egui::pos2(cx, rect.top() + rect.height() * 0.20);
+            // Tilted overlapping square frames behind the icon.
+            for (angle, alpha) in [(-0.10_f32, 70u8), (0.07, 110), (0.0, 200)] {
+                let half = icon_size * 0.58;
+                let corners: Vec<egui::Pos2> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                    .iter()
+                    .map(|(x, y)| {
+                        let (sin, cos) = angle.sin_cos();
+                        egui::pos2(
+                            icon_center.x + (x * cos - y * sin) * half,
+                            icon_center.y + (x * sin + y * cos) * half,
+                        )
+                    })
+                    .collect();
+                painter.add(egui::Shape::closed_line(
+                    corners,
+                    egui::Stroke::new(2.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, alpha)),
+                ));
+            }
+            if let Some(icon) = self.icon_texture(&ctx) {
+                let icon_rect = egui::Rect::from_center_size(icon_center, egui::vec2(icon_size, icon_size));
+                painter.image(
+                    icon.id(),
+                    icon_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            } else {
+                // Placeholder: the game's initial.
+                let initial = self.rt.game_name.chars().next().unwrap_or('?').to_string();
+                painter.text(
+                    icon_center,
+                    egui::Align2::CENTER_CENTER,
+                    initial,
+                    egui::FontId::proportional(icon_size * 0.55),
+                    egui::Color32::WHITE,
+                );
+            }
+            let name_y = icon_center.y + icon_size * 0.72 + 26.0;
+            painter.text(
+                egui::pos2(cx, name_y),
+                egui::Align2::CENTER_CENTER,
+                &self.rt.game_name,
+                egui::FontId::proportional(44.0),
+                egui::Color32::WHITE,
+            );
+            if !self.rt.creator.trim().is_empty() {
+                painter.text(
+                    egui::pos2(cx, name_y + 40.0),
+                    egui::Align2::CENTER_CENTER,
+                    format!("by {}  ✓", self.rt.creator),
+                    egui::FontId::proportional(19.0),
+                    egui::Color32::from_gray(190),
+                );
+            }
+            // Thin progress-style bar along the bottom.
+            let bar_y = rect.bottom() - 26.0;
+            painter.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(rect.left() + 40.0, bar_y), egui::pos2(rect.right() - 40.0, bar_y + 3.0)),
+                1.5,
+                egui::Color32::from_gray(55),
+            );
+            let t = (self.started.elapsed().as_secs_f32() * 0.25) % 1.0;
+            let bar_w = rect.width() - 80.0;
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 40.0, bar_y),
+                    egui::pos2(rect.left() + 40.0 + bar_w * t, bar_y + 3.0),
+                ),
+                1.5,
+                egui::Color32::WHITE,
+            );
+
+            let mut y = name_y + 92.0;
+            let button_w = 320.0_f32.min(rect.width() - 80.0);
+            let mut button = |ui: &mut egui::Ui, label: &str, y: f32| -> bool {
+                let r = egui::Rect::from_center_size(egui::pos2(cx, y), egui::vec2(button_w, 46.0));
+                ui.put(
+                    r,
+                    egui::Button::new(egui::RichText::new(label).size(20.0).color(egui::Color32::WHITE))
+                        .fill(egui::Color32::from_gray(38))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(90)))
+                        .corner_radius(8.0),
+                )
+                .clicked()
+            };
+            match self.screen {
+                Screen::Menu => {
+                    if self.rt.allow_multiplayer {
+                        if button(ui, "Play", y) {
+                            self.start_host(game, host);
+                        }
+                        y += 60.0;
+                    }
+                    if button(ui, "Play Offline", y) {
+                        self.start_offline(game, host);
+                    }
+                    y += 60.0;
+                    if self.rt.allow_multiplayer {
+                        if button(ui, "Connect", y) {
+                            self.screen = Screen::Connect;
+                        }
+                        y += 60.0;
+                    }
+                    if button(ui, "Config", y) {
+                        self.screen = Screen::Config;
+                    }
+                }
+                Screen::Connect => {
+                    painter.text(
+                        egui::pos2(cx, y - 18.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Server IP and port",
+                        egui::FontId::proportional(17.0),
+                        egui::Color32::from_gray(190),
+                    );
+                    let ip_rect = egui::Rect::from_center_size(
+                        egui::pos2(cx - 62.0, y + 16.0),
+                        egui::vec2(button_w - 124.0, 40.0),
+                    );
+                    ui.put(ip_rect, egui::TextEdit::singleline(&mut self.connect_host).font(egui::FontId::proportional(18.0)));
+                    let port_rect = egui::Rect::from_center_size(
+                        egui::pos2(cx + button_w / 2.0 - 52.0, y + 16.0),
+                        egui::vec2(104.0, 40.0),
+                    );
+                    ui.put(port_rect, egui::TextEdit::singleline(&mut self.connect_port).font(egui::FontId::proportional(18.0)));
+                    y += 78.0;
+                    if button(ui, "Connect", y) {
+                        self.start_connect(game, host);
+                    }
+                    y += 60.0;
+                    if button(ui, "Back", y) {
+                        self.screen = Screen::Menu;
+                    }
+                }
+                Screen::Config => {
+                    let editable = self.rt.allow_config_identity;
+                    let fields: [(&str, &mut String); 3] = [
+                        ("Username", &mut self.cfg_username),
+                        ("Display name", &mut self.cfg_display),
+                        ("UserId", &mut self.cfg_user_id),
+                    ];
+                    for (label, value) in fields {
+                        painter.text(
+                            egui::pos2(cx - button_w / 2.0, y),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            egui::FontId::proportional(16.0),
+                            egui::Color32::from_gray(190),
+                        );
+                        let r = egui::Rect::from_center_size(egui::pos2(cx, y + 30.0), egui::vec2(button_w, 38.0));
+                        ui.put(
+                            r,
+                            egui::TextEdit::singleline(value)
+                                .font(egui::FontId::proportional(18.0))
+                                .interactive(editable),
+                        );
+                        y += 82.0;
+                    }
+                    if !editable {
+                        painter.text(
+                            egui::pos2(cx, y),
+                            egui::Align2::CENTER_CENTER,
+                            "Identity is fixed by the game creator.",
+                            egui::FontId::proportional(15.0),
+                            egui::Color32::from_gray(150),
+                        );
+                        y += 34.0;
+                    }
+                    if button(ui, "Save", y) {
+                        if editable {
+                            {
+                                let mut cfg = self.rt.config.lock().unwrap_or_else(|e| e.into_inner());
+                                cfg.username = self.cfg_username.trim().to_string();
+                                cfg.display_name = self.cfg_display.trim().to_string();
+                                cfg.user_id = self.cfg_user_id.trim().parse().unwrap_or(0);
+                            }
+                            save_config(&self.rt);
+                            self.notice = Some("Config saved beside the game.".into());
+                        }
+                        self.screen = Screen::Menu;
+                    }
+                    y += 60.0;
+                    if button(ui, "Back", y) {
+                        self.screen = Screen::Menu;
+                    }
+                }
+                Screen::InGame => {}
+            }
+            if let Some(notice) = &self.notice {
+                painter.text(
+                    egui::pos2(cx, rect.bottom() - 52.0),
+                    egui::Align2::CENTER_CENTER,
+                    notice,
+                    egui::FontId::proportional(15.0),
+                    egui::Color32::from_gray(200),
+                );
+            }
+            ctx.request_repaint();
+        }
+
+        fn loading_overlay(&mut self, ui: &mut egui::Ui) {
+            let rect = ui.available_rect_before_wrap();
+            let painter = ui.painter().clone();
+            painter.rect_filled(rect, 0.0, egui::Color32::BLACK);
+            let cx = rect.center().x;
+            painter.text(
+                egui::pos2(cx, rect.center().y - 40.0),
+                egui::Align2::CENTER_CENTER,
+                &self.rt.game_name,
+                egui::FontId::proportional(40.0),
+                egui::Color32::WHITE,
+            );
+            painter.text(
+                egui::pos2(cx, rect.center().y + 8.0),
+                egui::Align2::CENTER_CENTER,
+                self.loading.as_deref().unwrap_or("Teleporting"),
+                egui::FontId::proportional(18.0),
+                egui::Color32::from_gray(190),
+            );
+            let bar_y = rect.bottom() - 26.0;
+            painter.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(rect.left() + 40.0, bar_y), egui::pos2(rect.right() - 40.0, bar_y + 3.0)),
+                1.5,
+                egui::Color32::from_gray(55),
+            );
+            let t = (self.started.elapsed().as_secs_f32() * 0.4) % 1.0;
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 40.0, bar_y),
+                    egui::pos2(rect.left() + 40.0 + (rect.width() - 80.0) * t, bar_y + 3.0),
+                ),
+                1.5,
+                egui::Color32::WHITE,
+            );
+            ui.ctx().request_repaint();
+        }
+
+        /// Server template: headless main-place server, immediately.
+        /// Console lines go to stdout; stdin lines run as server Luau,
+        /// `quit`/`stop` shuts down (BindToClose runs).
+        pub fn run_server(&mut self) -> i32 {
+            let rt = self.rt.clone();
+            let port = rt
+                .cli_port
+                .or_else(|| {
+                    let cfg = rt.config.lock().unwrap_or_else(|e| e.into_inner());
+                    (cfg.port != 0).then_some(cfg.port)
+                })
+                .unwrap_or(DEFAULT_PORT);
+            let listener = match Listener::bind_standalone(SocketAddr::from(([0, 0, 0, 0], port)), bearer_key(&rt)) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("{}: could not bind port {port}: {e}", rt.game_name);
+                    return 1;
+                }
+            };
+            let mut host = ();
+            let Some(main_game) = new_instance_game(&rt, rt.main_place_id, &mut host, false) else {
+                eprintln!("{}: main place {} is missing or failed to start", rt.game_name, rt.main_place_id);
+                return 1;
+            };
+            println!("Starting {} server on port {} (UDP)", rt.game_name, listener.addr().port());
+            println!("Place {} (GameId {}), teleport mode: MultiInstance", rt.main_place_id, rt.game_id);
+            let _ = std::io::stdout().flush();
+            let mut manager = HostManager {
+                listener,
+                instances: vec![Instance {
+                    id: 1,
+                    place_id: rt.main_place_id,
+                    game: Some(main_game),
+                    peers: Vec::new(),
+                    local: false,
+                    solo_local: false,
+                }],
+                limbo: Vec::new(),
+                next_id: 2,
+                rendered_id: 1,
+                has_local: false,
+                port,
+            };
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
+            std::thread::spawn(move || {
+                use std::io::BufRead as _;
+                let stdin = std::io::stdin();
+                for line in stdin.lock().lines() {
+                    match line {
+                        Ok(line) => {
+                            if cmd_tx.send(line).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            let ctx = egui::Context::default();
+            let mut dummy = Game::new(None);
+            let mut log_seen: HashMap<u64, usize> = HashMap::new();
+            let mut last = Instant::now();
+            loop {
+                let frame_start = Instant::now();
+                let dt = frame_start.duration_since(last).as_secs_f32().clamp(0.001, 0.1);
+                last = frame_start;
+                manager.tick(&rt, &mut dummy, &mut host, &ctx, dt, false);
+                for inst in &manager.instances {
+                    if let Some(game) = &inst.game {
+                        let seen = log_seen.entry(inst.id).or_insert(0);
+                        for line in game.log.iter().skip(*seen) {
+                            println!("[place {}] {}", inst.place_id, line.text);
+                        }
+                        *seen = game.log.len();
+                    }
+                }
+                let _ = std::io::stdout().flush();
+                let mut quit = false;
+                while let Ok(line) = cmd_rx.try_recv() {
+                    let line = line.trim().to_string();
+                    if line == "quit" || line == "stop" {
+                        quit = true;
+                    } else if !line.is_empty() {
+                        if let Some(inst) = manager
+                            .instances
+                            .iter_mut()
+                            .find(|i| i.place_id == rt.main_place_id && !i.solo_local)
+                        {
+                            if let Some(game) = inst.game.as_mut() {
+                                if let Some(err) = game.run_luau(rustudio_engine::runtime::Side::Server, &line) {
+                                    println!("{err}");
+                                }
+                            }
+                        }
+                    }
+                }
+                if quit {
+                    break;
+                }
+                let elapsed = frame_start.elapsed();
+                if elapsed < Duration::from_millis(16) {
+                    std::thread::sleep(Duration::from_millis(16) - elapsed);
+                }
+            }
+            println!("Shutting down {} server", rt.game_name);
+            manager.shutdown(&mut dummy, &mut host);
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn runtime(allow_config: bool, cfg: Config) -> Runtime {
+            Runtime {
+                game_name: "Test Game".into(),
+                creator: "Tester".into(),
+                game_id: 42,
+                main_place_id: 7,
+                default_identity: ("Default".into(), "Default Display".into(), 100),
+                allow_config_identity: allow_config,
+                allow_multiplayer: true,
+                single_file: true,
+                template: TemplateKind::Client,
+                teleport_mode: TeleportMode::MultiInstance,
+                places: vec![(7, "7.rbxl".into(), Vec::new())],
+                exe_dir: PathBuf::from("."),
+                cache_dir: PathBuf::from("."),
+                config: Mutex::new(cfg),
+                icon_bytes: None,
+                cli_port: None,
+            }
+        }
+
+        #[test]
+        fn sanitize_rejects_traversal() {
+            assert_eq!(sanitize("a/b.png"), Some(PathBuf::from("a/b.png")));
+            assert_eq!(sanitize("../evil"), None);
+            assert_eq!(sanitize("a/../../evil"), None);
+            assert_eq!(sanitize(""), None);
+        }
+
+        #[test]
+        fn bearer_key_is_game_derived_and_stable() {
+            let a = runtime(true, Config::default());
+            let b = runtime(true, Config::default());
+            assert_eq!(bearer_key(&a), bearer_key(&b));
+            let mut c = runtime(true, Config::default());
+            c.game_id = 43;
+            assert_ne!(bearer_key(&a), bearer_key(&c));
+        }
+
+        #[test]
+        fn config_identity_only_when_profile_allows() {
+            let cfg = Config {
+                username: "Custom".into(),
+                display_name: String::new(),
+                user_id: 555,
+                ..Default::default()
+            };
+            assert_eq!(
+                config_identity(&runtime(true, cfg.clone())),
+                ("Custom".to_string(), "Custom".to_string(), 555)
+            );
+            assert_eq!(
+                config_identity(&runtime(false, cfg)),
+                ("Default".to_string(), "Default Display".to_string(), 100)
+            );
+        }
+    }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use imp::*;
+

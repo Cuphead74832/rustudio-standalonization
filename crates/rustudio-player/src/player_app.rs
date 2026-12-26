@@ -38,6 +38,8 @@ struct PlayerApp {
     applied_theme_rev: u64,
     /// Ctrl+F6: the profiler over the lower part of the window.
     profiler: Option<rustudio_profiler_ui::ProfilerWindow>,
+    /// Standalone (exported game) runtime, when the exe carries a payload.
+    standalone: Option<Box<crate::standalone::StandaloneApp>>,
 }
 
 impl PlayerApp {
@@ -50,6 +52,7 @@ impl PlayerApp {
         demo: bool,
         multi_clients: Option<usize>,
         network: Option<Network>,
+        standalone: Option<Box<crate::standalone::StandaloneApp>>,
     ) -> Self {
         rustudio_engine::ti::install(ctx);
         theme::apply(ctx);
@@ -99,7 +102,7 @@ impl PlayerApp {
             std::env::var("RUSTUDIO_FIXED_DT").ok()?.parse::<f32>().ok()
                 .filter(|hz| *hz > 0.0).map(|hz| 1.0 / hz)
         });
-        if network.is_none() && (run.bench.is_none() || std::env::var_os("RUSTUDIO_SESSION").is_some())
+        if standalone.is_none() && network.is_none() && (run.bench.is_none() || std::env::var_os("RUSTUDIO_SESSION").is_some())
             && std::env::var_os("RUSTUDIO_NO_SESSION").is_none()
         {
             game.account.restore();
@@ -109,10 +112,38 @@ impl PlayerApp {
             && std::env::var_os("RUSTUDIO_NO_LAYOUT").is_none();
         game.show_core_gui = run.show_core_gui;
         game.allow_multi_window = false;
-        Self { game, host: PlayerHost::default(), run, multi_clients, network, last_frame: Instant::now(), last_work_ms: 0.0, applied_theme_rev: theme::rev(), profiler: None }
+        Self { game, host: PlayerHost::default(), run, multi_clients, network, last_frame: Instant::now(), last_work_ms: 0.0, applied_theme_rev: theme::rev(), profiler: None, standalone }
+    }
+
+    /// Standalone frame: menu or session, no studio panels, no profiler,
+    /// no harness. Leaving a game returns to the menu (standalone.rs).
+    fn frame_standalone(&mut self, ui: &mut egui::Ui) {
+        rustudio_core::sim_clock::advance();
+        let ctx = ui.ctx().clone();
+        if rustudio_engine::fallback::poll(&ctx) {
+            rustudio_engine::ti::install(&ctx);
+        }
+        let frame_start = Instant::now();
+        let dt = frame_start.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.1);
+        self.last_frame = frame_start;
+        self.game.frame_no += 1;
+        self.game.poll_assets();
+        self.game.tick_effects(&ctx);
+        self.game.game_keys(&ctx, true);
+        let shift = self.run.input.shift;
+        let mut standalone = self.standalone.take().expect("standalone");
+        standalone.frame(&mut self.game, &mut self.host, ui, dt, shift);
+        self.standalone = Some(standalone);
+        self.game.scene.sync(&mut self.game.doc);
+        rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, self.game.viewport_rect);
+        ctx.request_repaint();
     }
 
     fn frame(&mut self, ui: &mut egui::Ui) {
+        if self.standalone.is_some() {
+            self.frame_standalone(ui);
+            return;
+        }
         rustudio_core::profiler::frame(rustudio_core::profiler::FrameKind::Render);
         let _frame_scope = rustudio_core::bench::scope("frame");
         rustudio_core::sim_clock::advance();
@@ -324,6 +355,8 @@ pub fn run() -> eframe::Result<()> {
     let mut device_scale: Option<f32> = None;
     let mut show_core_ui: Option<bool> = None;
     let mut multi_clients: Option<usize> = None;
+    let mut standalone_payload: Option<PathBuf> = None;
+    let mut standalone_port: Option<u16> = None;
     let mut args = argv.iter().skip(1).cloned();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -334,6 +367,16 @@ pub fn run() -> eframe::Result<()> {
                 network_addr = Some((a == "--play-host", addr));
             }
             "--play-invite" => invite = Some(PathBuf::from(args.next().unwrap_or_else(|| invalid("missing invite path")))),
+            "--standalone-payload" => {
+                standalone_payload = Some(PathBuf::from(args.next().unwrap_or_else(|| invalid("missing payload path"))))
+            }
+            "--port" => {
+                standalone_port = Some(
+                    args.next()
+                        .and_then(|v| v.parse::<u16>().ok())
+                        .unwrap_or_else(|| invalid("--port expects a port number")),
+                )
+            }
             "--screenshot" => screenshot = args.next().map(PathBuf::from),
             "--bench" => bench = args.next().map(PathBuf::from),
             "--profile-capture" => profile_capture = args.next().map(PathBuf::from),
@@ -539,6 +582,7 @@ pub fn run() -> eframe::Result<()> {
                 println!("usage: rustudio-player [PLACE] [--clients N | --play-multi N] [--luau server|client[:N] FILE@S] [--headless | --no-render] [--device-scale S] [--seconds N] [--result FILE]");
                 println!("       rustudio-player [PLACE] --play-host IP:PORT --play-invite NEW_FILE");
                 println!("       rustudio-player --play-connect IP:PORT --play-invite FILE");
+                println!("       rustudio-player --standalone-payload FILE [--port N]  (dev override; exported games embed the payload)");
                 return Ok(());
             }
             _ if a.starts_with("--") => {
@@ -546,6 +590,26 @@ pub fn run() -> eframe::Result<()> {
                 std::process::exit(2);
             }
             _ => open = Some(PathBuf::from(a)),
+        }
+    }
+    // Standalone payload in this exe (or the dev override): menu/server
+    // runtime instead of the plain player. Detection also enters engine
+    // standalone mode (IsStudio false, offline assets, DataStore dir).
+    let standalone = match crate::standalone::detect(standalone_payload, standalone_port) {
+        Ok(app) => app.map(Box::new),
+        Err(e) => {
+            eprintln!("Standalone: {e}");
+            std::process::exit(2);
+        }
+    };
+    if standalone.as_ref().is_some_and(|app| app.is_server_template()) {
+        {
+            rustudio_core::load_trace::init();
+            rustudio_core::crash::install();
+            let _ = rustudio_engine::runtime::process_start();
+            rustudio_engine::runtime::luau_flags();
+            let mut app = standalone.expect("standalone app");
+            std::process::exit(app.run_server());
         }
     }
     if device_scale.is_some() && !headless { invalid("--device-scale: only with --headless or --no-render (a window takes its display's scale)"); }
@@ -594,7 +658,7 @@ pub fn run() -> eframe::Result<()> {
     if let Some(dt) = fixed_dt {
         rustudio_core::sim_clock::enable(dt);
     }
-    demo |= network.is_none() && screenshot.is_some() && open.is_none();
+    demo |= standalone.is_none() && network.is_none() && screenshot.is_some() && open.is_none();
     let (show_core_gui, show_core_gui_explicit) = crate::run_harness::resolve_show_core_gui(
         show_core_ui,
         std::env::var("RUSTUDIO_SHOW_CORE_UI").ok().as_deref(),
@@ -608,7 +672,7 @@ pub fn run() -> eframe::Result<()> {
             held: 0.0,
             screenshot,
             screenshot_requested: false,
-            start_play: true,
+            start_play: standalone.is_none(),
             camera,
             shots,
             shot_next: 0,
@@ -655,7 +719,7 @@ pub fn run() -> eframe::Result<()> {
                 paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some(),
                 scale: device_scale.unwrap_or(1.0),
             },
-            move |ctx, rs| PlayerApp::new(ctx, rs, None, open, run, demo, multi_clients, network),
+            move |ctx, rs| PlayerApp::new(ctx, rs, None, open, run, demo, multi_clients, network, standalone),
             PlayerApp::frame,
         );
         drain_render_thread();
@@ -673,10 +737,14 @@ pub fn run() -> eframe::Result<()> {
         wgpu_options,
         ..Default::default()
     };
-    let result = eframe::run_native("rustudio-player", options, Box::new(move |cc| {
+    let title = standalone
+        .as_ref()
+        .map(|app| app.window_title())
+        .unwrap_or_else(|| "rustudio-player".to_string());
+    let result = eframe::run_native(&title, options, Box::new(move |cc| {
         use eframe::egui_wgpu::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
         let wayland = cc.window_handle().ok().map(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)));
-        Ok(Box::new(PlayerApp::new(&cc.egui_ctx, cc.wgpu_render_state.clone(), wayland, open, run, demo, multi_clients, network)))
+        Ok(Box::new(PlayerApp::new(&cc.egui_ctx, cc.wgpu_render_state.clone(), wayland, open, run, demo, multi_clients, network, standalone)))
     }));
     drain_render_thread();
     let code = EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed);

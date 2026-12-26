@@ -4622,6 +4622,7 @@ dependencies = [
  "rustudio-player",
  "rustudio-profiler-ui",
  "rustudio-render",
+ "rustudio-standalone",
  "same-file",
  "serde",
  "serde_json",
@@ -4866,6 +4867,7 @@ dependencies = [
  "rustudio-physics",
  "rustudio-profiler-ui",
  "rustudio-render",
+ "rustudio-standalone",
  "serde",
  "serde_json",
  "tokio",
@@ -4918,6 +4920,20 @@ name = "rustudio-reshade-fx"
 version = "0.11.4"
 dependencies = [
  "naga",
+]
+
+[[package]]
+name = "rustudio-standalone"
+version = "0.11.4"
+dependencies = [
+ "blake3",
+ "dirs",
+ "flate2",
+ "mlua",
+ "rbx_binary",
+ "rbx_dom_weak",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

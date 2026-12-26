@@ -567,7 +567,7 @@ impl Editor {
             inner_w,
             HeroIcon::Glyph("user"),
             "Sign in to Roblox",
-            "Open your cloud places, publish models, and join Team Create.",
+            "Open your cloud places and fetch assets with your account.",
         );
         ui.add_space(2.0);
 
@@ -576,8 +576,8 @@ impl Editor {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             for (icon, label) in [
                 ("cloud", "Cloud Places"),
-                ("upload", "Publish Models"),
-                ("users", "Team Create"),
+                ("upload", "Asset Delivery"),
+                ("users", "Local Team Create"),
             ] {
                 egui::Frame::new()
                     .fill(theme::panel_alt())

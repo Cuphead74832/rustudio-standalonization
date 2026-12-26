@@ -428,12 +428,11 @@ pub const FILE: &[M] = &[
     S,
     I("Save to File", "", "save"),
     I("Save to File As", "Ctrl+Shift+S", "save_as"),
-    I("Save to Roblox", "", "save_roblox"),
-    I("Save to Roblox As", "", "save_roblox_as"),
     S,
-    I("Publish", "Alt+P", "publish"),
-    I("Publish As", "", "publish_as"),
-    I("Manage Audience", "", "manage_audience"),
+    I("Asset Server", "", "asset_server"),
+    I("Save as Offline Project", "", "save_offline_project"),
+    I("Export current to Standalone", "", "export_standalone"),
+    I("Local Team Create", "", "local_team_create"),
     S,
     I("Experience Settings", "", "experience_settings"),
     I("Avatar Settings", "", "avatar_settings"),
@@ -540,7 +539,6 @@ pub const PLUGINS: &[M] = &[
     I("Plugins Folder", "", "plugins_folder"),
     S,
     I("Save as Local Plugin", "", "save_local_plugin"),
-    I("Publish as Plugin", "", "publish_plugin"),
 ];
 
 pub const TEST: &[M] = &[
@@ -581,7 +579,7 @@ pub const TEST: &[M] = &[
 pub const WINDOW: &[M] = &[
     I("AI Assistant", "Ctrl+J", "panel_assistant"),
     I("Toolbox", "", "toolbox"),
-    I("File Sync", "", "file_sync"),
+    I("Project Tree", "", "file_sync"),
     I("Properties", "", "panel_properties"),
     I("Explorer", "Alt+X", "panel_explorer"),
     I("Output", "", "panel_output"),
@@ -609,7 +607,7 @@ pub const WINDOW: &[M] = &[
         I("Path2D Editor", "", "path_editor"),
         I("Texture Viewer", "", "texture_viewer"),
     ]),
-    Sub("Collaboration", &[I("Live Collaborators", "", "live_collaborators"), I("Invite Collaborators", "", "invite_collaborators")]),
+    Sub("Collaboration", &[I("Local Team Create", "", "local_team_create")]),
     Sub("Debug", &[I("Breakpoints", "", "breakpoints"), I("Call Stack", "", "call_stack"), I("Watch", "", "watch")]),
     Sub("Localization", &[I("Localization Tools", "", "localization_tools")]),
     Sub("Performance Summary", &[

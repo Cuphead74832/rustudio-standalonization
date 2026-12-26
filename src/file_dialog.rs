@@ -41,6 +41,13 @@ pub enum Purpose {
     TerrainImage { height: bool },
     /// File Sync: the project to attach.
     FileSyncProject,
+    /// File > Save as Offline Project: the project folder.
+    OfflineProjectFolder,
+    /// Export Profiles: template file / output folder / icon / contents.
+    ExportTemplate,
+    ExportOutputDir,
+    ExportIcon,
+    ExportContentsDir,
     /// ReShade Effects: a folder or a preset.
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     ReShade(crate::reshade_panel::PickedFor),

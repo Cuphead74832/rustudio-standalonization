@@ -88,6 +88,12 @@ pub fn take_request() -> Option<Request> {
     REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+/// The queued teleport without taking it (standalone routing decides
+/// whether a request is a local load, a rejoin, or an instance move).
+pub fn peek_request() -> Option<Request> {
+    REQUEST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Drops a queued teleport (Play stopped, or a new Play begins).
 pub fn clear_request() {
     REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take();

@@ -196,8 +196,8 @@ const BUILTIN_PALETTE_SPECS: &[BuiltinPaletteSpec] = &[
     },
     BuiltinPaletteSpec {
         id: "file_sync",
-        title: "Panel: File Sync",
-        description: "Open the File Sync panel",
+        title: "Panel: Project Tree",
+        description: "Open the Project Tree panel",
         editor_action: false,
     },
     BuiltinPaletteSpec {

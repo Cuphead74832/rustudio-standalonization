@@ -1013,9 +1013,9 @@ impl Editor {
                     self.draw_empty_gate(
                         ui,
                         "cloud-upload",
-                        "Save to Roblox to Collaborate",
-                        "Save this place to Roblox to add collaborators and edit together with Team Create.",
-                        "Save to Roblox",
+                        "Local Team Create",
+                        "Official Team Create was replaced: host or join a local session from the home page / File menu.",
+                        "Open Local Team Create",
                         &mut want_publish,
                     );
                     return;
@@ -1360,7 +1360,7 @@ impl Editor {
             self.game.account.open = true;
         }
         if want_publish {
-            self.open_roblox_destination(VersionType::Saved);
+            self.standalone.local_open = true;
         }
         if want_join_tc {
             self.join_current_team_create();

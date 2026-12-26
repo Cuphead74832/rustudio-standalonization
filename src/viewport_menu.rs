@@ -147,7 +147,7 @@ impl Editor {
             item(ui,"Insert Part","","part");
             item(ui,"Insert Object…","Ctrl+I","insert_object");
             ui.separator();
-            for label in ["Convert to Package", "Publish to Package", "Undo Changes to Package", "Get Latest Package", "View Script Changes…", "Package Details", "Update All", "Compare Package Versions"] {
+            for label in ["Convert to Package", "Undo Changes to Package", "Get Latest Package", "View Script Changes…", "Package Details", "Update All", "Compare Package Versions"] {
                 item(ui,label,"","unsupported_package");
             }
             ui.separator();

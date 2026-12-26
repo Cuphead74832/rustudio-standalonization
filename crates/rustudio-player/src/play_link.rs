@@ -124,19 +124,30 @@ impl Listener {
     /// Bind a new QUIC playtest listener on `addr` with a fresh ephemeral self-signed
     /// certificate and a fresh random 128-bit bearer admission key.
     pub fn bind(addr: SocketAddr) -> Result<Self, String> {
-        Self::bind_with_limits(addr, DEFAULT_PREAUTH_TIMEOUT, MAX_CONCURRENT_PREAUTH)
+        Self::bind_with_limits(addr, DEFAULT_PREAUTH_TIMEOUT, MAX_CONCURRENT_PREAUTH, None)
+    }
+
+    /// Bind a standalone game server: anyone with the same standalone
+    /// (hence the same game-derived bearer key) may join by ip:port, like
+    /// joining a real game server. There is no invite to hand out; the
+    /// key only keeps other games' clients from joining by accident.
+    pub fn bind_standalone(addr: SocketAddr, bearer_key: [u8; BEARER_KEY_LEN]) -> Result<Self, String> {
+        Self::bind_with_limits(addr, DEFAULT_PREAUTH_TIMEOUT, MAX_CONCURRENT_PREAUTH, Some(bearer_key))
     }
 
     fn bind_with_limits(
         addr: SocketAddr,
         preauth_timeout: Duration,
         max_concurrent_preauth: usize,
+        fixed_bearer: Option<[u8; BEARER_KEY_LEN]>,
     ) -> Result<Self, String> {
         let udp = UdpSocket::bind(addr).map_err(|e| format!("failed to bind UDP socket: {e}"))?;
 
         let (cert_der, key_der, cert_pin) = generate_ephemeral_cert()?;
-        let mut bearer_key = [0u8; BEARER_KEY_LEN];
-        rand::rngs::OsRng.fill_bytes(&mut bearer_key);
+        let mut bearer_key = fixed_bearer.unwrap_or([0u8; BEARER_KEY_LEN]);
+        if fixed_bearer.is_none() {
+            rand::rngs::OsRng.fill_bytes(&mut bearer_key);
+        }
         let invite = InviteSecret::encode(&cert_pin, &bearer_key);
 
         let server_config = build_server_config(cert_der, key_der, max_concurrent_preauth.max(1))?;
@@ -253,6 +264,15 @@ impl Link {
         Self::connect_speaking(AUTH_MAGIC, addr, invite, timeout)
     }
 
+    /// Connect to a standalone game server by ip:port. There is no invite
+    /// and no certificate pin (the server's certificate is ephemeral and
+    /// unknown ahead of time, as with a real game server); the
+    /// game-derived bearer key is presented inside the encrypted
+    /// connection, and TLS 1.3 signature verification still applies.
+    pub fn connect_standalone(addr: SocketAddr, bearer_key: [u8; BEARER_KEY_LEN]) -> Result<Self, String> {
+        Self::connect_with_key(AUTH_MAGIC, addr, None, bearer_key, DEFAULT_CONNECT_TIMEOUT)
+    }
+
     fn connect_speaking(
         magic: [u8; 4],
         addr: SocketAddr,
@@ -260,6 +280,16 @@ impl Link {
         timeout: Duration,
     ) -> Result<Self, String> {
         let (expected_pin, bearer_key) = parse_invite(invite)?;
+        Self::connect_with_key(magic, addr, Some(expected_pin), bearer_key, timeout)
+    }
+
+    fn connect_with_key(
+        magic: [u8; 4],
+        addr: SocketAddr,
+        expected_pin: Option<[u8; CERT_PIN_LEN]>,
+        bearer_key: [u8; BEARER_KEY_LEN],
+        timeout: Duration,
+    ) -> Result<Self, String> {
         let client_config = build_client_config(expected_pin)?;
 
         let bind_addr = match addr {
@@ -1308,7 +1338,7 @@ fn build_server_config(
     Ok(server_cfg)
 }
 
-fn build_client_config(expected_cert_pin: [u8; CERT_PIN_LEN]) -> Result<quinn::ClientConfig, String> {
+fn build_client_config(expected_cert_pin: Option<[u8; CERT_PIN_LEN]>) -> Result<quinn::ClientConfig, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let algs = provider.signature_verification_algorithms;
     let verifier = Arc::new(PinnedServerCertVerifier {
@@ -1335,7 +1365,8 @@ fn build_client_config(expected_cert_pin: [u8; CERT_PIN_LEN]) -> Result<quinn::C
 /// Verifies that the server presents the exact pinned leaf certificate and proves
 /// possession of its private key in the TLS 1.3 handshake.
 struct PinnedServerCertVerifier {
-    expected_sha256: [u8; CERT_PIN_LEN],
+    /// None for standalone game servers (no pin known ahead of time).
+    expected_sha256: Option<[u8; CERT_PIN_LEN]>,
     algs: rustls::crypto::WebPkiSupportedAlgorithms,
 }
 
@@ -1362,7 +1393,7 @@ impl ServerCertVerifier for PinnedServerCertVerifier {
             ));
         }
         let actual = sha256(end_entity.as_ref());
-        if ct_eq(&actual, &self.expected_sha256) {
+        if self.expected_sha256.is_none() || ct_eq(&actual, &self.expected_sha256.unwrap()) {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::InvalidCertificate(
@@ -1714,7 +1745,7 @@ mod tests {
 
     #[test]
     fn slow_preauth_peers_do_not_block_legitimate_clients_and_time_out() {
-        let listener = Listener::bind_with_limits(loopback_v4(), Duration::from_millis(250), 2).unwrap();
+        let listener = Listener::bind_with_limits(loopback_v4(), Duration::from_millis(250), 2, None).unwrap();
         let addr = listener.addr();
         let invite = listener.invite();
         let (cert_pin, _) = parse_invite(&invite).unwrap();
@@ -1739,7 +1770,7 @@ mod tests {
                     Arc::new(quinn::TokioRuntime),
                 )
                 .unwrap();
-                ep.set_default_client_config(build_client_config(cert_pin).unwrap());
+                ep.set_default_client_config(build_client_config(Some(cert_pin)).unwrap());
 
                 // Peer 1: completes QUIC/TLS, never opens a stream.
                 let c1 = ep.connect(addr, SERVER_SNI).unwrap().await.unwrap();
@@ -1789,7 +1820,7 @@ mod tests {
 
     #[test]
     fn slow_preauth_peer_does_not_block_concurrent_legit_client() {
-        let listener = Listener::bind_with_limits(loopback_v4(), Duration::from_secs(5), 4).unwrap();
+        let listener = Listener::bind_with_limits(loopback_v4(), Duration::from_secs(5), 4, None).unwrap();
         let addr = listener.addr();
         let invite = listener.invite();
         let (cert_pin, _) = parse_invite(&invite).unwrap();
@@ -1812,7 +1843,7 @@ mod tests {
                     Arc::new(quinn::TokioRuntime),
                 )
                 .unwrap();
-                ep.set_default_client_config(build_client_config(cert_pin).unwrap());
+                ep.set_default_client_config(build_client_config(Some(cert_pin)).unwrap());
                 let _stalled = ep.connect(addr, SERVER_SNI).unwrap().await.unwrap();
                 let _ = ready_tx.send(());
                 let _ = release_rx.recv_timeout(Duration::from_secs(2));
@@ -1938,7 +1969,7 @@ mod tests {
                 )
                 .unwrap();
                 let conn = ep
-                    .connect_with(build_client_config(cert_pin).unwrap(), addr, SERVER_SNI)
+                    .connect_with(build_client_config(Some(cert_pin)).unwrap(), addr, SERVER_SNI)
                     .unwrap()
                     .await
                     .unwrap();

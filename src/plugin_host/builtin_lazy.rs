@@ -327,7 +327,7 @@ const MANIFESTS: &[LazyManifest] = &[
             "Animations",
             "Animation Editor",
             "Animation Editor",
-            "Create, preview, and publish Animation clips",
+            "Create and preview Animation clips",
             "",
             false,
         )],

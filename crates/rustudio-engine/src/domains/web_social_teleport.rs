@@ -41,6 +41,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     })?)?;
     ctx.set("poll",lua.globals().get::<mlua::Function>("__ws_poll")?)?;
     ctx.set("busy",lua.create_function(|_,()| Ok(crate::play_teleport::in_flight()))?)?;
+    // Standalone (exported game): places resolve against the payload, no
+    // Roblox web lookup ever happens.
+    ctx.set("standalone",lua.create_function(|_,()| Ok(crate::standalone::is_standalone()))?)?;
+    ctx.set("known_place",lua.create_function(|_,place:u64| Ok(crate::standalone::known_place(place)))?)?;
     ctx.set("request",lua.create_function(|lua,(place,universe,data,reserved,users):(u64,u64,Option<String>,bool,Vec<u64>)| {
         let (source_place_id,source_universe_id)={
             let w=world(lua)?;let d=w.d();let root=d.dom.root_ref();
@@ -89,9 +93,16 @@ local function await(token)
         task.wait()
     end
 end
+local standalone=ctx.standalone and ctx.standalone() or false
 local function reserve(service,id)
     id=tonumber(id);if not id then error('Argument 1 missing or nil',0)end
     if is_client() then error('TeleportService:ReserveServer can only be called by the server.',0)end
+    if standalone then
+        -- No Roblox backend: a reserved server is just a fresh instance
+        -- of the place on this host; the codes are local GUIDs.
+        local http=game:GetService('HttpService')
+        return http:GenerateGUID(false),http:GenerateGUID(false)
+    end
     local body,err=await(ctx.reserve_begin(id<0 and math.ceil(id) or math.floor(id)))
     if err then error(err,0)end
     local v=game:GetService('HttpService'):JSONDecode(body)
@@ -119,7 +130,46 @@ local function client_fail(service,player,id,data,instance,access)
     end
     if ctx.test then run() else task.spawn(function()task.wait();run()end)end
 end
-local function legacy(service,id,player,data,instance,access)
+-- Standalone teleport: the destination must be a place file in the
+-- payload. A missing place fires TeleportInitFailed (and OnTeleport
+-- Failed) and the player stays where they are, like the real client.
+local function teleport_fail(service,players,id,options,msg)
+    for _,p in players do
+        ctx.fire(p,'OnTeleport',Enum.TeleportState.Failed,id,'')
+        ctx.fire(service,'TeleportInitFailed',p,Enum.TeleportResult.Failure,msg,id,options or Instance.new('TeleportOptions'))
+    end
+    ctx.report(msg)
+end
+local function do_teleport(service,id,players,options)
+    if not (ctx.known_place and ctx.known_place(id)) then
+        teleport_fail(service,players,id,options,'Teleport failed: place '..id..' is not part of this game (no '..id..'.rbxl in the standalone).')
+        return nil
+    end
+    if ctx.busy() then error('All players in teleport request are already in progress or throttled.',0)end
+    local data=options and options:GetTeleportData()
+    local json=data~=nil and game:GetService('HttpService'):JSONEncode(data) or nil
+    local result
+    if options and options.ReservedServerAccessCode~='' then result=ctx.result(options.ReservedServerAccessCode)
+    elseif options and options.ShouldReserveServer then result=ctx.result(game:GetService('HttpService'):GenerateGUID(false))end
+    local users={};for _,p in players do table.insert(users,p.UserId)end
+    if not ctx.request(id,game.GameId,json,result~=nil,users) then error('All players in teleport request are already in progress or throttled.',0)end
+    if is_client() then
+        local p=game:GetService('Players').LocalPlayer
+        ctx.fire(p,'OnTeleport',Enum.TeleportState.RequestedFromServer,id,'')
+        ctx.fire(p,'OnTeleport',Enum.TeleportState.InProgress,id,'')
+    elseif ctx.peer() then
+        for _,p in players do __ws_send(service,'__teleport','started',p,id)end
+    end
+    return result
+end
+local function legacy(service,id,player,data,instance,access,players)
+    if standalone then
+        local options=Instance.new('TeleportOptions')
+        if data~=nil then options:SetTeleportData(data)end
+        if instance~=nil then options.ServerInstanceId=instance end
+        if access~=nil then options.ReservedServerAccessCode=access end
+        return do_teleport(service,id,players or {player},options)
+    end
     if is_client() then return client_fail(service,player,id,data,instance,access)end
     ctx.report('TeleportService:Only TeleportAsync is supported during play testing.')
 end
@@ -157,7 +207,7 @@ module.methods.TeleportToPrivateServer=function(service,id,access,players,spawn,
     if type(players)~='table' then error('Argument 3 missing or nil',0)end
     if #players==0 then error('Invalid list of players for teleport.',0)end
     for _,player in players do player_arg(player)end
-    legacy(service,id)
+    legacy(service,id,nil,nil,nil,access,players)
 end
 local function players_arg(players)
     if type(players)~='table' then error('Invalid list of players for teleport.',0)end
@@ -183,6 +233,7 @@ end
 module.methods.TeleportPartyAsync=function(service,id,players,data,gui)
     if is_client() then error('TeleportPartyAsync must be called from a Server',0)end
     id=place(id);players_arg(players)
+    if standalone then return do_teleport(service,id,players,nil)end
     error('TeleportPartyAsync error: The player['..players[1].UserId..'] with wrong session.',0)
 end
 module.methods.TeleportAsync=function(service,id,players,options)
@@ -218,6 +269,9 @@ module.methods.TeleportAsync=function(service,id,players,options)
     if wrong_options then error('Unable to cast value to Object',0)end
     if not coroutine.isyieldable() then error('thread is not yieldable',0)end
     if ctx.busy() then error('All players in teleport request are already in progress or throttled.',0)end
+    -- Standalone: no universe lookup, no web; the payload's place files
+    -- are the whole experience.
+    if standalone then return do_teleport(service,id,players,options)end
     -- (an unpublished place has no experience: every place is another one's)
     if game.GameId==0 then error('Teleports to places of other experiences are not supported during play testing.',0)end
     local universe

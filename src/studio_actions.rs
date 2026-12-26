@@ -188,7 +188,10 @@ impl Editor {
                 }
             }
             "save" | "save_as" => (edit, None),
-            "save_roblox" | "save_roblox_as" | "publish" | "publish_as" => {
+            // Publish/Save to Roblox removed (standalonization).
+            "save_roblox" | "save_roblox_as" | "publish" | "publish_as" => (false, None),
+            "asset_server" | "local_team_create" => (true, None),
+            "save_offline_project" | "export_standalone" => {
                 (edit && self.game.doc.kind == rustudio_core::doc::DocKind::Place, None)
             }
             "export_project" => (edit, None),
@@ -481,7 +484,8 @@ impl Editor {
             "manage_plugins" => (true, Some(self.plugin_store.ui.open)),
             a if a.starts_with("manage_plugins:") => (true, None),
             "plugins_folder" => (true, None),
-            "save_local_plugin" | "publish_plugin" => (edit && sel, None),
+            "save_local_plugin" => (edit && sel, None),
+            "publish_plugin" => (false, None),
             "command_bar" => self.capability_state("command_bar"),
             // Ribbon-only actions.
             "transform" => (true, None),
@@ -588,7 +592,7 @@ impl Editor {
 
     fn ui_action_here(&mut self, ctx: &egui::Context, a: &str) {
         match a {
-            "live_collaborators" | "invite_collaborators" => self.cloud.live_collaborators_open=true,
+            "live_collaborators" | "invite_collaborators" => self.standalone.local_open = true, // official Team Create replaced
             "new" => self.request(PendingAction::New),
             "close_place" => self.request(PendingAction::Close),
             "open" => self.request(PendingAction::Open(None)),
@@ -648,21 +652,15 @@ impl Editor {
             #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             "save" => self.save(),
             "save_as" => self.save_as(),
-            "save_roblox" | "save_roblox_as" | "publish" | "publish_as" => {
-                use rustudio_account::VersionType;
-                let vt = match a {
-                    "publish" | "publish_as" => VersionType::Published,
-                    _ => VersionType::Saved,
-                };
-                let can_direct = self.can_direct_publish_cloud();
-                if matches!(a, "save_roblox_as" | "publish_as") || !can_direct {
-                    self.open_roblox_destination(vt);
-                } else if self.game.doc.cloud.as_ref().is_some_and(|o| o.local_copy) {
-                    self.cloud.confirm_copy_save = Some(vt);
-                } else {
-                    self.save_cloud(vt, false);
-                }
+            // Publish/Save to Roblox removed (standalonization); the action
+            // ids stay so old shortcuts/plugins fail soft instead of uploading.
+            "save_roblox" | "save_roblox_as" | "publish" | "publish_as" | "publish_plugin" => {
+                self.warn("Publishing to Roblox was removed; save to a file or export a standalone instead");
             }
+            "asset_server" => self.standalone_open_asset_server(),
+            "save_offline_project" => self.standalone_save_as_offline_project(),
+            "export_standalone" => self.standalone_open_export(),
+            "local_team_create" => self.standalone.local_open = true,
             "account" => self.game.account.open = true,
             "add_account" => {
                 self.game.account.open = true;
@@ -1281,7 +1279,6 @@ impl Editor {
             }
             "plugins_folder" => crate::plugin_store::ui::open_plugins_folder(&mut self.plugin_store),
             "save_local_plugin" => self.save_local_plugin(),
-            "publish_plugin" => self.publish_as_plugin(),
             "command_bar" => {
                 self.trigger_capability("command_bar");
             }
@@ -1481,6 +1478,10 @@ impl Editor {
     /// creator; new plugin or overwrite one the account owns), then the
     /// upload through the session.
     pub fn publish_as_plugin(&mut self) {
+        // Removed in the standalonization; Save as Local Plugin stays.
+        self.warn("Publish as Plugin was removed; use Save as Local Plugin instead");
+        return;
+        #[allow(unreachable_code)]
         if self.game.doc.selection.is_empty() {
             self.warn("Select the plugin's objects in the Explorer first");
             return;

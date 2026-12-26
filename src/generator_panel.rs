@@ -302,7 +302,7 @@ impl Default for GeneratorPanel {
             mesh_use_size: false,
             mesh_size: [6.0, 6.0, 6.0],
             mesh_generate_texture: true,
-            mesh_publish: true,
+            mesh_publish: false,
             mesh_busy: false,
             mesh_started_at: None,
             mesh_status: String::new(),
@@ -2944,10 +2944,6 @@ impl Editor {
                                             "Generate PBR texture",
                                         );
                                         ui.checkbox(
-                                            &mut self.generator.mesh_publish,
-                                            "Publish to Roblox assets",
-                                        );
-                                        ui.checkbox(
                                             &mut self.generator.mesh_use_size,
                                             "Custom bounding size",
                                         );
@@ -2982,7 +2978,7 @@ impl Editor {
                                             self.generator.mesh_part_names.clear();
                                             self.generator.mesh_use_size = false;
                                             self.generator.mesh_generate_texture = true;
-                                            self.generator.mesh_publish = true;
+                                            self.generator.mesh_publish = false;
                                             ui.close();
                                         }
                                     });

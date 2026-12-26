@@ -1294,9 +1294,16 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
         ("LogService", "RequestServerOutput" | "RequestServerHttpResult") => nothing(),
         ("LogService", "ExecuteScript") => {
-            if let Ok(code) = arg_str(args, 1, "string") {
-                if !code.trim().is_empty() {
-                    let _ = lua.load(&code).set_name("=DevConsoleCommand").exec();
+            // Standalone: the Developer Console cannot send server
+            // commands. Client-side console commands still run locally,
+            // as in the real client; on the server this is a no-op.
+            let server_console_blocked = crate::standalone::is_standalone()
+                && world(lua).is_ok_and(|w| w.side == Side::Server);
+            if !server_console_blocked {
+                if let Ok(code) = arg_str(args, 1, "string") {
+                    if !code.trim().is_empty() {
+                        let _ = lua.load(&code).set_name("=DevConsoleCommand").exec();
+                    }
                 }
             }
             nothing()

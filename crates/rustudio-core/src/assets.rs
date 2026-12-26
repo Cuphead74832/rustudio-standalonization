@@ -104,10 +104,135 @@ pub fn cache_dir() -> PathBuf {
 /// toggle it; the launcher sets it before the player starts.
 pub fn offline() -> bool {
     std::env::var_os("RUSTUDIO_OFFLINE").is_some_and(|v| v == "1")
+        || STANDALONE_ON.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn offline_unavailable(id: u64) -> String {
-    format!("offline (RUSTUDIO_OFFLINE=1): asset {id} is not in the cache or the local asset store")
+    if standalone_offline_dir().is_some() {
+        format!("standalone: asset {id} is not in the bundled gameasseting folder")
+    } else {
+        format!("offline (RUSTUDIO_OFFLINE=1): asset {id} is not in the cache or the local asset store")
+    }
+}
+
+// ------------------------------------------- standalone / offline project /
+// Asset Server hooks (standalonization). Three process-wide settings the
+// studio and the standalone templates drive:
+//
+// * Offline project assets: the open offline project's `assets/` folder.
+//   It takes priority over the disk cache and every other local source,
+//   and successful downloads are auto-cached into it (only on HTTP 200;
+//   see `auto_cache_offline_project_asset`).
+// * Standalone offline: the bundled `contents/gameasseting` folder (or
+//   wherever a single-file standalone unpacked its assets). Setting it
+//   makes the process local-only: `offline()` turns true, nothing is
+//   fetched from the internet, and ids resolve from that folder alone
+//   (ahead of the cache, so a stale cache can never shadow the bundle).
+// * Asset Server prefix: an alternative asset-delivery base typed by
+//   the user (protocol included, e.g. `http://localhost:8000/v1/asset?id=`);
+//   id fetches go to prefix + id instead of official delivery. Signed-in
+//   headers still apply where supported (the session downloader sends
+//   its cookie and `Roblox-Place-Id`); `None` is official delivery,
+//   signed-out or signed-in as before. Login/token are never touched.
+
+static OFFLINE_PROJECT_ASSETS: Mutex<Option<PathBuf>> = Mutex::new(None);
+static STANDALONE_OFFLINE: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Lock-free mirror of `STANDALONE_OFFLINE.is_some()` for `offline()`,
+/// which is asked on hot paths.
+static STANDALONE_ON: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Outer `None`: setter never called, fall back to the saved setting.
+/// `Some(None)`: explicitly reset to official delivery.
+static ASSET_SERVER_PREFIX: Mutex<Option<Option<String>>> = Mutex::new(None);
+
+/// Points asset loading at the open offline project's `assets/` folder
+/// (`None` when no offline project is open).
+pub fn set_offline_project_assets_dir(dir: Option<PathBuf>) {
+    if let Ok(mut g) = OFFLINE_PROJECT_ASSETS.lock() {
+        *g = dir;
+    }
+}
+
+pub fn offline_project_assets_dir() -> Option<PathBuf> {
+    OFFLINE_PROJECT_ASSETS.lock().ok()?.clone()
+}
+
+/// Makes this process a standalone: assets load only from `dir` (the
+/// bundled `contents/gameasseting` folder), never from the internet.
+/// `None` turns standalone mode back off.
+pub fn set_standalone_offline(dir: Option<PathBuf>) {
+    STANDALONE_ON.store(dir.is_some(), std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut g) = STANDALONE_OFFLINE.lock() {
+        *g = dir;
+    }
+    forget_refusals();
+}
+
+pub fn standalone_offline_dir() -> Option<PathBuf> {
+    STANDALONE_OFFLINE.lock().ok()?.clone()
+}
+
+/// Sets the Asset Server prefix id fetches use (`None`/blank: official
+/// Roblox delivery). Authoritative once called; until then the saved
+/// setting (`rustudio_settings::asset_server_prefix`) applies.
+pub fn set_asset_server_prefix(prefix: Option<String>) {
+    let prefix = prefix
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Ok(mut g) = ASSET_SERVER_PREFIX.lock() {
+        *g = Some(prefix);
+    }
+    // What official delivery refused may be served by the asset server
+    // (and the other way round after a reset).
+    forget_refusals();
+}
+
+pub fn asset_server_prefix() -> Option<String> {
+    if let Ok(g) = ASSET_SERVER_PREFIX.lock() {
+        if let Some(prefix) = &*g {
+            return prefix.clone();
+        }
+    }
+    crate::rustudio_settings::asset_server_prefix()
+}
+
+/// The Asset Server request URL for `id`: prefix + id, nothing else.
+pub fn asset_server_url(prefix: &str, id: u64) -> String {
+    format!("{prefix}{id}")
+}
+
+/// The priority local entry for `id`: the standalone bundle first, then
+/// the offline project's `assets/` folder. These beat the disk cache;
+/// the plain local store (`local_store_path`) stays a fallback.
+fn priority_local_asset_path(id: u64) -> Option<PathBuf> {
+    if let Some(dir) = standalone_offline_dir() {
+        // A standalone serves its bundle and nothing else.
+        return store_entry(Some(&dir), id);
+    }
+    store_entry(offline_project_assets_dir().as_deref(), id)
+}
+
+fn priority_local_asset(id: u64) -> Option<Vec<u8>> {
+    priority_local_asset_path(id).and_then(|p| std::fs::read(p).ok())
+}
+
+/// Auto-caches a downloaded asset into the offline project's `assets/`
+/// folder, so an export packs everything a playtest actually loaded.
+/// Only an HTTP 200 response is cached: callers that know the status
+/// pass it and anything else is dropped. Official delivery does not
+/// expose its status through the account crate, but its success path is
+/// a 2xx byte response by construction (refusals and error bodies are
+/// errors, never bytes), so `None` there means "delivery succeeded".
+/// An existing entry (possibly user-placed, with an extension) is kept.
+fn auto_cache_offline_project_asset(id: u64, bytes: &[u8], status: Option<u16>) {
+    if status.is_some_and(|status| status != 200) || bytes.is_empty() {
+        return;
+    }
+    if let Some(dir) = offline_project_assets_dir() {
+        if store_entry(Some(&dir), id).is_none() {
+            let _ = write_cache_file(&dir.join(id.to_string()), bytes);
+        }
+    }
 }
 
 /// An optional local asset store: a folder of `<id>` or `<id>.<ext>` files,
@@ -125,6 +250,9 @@ fn local_asset(id: u64) -> Option<Vec<u8>> {
 /// (`RUSTUDIO_LOCAL_ASSETS`, if set), then the rbxasset upload ledger
 /// (~/.local/share/rbxasset/ledger.json: your uploads → their original files).
 pub fn local_asset_path(id: u64) -> Option<PathBuf> {
+    if standalone_offline_dir().is_some() {
+        return priority_local_asset_path(id);
+    }
     local_store_path(id).or_else(|| ledger_path(id))
 }
 
@@ -133,7 +261,10 @@ pub fn local_asset_path(id: u64) -> Option<PathBuf> {
 /// stand-ins of another size, and a smaller image drawn in place of a sprite
 /// sheet puts every ImageRect frame in the wrong cell.
 pub fn local_store_path(id: u64) -> Option<PathBuf> {
-    store_entry(local_assets_dir().as_deref(), id)
+    if standalone_offline_dir().is_some() {
+        return priority_local_asset_path(id);
+    }
+    priority_local_asset_path(id).or_else(|| store_entry(local_assets_dir().as_deref(), id))
 }
 
 fn store_entry(dir: Option<&Path>, id: u64) -> Option<PathBuf> {
@@ -180,11 +311,18 @@ pub fn asset_source_path(id: u64) -> Option<PathBuf> {
 // Snapshot the settings and source index once per Asset Manager scan. A
 // cloud-only place can have thousands of distinct IDs.
 pub(crate) fn local_fallbacks() -> impl Fn(u64) -> Option<PathBuf> {
+    let standalone = standalone_offline_dir();
+    let project = offline_project_assets_dir();
     let store = local_assets_dir();
     let map = source_map();
     move |id| {
+        if let Some(dir) = &standalone {
+            return store_entry(Some(dir), id);
+        }
         let path = map.as_ref().and_then(|m| m.get(&id));
-        store_entry(store.as_deref(), id).or_else(|| path.filter(|p| p.is_file()).cloned())
+        store_entry(project.as_deref(), id)
+            .or_else(|| store_entry(store.as_deref(), id))
+            .or_else(|| path.filter(|p| p.is_file()).cloned())
     }
 }
 
@@ -210,6 +348,15 @@ pub fn cached_bytes(id: &str, doc_dir: Option<&std::path::Path>) -> Option<Vec<u
         return Some((*b).clone());
     }
     if let Some(a) = asset_ref(id) {
+        if a.version.is_none() || standalone_offline_dir().is_some() {
+            if let Some(b) = priority_local_asset(a.id) {
+                return Some(b);
+            }
+        }
+        if standalone_offline_dir().is_some() {
+            // Local-only: the bundle is the whole world.
+            return None;
+        }
         if let Some(b) = local_asset(a.id) {
             return Some(b.to_vec());
         }
@@ -2051,9 +2198,12 @@ pub fn wait_for_session(max: std::time::Duration) -> bool {
 /// Whether an asset can be had: already on disk, or a session can fetch it
 /// (never in offline mode: there the cache and the local store are all).
 pub fn reachable(id: u64) -> bool {
-    cache_path(AssetRef { id, version: None }).exists()
-        || local_asset_path(id).is_some()
-        || (!offline() && session_client().is_some())
+    priority_local_asset_path(id).is_some()
+        || (standalone_offline_dir().is_none()
+            && (cache_path(AssetRef { id, version: None }).exists()
+                || local_asset_path(id).is_some()
+                || (!offline()
+                    && (session_client().is_some() || asset_server_prefix().is_some()))))
 }
 
 /// A public asset's bytes, blocking: the disk cache, the local asset store,
@@ -2082,6 +2232,15 @@ fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
     if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
         return Ok(b);
     }
+    // The standalone bundle / offline project assets take priority over
+    // the disk cache. In a standalone they are also the only source:
+    // no cache, no ledger, no download.
+    if let Some(b) = priority_local_asset(id) {
+        return Ok(Arc::new(b));
+    }
+    if standalone_offline_dir().is_some() {
+        return Err(offline_unavailable(id));
+    }
     let a = AssetRef { id, version: None };
     if let Some(b) = read_cache_file(&cache_path(a)) {
         return Ok(Arc::new(b));
@@ -2107,8 +2266,9 @@ fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
             if let Some(b) = read_cache_file(&cache_path(a)) {
                 return Ok(b);
             }
-            let b = download_asset_bytes(id)?;
+            let (b, status) = download_asset_bytes_with_status(id)?;
             write_cache(a, &b);
+            auto_cache_offline_project_asset(id, &b, status);
             Ok(b)
         }),
     };
@@ -2809,7 +2969,13 @@ pub fn prescan_document_assets(_doc: &crate::doc::Document) {}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn prescan_document_assets(doc: &crate::doc::Document) {
-    if offline() || std::env::var_os("RUSTUDIO_NO_PRESCAN").is_some() {
+    // Prescan resolves through official delivery's batch endpoint; an
+    // Asset Server prefix (or a standalone, which is offline anyway)
+    // must not be bypassed by it.
+    if offline()
+        || asset_server_prefix().is_some()
+        || std::env::var_os("RUSTUDIO_NO_PRESCAN").is_some()
+    {
         return;
     }
     let all = collect_document_asset_refs(doc);
@@ -2933,15 +3099,84 @@ pub fn prescan_document_assets(doc: &crate::doc::Document) {
     }
 }
 
+/// One asset from the user's Asset Server: GET prefix + id. With a
+/// signed-in session the request goes through its downloader, so the
+/// cookie and `Roblox-Place-Id` headers still apply (the endpoint is
+/// the user's own choice); signed out it is a plain anonymous GET.
+/// Returns the HTTP status with the bytes so callers can auto-cache
+/// into an offline project only on 200.
+#[cfg(not(target_arch = "wasm32"))]
+fn download_via_asset_server(
+    prefix: &str,
+    id: u64,
+    downloader: Option<rustudio_account::Session>,
+) -> Result<(u16, Vec<u8>), String> {
+    let url = asset_server_url(prefix, id);
+    let (status, bytes) = match downloader {
+        Some(d) => d
+            .fetch_bytes(&url, true)
+            .map_err(|e| format!("asset {id}: asset server: {e}"))?,
+        None => {
+            use std::io::Read;
+            let agent = rustudio_account::api::agent();
+            let mut response = agent
+                .get(&url)
+                .header("Accept-Encoding", "gzip")
+                .call()
+                .map_err(|e| format!("asset {id}: asset server: {e}"))?;
+            let status = response.status().as_u16();
+            let mut bytes = Vec::new();
+            response
+                .body_mut()
+                .with_config()
+                .limit(256 << 20)
+                .reader()
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("asset {id}: asset server: {e}"))?;
+            if bytes.starts_with(&[0x1f, 0x8b]) {
+                let mut out = Vec::new();
+                flate2::read::GzDecoder::new(&bytes[..])
+                    .read_to_end(&mut out)
+                    .map_err(|e| format!("asset {id}: asset server: {e}"))?;
+                bytes = out;
+            }
+            (status, bytes)
+        }
+    };
+    if !(200..300).contains(&status) {
+        return Err(format!("asset {id}: asset server returned HTTP {status}"));
+    }
+    if bytes.is_empty() {
+        return Err(format!("asset {id}: asset server returned an empty body"));
+    }
+    Ok((status, bytes))
+}
+
 /// Roblox's copy of an asset: Studio's login session, else public asset
-/// delivery (waiting a little for a session check still running).
+/// delivery (waiting a little for a session check still running). With
+/// an Asset Server prefix set, prefix + id instead; in a standalone,
+/// never. The status is `Some` only for Asset Server fetches (official
+/// delivery's status is not exposed; see
+/// `auto_cache_offline_project_asset`).
 #[cfg(target_arch = "wasm32")]
-fn download_asset_bytes(id: u64) -> Result<Vec<u8>, String> {
+fn download_asset_bytes_with_status(id: u64) -> Result<(Vec<u8>, Option<u16>), String> {
     Err(format!("asset {id}: remote Roblox asset proxy not configured yet"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn download_asset_bytes(id: u64) -> Result<Vec<u8>, String> {
+fn download_asset_bytes_with_status(id: u64) -> Result<(Vec<u8>, Option<u16>), String> {
+    if standalone_offline_dir().is_some() {
+        return Err(offline_unavailable(id));
+    }
+    if let Some(prefix) = asset_server_prefix() {
+        let downloader = session_client().and_then(|c| {
+            c.lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|client| client.session.downloader()))
+        });
+        let (status, bytes) = download_via_asset_server(&prefix, id, downloader)?;
+        return Ok((bytes, Some(status)));
+    }
     // Prefer Studio's login session. Its downloader preserves Roblox-Place-Id,
     // which asset delivery requires for assets private to the current place.
     let public = || download_public_batched(id);
@@ -2994,7 +3229,9 @@ fn download_asset_bytes(id: u64) -> Result<Vec<u8>, String> {
             result => result,
         }
     };
-    result.map_err(|error| download_error(id, error))
+    result
+        .map(|bytes| (bytes, None))
+        .map_err(|error| download_error(id, error))
 }
 
 /// Any content id's bytes, blocking (background threads): generated
@@ -3226,8 +3463,12 @@ fn public_prefetch_inner(id: u64) -> Fetch {
         None => {}
     }
     let a = AssetRef { id, version: None };
-    // (a local store file isn't "on disk" here: Roblox's copy comes first)
-    if cache_path(a).exists() || ledger_path(id).is_some() {
+    // (a local store file isn't "on disk" here: Roblox's copy comes first;
+    // the standalone bundle / offline project assets do come first)
+    if priority_local_asset_path(id).is_some()
+        || cache_path(a).exists()
+        || ledger_path(id).is_some()
+    {
         drop(g);
         let res = public_cached(id);
         if let Ok(mut g) = PREFETCH_STATES.lock() {
@@ -3609,6 +3850,11 @@ fn download_web_image(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String>
 /// Fetches a Roblox CDN image URL, cached in memory and under
 /// `cache_dir()/thumbs/`.
 fn fetch_cdn_image(uri: &str) -> Fetch {
+    if standalone_offline_dir().is_some() {
+        return Fetch::Unavailable(
+            "standalone: CDN images are not bundled".to_string(),
+        );
+    }
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     uri.hash(&mut h);
@@ -3797,6 +4043,11 @@ async fn resolve_rbxthumb_batched(kind: &str, id: u64, size: &str) -> Result<Thu
 }
 
 fn fetch_rbxthumb(uri: &str) -> Fetch {
+    if standalone_offline_dir().is_some() {
+        return Fetch::Unavailable(
+            "standalone: thumbnails are not bundled".to_string(),
+        );
+    }
     let req = match ThumbRequest::parse(uri) {
         Ok(r) => r,
         Err(e) => return Fetch::Unavailable(e),
@@ -4127,6 +4378,22 @@ impl AssetStore {
             self.insert_memory(a, b.clone());
             return Fetch::Ready(b);
         }
+        // The standalone bundle / offline project assets take priority
+        // over the disk cache (unversioned; a standalone serves its
+        // bundled copy for a versioned ask too, it has nothing else).
+        if a.version.is_none() || standalone_offline_dir().is_some() {
+            if let Some(bytes) = priority_local_asset(a.id) {
+                let b = Arc::new(bytes);
+                self.insert_memory(a, b.clone());
+                return Fetch::Ready(b);
+            }
+        }
+        if standalone_offline_dir().is_some() {
+            // Local-only: no cache, no ledger, no download.
+            let why = offline_unavailable(a.id);
+            self.failed.insert(a, why.clone());
+            return Fetch::Unavailable(why);
+        }
         // Downloading: its bytes reach the disk cache only when it's done.
         // (Asked first: every part waiting on it asks again each time any
         // asset arrives, and the disk cache read and local asset lookup
@@ -4209,6 +4476,22 @@ impl AssetStore {
                     // Copy the session out so downloads run side by side.
                     let downloader =
                         client.and_then(|client| Some(client.lock().ok()?.as_ref()?.session.downloader()));
+                    // Asset Server prefix: prefix + id instead of official
+                    // delivery (signed-in headers still apply through the
+                    // session downloader). The prefix is id-append only,
+                    // so a versioned ask gets the server's copy of the id.
+                    if standalone_offline_dir().is_none() {
+                        if let Some(prefix) = asset_server_prefix() {
+                            let (status, bytes) =
+                                download_via_asset_server(&prefix, a.id, downloader)?;
+                            write_cache_file(&cache_path(a), &bytes)
+                                .map_err(|e| e.to_string())?;
+                            if a.version.is_none() {
+                                auto_cache_offline_project_asset(a.id, &bytes, Some(status));
+                            }
+                            return Ok(bytes);
+                        }
+                    }
                     let res = match downloader {
                         Some(d) => match download_with_session_batched(&d, a) {
                             Ok(bytes) => Ok(bytes),
@@ -4232,6 +4515,9 @@ impl AssetStore {
                     };
                     let bytes = res.map_err(|error| download_error(a.id, error))?;
                     write_cache_file(&cache_path(a), &bytes).map_err(|e| e.to_string())?;
+                    if a.version.is_none() {
+                        auto_cache_offline_project_asset(a.id, &bytes, None);
+                    }
                     Ok(bytes)
                 })
                 .map(|_| ());

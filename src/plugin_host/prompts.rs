@@ -88,6 +88,18 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 
 /// Opens a prompt; poll it with [`poll`].
 pub fn open(kind: PromptKind) -> u64 {
+    // SaveSelectedToRoblox was removed (standalonization): the dialog never
+    // opens and the prompt is answered Cancel at once.
+    if matches!(kind, PromptKind::SaveToRoblox { .. }) {
+        let id = with(|s| {
+            s.next += 1;
+            s.next
+        });
+        with(|s| {
+            s.answers.insert(id, Answer::Cancel);
+        });
+        return id;
+    }
     let me = me();
     let (id, queued) = with(|s| {
         s.next += 1;

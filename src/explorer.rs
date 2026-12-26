@@ -1807,20 +1807,12 @@ impl Editor {
             ui.separator();
             item(ui, "Convert to Package", false);
             if touch {
-                if item(ui, "Save to Roblox…", own) {
-                    actions.push(RowAction::SaveSelectionToRoblox);
-                    ui.close();
-                }
                 if item(ui, "Re-upload Animations…", own) {
                     actions.push(RowAction::ReuploadAnimations);
                     ui.close();
                 }
             }
             ui.add_enabled_ui(own, |ui| ui.menu_button("Save / Export", |ui| {
-                if item(ui, "Save to Roblox…", true) {
-                    actions.push(RowAction::SaveSelectionToRoblox);
-                    ui.close();
-                }
                 if item(ui, "Re-upload Animations…", true) {
                     actions.push(RowAction::ReuploadAnimations);
                     ui.close();
@@ -1847,12 +1839,13 @@ impl Editor {
                     actions.push(RowAction::SaveSelection);
                     ui.close();
                 }
-                ui.separator();
-                if item(ui, "Publish as Plugin…", true) {
-                    actions.push(RowAction::PublishAsPlugin);
-                    ui.close();
-                }
             }));
+            if self.standalone.offline.is_some()
+                && item(ui, "Set Current Place as Main Scene", own)
+            {
+                actions.push(RowAction::SetMainScene);
+                ui.close();
+            }
             if script {
                 ui.separator();
                 if item(ui, "Edit Source", own) {
@@ -2027,6 +2020,7 @@ impl Editor {
             RowAction::ExportGltf => self.export_gltf_selection(),
             RowAction::ExportAssetFile(asset) => self.export_asset_file(asset),
             RowAction::PublishAsPlugin => self.publish_as_plugin(),
+            RowAction::SetMainScene => self.standalone_set_current_as_main_scene(),
             RowAction::GroupFolder => {
                 let sel = self.game.doc.selection.clone();
                 if let Some(f) = self.game.doc.group_as(&sel, "Folder") {
@@ -2144,6 +2138,7 @@ enum RowAction {
     ExportGltf,
     ExportAssetFile(rustudio_core::asset_import::ExportableAsset),
     PublishAsPlugin,
+    SetMainScene,
     Action(&'static str),
     SelectChildren(Ref),
     OpenScript(Ref),

@@ -2538,7 +2538,7 @@ fn local_signed_rbxm_plugin_strips_hash_sign_and_loads_toolbar() {
 }
 
 #[test]
-fn plugin_get_keyframe_sequence_and_save_selected_to_roblox_preserves_clip_bytes() {
+fn plugin_get_keyframe_sequence_and_save_selected_to_roblox_is_disabled() {
     use rustudio_core::assets::AssetRef;
 
     let mut src = Document::new_place();
@@ -2638,18 +2638,8 @@ kfs:Destroy()
     let p = host.loaded().into_iter().find(|p| p.id == id).unwrap();
     assert!(p.errors.is_empty(), "plugin errors: {:?}", p.errors);
 
-    let save = save.expect("expected SaveToRoblox prompt");
-    assert_eq!(save.0, "Runni");
-    assert_eq!(save.1, crate::save_to_roblox::SaveAssetKind::Animation);
-    assert!(!save.2.is_empty(), "snapshotted animation bytes must be non-empty");
-
-    let decoded = Document::decode(&save.2).expect("decode snapshotted animation rbxm");
-    let root_kids = decoded.root().children();
-    assert_eq!(root_kids.len(), 1);
-    let seq = decoded.get_by_ref(root_kids[0]).unwrap();
-    assert_eq!(seq.class.as_str(), "KeyframeSequence");
-    assert_eq!(seq.name, "Runni");
-    assert_eq!(seq.children().len(), 2, "both keyframes must survive upload snapshot");
+    // SaveSelectedToRoblox was removed (standalonization): no prompt opens.
+    assert!(save.is_none(), "SaveToRoblox prompt must not open");
 }
 
 #[test]

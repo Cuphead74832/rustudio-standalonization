@@ -1661,7 +1661,7 @@ impl AssetManager {
                     }
                     if local.warnings.len() > 4 {
                         ui.weak(format!(
-                            "… and {} more (also logged on Save/Publish to Roblox).",
+                            "… and {} more.",
                             local.warnings.len() - 4
                         ));
                     }

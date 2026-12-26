@@ -1,0 +1,1524 @@
+//! Standalonization UI (Slice B): Asset Server setting, Offline Projects,
+//! the Godot-like Export Profiles window with its one-time disclaimer, the
+//! Project Tree panel (replacing the Rojo/Argon File Sync tab), and Local
+//! Team Create (host/join over plain TCP, replacing official Team Create).
+//!
+//! The heavy lifting lives in `rustudio-standalone` (payload/export core,
+//! built in parallel); this module is only studio UI + wiring. Account
+//! login/token UI is untouched: it is still needed for official asset
+//! delivery. Publish/Save-to-Roblox entry points are removed in the menus
+//! and gated in `studio_actions.rs`.
+//!
+//! Local Team Create note: the existing collaboration stack
+//! (`collaborate_ui.rs`, `live_sync.rs`, `join_ui.rs`, `rustudio-net`) speaks
+//! Roblox's official Team Create QUIC protocol to Roblox servers; there is
+//! no local-server path in it to reuse. So this implements a small TCP
+//! session instead: the host listens, joiners connect to `ip:port`, the host
+//! sends the current place bytes, and afterwards every side broadcasts the
+//! whole place (debounced) whenever its document changes; receivers replace
+//! their document. That is whole-place sync, not per-instance replication:
+//! simultaneous edits are last-writer-wins and there are no collaborator
+//! cursors/selections/presence. See the delivery report.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use rustudio_standalone::{
+    export_standalone, is_offline_project, load_asset_server_config, reset_asset_server_config,
+    save_asset_server_config, save_offline_project, scan_offline_project, AssetServerConfig,
+    ExportProfile, ExportRequest, OfflineProject, TargetPlatform, TeleportMode, TemplateKind,
+    DISCLAIMER_BUTTON, DISCLAIMER_DELAY_SECS, DISCLAIMER_TEXT,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::app::Editor;
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+use rustudio_core::ios_dialog as rfd;
+
+/// The official asset-delivery prefix shown when no custom Asset Server is
+/// configured (asset requests append just the asset id).
+pub const DEFAULT_ASSET_SERVER_PREFIX: &str = "https://assetdelivery.roblox.com/v1/asset/?id=";
+
+fn config_file() -> PathBuf {
+    rustudio_core::paths::config()
+        .join("rustudio")
+        .join("standalone-export.json")
+}
+
+/// One export profile as edited in the window. Persisted as JSON in the
+/// config dir; converted to `rustudio_standalone::ExportProfile` on export.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileDraft {
+    pub name: String,
+    pub game_name: String,
+    pub creator: String,
+    pub game_id: String,
+    pub main_place_id: String,
+    pub default_user_id: String,
+    pub default_username: String,
+    pub default_display_name: String,
+    pub icon_path: String,
+    /// "Windows" | "Linux"
+    pub platform: String,
+    /// "Client" | "Server"
+    pub template: String,
+    pub allow_multiplayer: bool,
+    pub single_file: bool,
+    pub embed_places: bool,
+    pub bytecode_scripts: bool,
+    pub obfuscate: bool,
+    pub allow_config_identity: bool,
+    /// "MultiInstance" (default) | "HostTeleportsAll" | "LocalTeleport"
+    pub teleport_mode: String,
+    pub template_path: String,
+    pub output_dir: String,
+    pub contents_dir: String,
+}
+
+impl Default for ProfileDraft {
+    fn default() -> Self {
+        Self {
+            name: "Windows Client".into(),
+            game_name: String::new(),
+            creator: String::new(),
+            game_id: String::new(),
+            main_place_id: String::new(),
+            default_user_id: String::new(),
+            default_username: String::new(),
+            default_display_name: String::new(),
+            icon_path: String::new(),
+            platform: "Windows".into(),
+            template: "Client".into(),
+            allow_multiplayer: true,
+            single_file: false,
+            embed_places: true,
+            bytecode_scripts: true,
+            obfuscate: true,
+            allow_config_identity: true,
+            teleport_mode: "MultiInstance".into(),
+            template_path: String::new(),
+            output_dir: String::new(),
+            contents_dir: String::new(),
+        }
+    }
+}
+
+impl ProfileDraft {
+    fn id(s: &str) -> u64 {
+        s.trim().parse().unwrap_or(0)
+    }
+
+    fn to_export_profile(&self) -> ExportProfile {
+        ExportProfile {
+            name: self.name.clone(),
+            game_name: self.game_name.clone(),
+            creator: self.creator.clone(),
+            game_id: Self::id(&self.game_id),
+            main_place_id: Self::id(&self.main_place_id),
+            default_user_id: self.default_user_id.trim().parse().unwrap_or(0),
+            default_username: self.default_username.clone(),
+            default_display_name: self.default_display_name.clone(),
+            icon_path: (!self.icon_path.trim().is_empty())
+                .then(|| PathBuf::from(self.icon_path.trim())),
+            platform: if self.platform == "Linux" {
+                TargetPlatform::Linux
+            } else {
+                TargetPlatform::Windows
+            },
+            template: if self.template == "Server" {
+                TemplateKind::Server
+            } else {
+                TemplateKind::Client
+            },
+            allow_multiplayer: self.allow_multiplayer,
+            single_file: self.single_file,
+            embed_places: self.embed_places,
+            bytecode_scripts: self.bytecode_scripts,
+            obfuscate: self.obfuscate,
+            allow_config_identity: self.allow_config_identity,
+            teleport_mode: match self.teleport_mode.as_str() {
+                "HostTeleportsAll" => TeleportMode::HostTeleportsAll,
+                "LocalTeleport" => TeleportMode::LocalTeleport,
+                _ => TeleportMode::MultiInstance,
+            },
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Persisted {
+    profiles: Vec<ProfileDraft>,
+    selected: usize,
+    disclaimer_acknowledged: bool,
+}
+
+enum TeamMsg {
+    Status(String),
+    Place { from: String, name: String, bytes: Vec<u8> },
+    Error(String),
+}
+
+struct TeamSession {
+    rx: Receiver<TeamMsg>,
+    stop: Arc<AtomicBool>,
+    /// Writers to every connected peer (host: all joiners; joiner: the host).
+    writers: Arc<Mutex<Vec<TcpStream>>>,
+    label: String,
+    hosting: bool,
+}
+
+pub struct StandaloneUi {
+    // Asset Server popup
+    pub asset_open: bool,
+    asset_text: String,
+    asset_applied: bool,
+    // Export profiles window + disclaimer
+    pub export_open: bool,
+    disclaimer_open: bool,
+    disclaimer_started: Option<Instant>,
+    profiles: Vec<ProfileDraft>,
+    selected: usize,
+    disclaimer_acknowledged: bool,
+    loaded: bool,
+    export_rx: Option<Receiver<Result<String, String>>>,
+    notice: Option<String>,
+    // Offline project of the open place, if any
+    pub offline: Option<OfflineProject>,
+    offline_checked_path: Option<PathBuf>,
+    // Local Team Create
+    pub local_open: bool,
+    host_port: String,
+    join_addr: String,
+    team: Option<TeamSession>,
+    team_status: String,
+    last_sent_hash: u64,
+    last_seen_revision: u64,
+    dirty_since: Option<Instant>,
+}
+
+impl Default for StandaloneUi {
+    fn default() -> Self {
+        Self {
+            asset_open: false,
+            asset_text: String::new(),
+            asset_applied: false,
+            export_open: false,
+            disclaimer_open: false,
+            disclaimer_started: None,
+            profiles: Vec::new(),
+            selected: 0,
+            disclaimer_acknowledged: false,
+            loaded: false,
+            export_rx: None,
+            notice: None,
+            offline: None,
+            offline_checked_path: None,
+            local_open: false,
+            host_port: "53641".into(),
+            join_addr: String::new(),
+            team: None,
+            team_status: String::new(),
+            last_sent_hash: 0,
+            last_seen_revision: 0,
+            dirty_since: None,
+        }
+    }
+}
+
+impl StandaloneUi {
+    fn ensure_loaded(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        if let Ok(text) = std::fs::read_to_string(config_file()) {
+            if let Ok(p) = serde_json::from_str::<Persisted>(&text) {
+                self.profiles = p.profiles;
+                self.selected = p.selected;
+                self.disclaimer_acknowledged = p.disclaimer_acknowledged;
+            }
+        }
+        if self.profiles.is_empty() {
+            self.profiles.push(ProfileDraft::default());
+        }
+        self.selected = self.selected.min(self.profiles.len() - 1);
+    }
+
+    fn persist(&self) {
+        let p = Persisted {
+            profiles: self.profiles.clone(),
+            selected: self.selected,
+            disclaimer_acknowledged: self.disclaimer_acknowledged,
+        };
+        let f = config_file();
+        if let Some(d) = f.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&p) {
+            let _ = std::fs::write(f, text);
+        }
+    }
+
+    pub fn team_active(&self) -> bool {
+        self.team.is_some()
+    }
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+/// Wire format: `HELLO <name>\n` once, then frames
+/// `PLACE <byte_len> <place_name>\n<bytes>`.
+fn write_place(stream: &mut TcpStream, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let clean: String = name.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+    stream.write_all(format!("PLACE {} {}\n", bytes.len(), clean).as_bytes())?;
+    stream.write_all(bytes)?;
+    stream.flush()
+}
+
+fn read_frames(
+    stream: TcpStream,
+    from: String,
+    tx: Sender<TeamMsg>,
+    relay: Option<Arc<Mutex<Vec<TcpStream>>>>,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => {
+                let _ = tx.send(TeamMsg::Status(format!("{from} disconnected")));
+                return;
+            }
+            Ok(_) => {}
+        }
+        let line = line.trim_end();
+        if let Some(rest) = line.strip_prefix("PLACE ") {
+            let mut parts = rest.splitn(2, ' ');
+            let Some(len) = parts.next().and_then(|s| s.parse::<usize>().ok()) else {
+                continue;
+            };
+            let name = parts.next().unwrap_or("place.rbxl").to_string();
+            // Sanity cap so a bad peer cannot make us allocate unboundedly.
+            if len > 512 * 1024 * 1024 {
+                let _ = tx.send(TeamMsg::Error(format!("{from} sent an oversized place")));
+                return;
+            }
+            let mut bytes = vec![0u8; len];
+            if reader.read_exact(&mut bytes).is_err() {
+                let _ = tx.send(TeamMsg::Status(format!("{from} disconnected")));
+                return;
+            }
+            if let Some(writers) = &relay {
+                // Host: relay a joiner's place to the other joiners.
+                if let Ok(mut ws) = writers.lock() {
+                    ws.retain_mut(|w| write_place(w, &name, &bytes).is_ok());
+                }
+            }
+            let _ = tx.send(TeamMsg::Place { from: from.clone(), name, bytes });
+        }
+        // HELLO and anything else: informational only.
+    }
+}
+
+impl Editor {
+    // ------------------------------------------------------------ actions
+
+    pub fn standalone_open_asset_server(&mut self) {
+        self.standalone.asset_text = load_asset_server_config()
+            .prefix
+            .unwrap_or_else(|| DEFAULT_ASSET_SERVER_PREFIX.into());
+        self.standalone.asset_open = true;
+    }
+
+    pub fn standalone_open_export(&mut self) {
+        self.standalone.ensure_loaded();
+        // Prefill a fresh profile from the open place.
+        let sel = self.standalone.selected;
+        let p = &mut self.standalone.profiles[sel];
+        if p.game_name.is_empty() {
+            p.game_name = self.game.doc.title.clone();
+        }
+        if let Some(o) = &self.game.doc.cloud {
+            if p.creator.is_empty() {
+                p.creator = o.creator_name.clone();
+            }
+            if p.game_id.is_empty() && o.universe_id != 0 {
+                p.game_id = o.universe_id.to_string();
+            }
+            if p.main_place_id.is_empty() && o.place_id != 0 {
+                p.main_place_id = o.place_id.to_string();
+            }
+        }
+        if p.main_place_id.is_empty() {
+            if let Some(proj) = &self.standalone.offline {
+                if proj.main_place_id != 0 {
+                    p.main_place_id = proj.main_place_id.to_string();
+                }
+            }
+        }
+        if !self.standalone.disclaimer_acknowledged {
+            self.standalone.disclaimer_open = true;
+            self.standalone.disclaimer_started = Some(Instant::now());
+        } else {
+            self.standalone.export_open = true;
+        }
+    }
+
+    /// File > Save as Offline Project: pick a folder, write the current
+    /// place as `<PlaceId>.rbxl` plus `assets/` + `offline-project.json`
+    /// (via the core API), then reopen it as an offline project.
+    pub fn standalone_save_as_offline_project(&mut self) {
+        if self.refuse_during_play("save as an offline project") {
+            return;
+        }
+        use crate::file_dialog::{Kind, Purpose};
+        let d = rfd::AsyncFileDialog::new().set_title("Save as Offline Project");
+        self.dialogs.start(Purpose::OfflineProjectFolder, d, Kind::PickFolder);
+    }
+
+    pub fn standalone_offline_folder_picked(&mut self, root: PathBuf) {
+        let place_id = self
+            .game
+            .doc
+            .cloud
+            .as_ref()
+            .map(|o| o.place_id)
+            .filter(|&id| id != 0)
+            .or_else(|| {
+                self.game
+                    .doc
+                    .path
+                    .as_deref()
+                    .and_then(|p| p.file_stem())
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse::<u64>().ok())
+            })
+            .unwrap_or(1);
+        let bytes = match self.with_restored_anim_pose(|ed| ed.game.doc.encode_all(false)) {
+            Ok(b) => b,
+            Err(e) => return self.error(format!("Save as Offline Project: {e}")),
+        };
+        if let Err(e) = std::fs::create_dir_all(root.join("assets")) {
+            return self.error(format!("Save as Offline Project: {e}"));
+        }
+        let place_path = root.join(format!("{place_id}.rbxl"));
+        if let Err(e) = std::fs::write(&place_path, &bytes) {
+            return self.error(format!("Save as Offline Project: {e}"));
+        }
+        if let Err(e) = save_offline_project(&root, place_id) {
+            return self.error(format!("Save as Offline Project: {e}"));
+        }
+        self.system(format!(
+            "Saved offline project to {} (main scene {place_id}.rbxl); reopening it",
+            root.display()
+        ));
+        // Reload automatically as an offline project.
+        self.standalone.offline_checked_path = None;
+        self.open_path(place_path);
+        self.standalone_refresh_offline(true);
+        self.ui.panel_requests.push((crate::app::Tab::FileSync, Some(true)));
+    }
+
+    /// Detect whether the open place sits inside an offline project and, if
+    /// so, point the asset cache + DataStore savefile at the project folder.
+    /// Called after opens and once a frame (cheap path check).
+    pub fn standalone_refresh_offline(&mut self, force: bool) {
+        let path = self.game.doc.path.clone();
+        if !force && path == self.standalone.offline_checked_path {
+            return;
+        }
+        self.standalone.offline_checked_path = path.clone();
+        let found = path.as_deref().and_then(|p| {
+            let mut dir = p.parent();
+            // The place file normally sits in the project root; allow a
+            // couple of levels of nesting.
+            for _ in 0..4 {
+                let d = dir?;
+                if is_offline_project(d) {
+                    if let Ok(proj) = scan_offline_project(d) {
+                        return Some(proj);
+                    }
+                }
+                dir = d.parent();
+            }
+            None
+        });
+        let changed = found.as_ref().map(|p| &p.root) != self.standalone.offline.as_ref().map(|p| &p.root);
+        self.standalone.offline = found;
+        if changed || force {
+            match &self.standalone.offline {
+                Some(proj) => {
+                    rustudio_core::assets::set_offline_project_assets_dir(Some(
+                        proj.root.join("assets"),
+                    ));
+                    rustudio_engine::standalone::set_datastore_savefile_dir(Some(
+                        proj.root.clone(),
+                    ));
+                }
+                None => {
+                    rustudio_core::assets::set_offline_project_assets_dir(None);
+                    rustudio_engine::standalone::set_datastore_savefile_dir(None);
+                }
+            }
+        }
+    }
+
+    /// Opening a folder that is an offline project opens its main scene.
+    /// Returns true when it handled the folder.
+    pub fn standalone_try_open_offline_folder(&mut self, dir: &Path) -> bool {
+        let Ok(proj) = scan_offline_project(dir) else {
+            return false;
+        };
+        if !is_offline_project(dir) {
+            return false;
+        }
+        let main = proj
+            .places
+            .iter()
+            .find(|p| p.place_id == proj.main_place_id)
+            .or_else(|| proj.places.first())
+            .map(|p| proj.root.join(&p.file_name));
+        match main {
+            Some(place) => {
+                self.open_path(place);
+                self.standalone_refresh_offline(true);
+                true
+            }
+            None => {
+                self.error(format!(
+                    "Offline project {} has no .rbxl places yet",
+                    dir.display()
+                ));
+                true
+            }
+        }
+    }
+
+    fn standalone_set_main_scene(&mut self, place_id: u64) {
+        let Some(proj) = self.standalone.offline.clone() else {
+            return self.warn("Open an offline project first (File > Save as Offline Project)");
+        };
+        match save_offline_project(&proj.root, place_id) {
+            Ok(proj) => {
+                self.standalone.offline = Some(proj);
+                self.system(format!("Main scene is now {place_id}.rbxl"));
+            }
+            Err(e) => self.error(format!("Could not set main scene: {e}")),
+        }
+    }
+
+    /// Explorer context action: the open place becomes the main scene.
+    pub fn standalone_set_current_as_main_scene(&mut self) {
+        let id = self
+            .game
+            .doc
+            .path
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u64>().ok());
+        match id {
+            Some(id) => self.standalone_set_main_scene(id),
+            None => self.warn(
+                "The open place is not a <PlaceId>.rbxl inside an offline project",
+            ),
+        }
+    }
+
+    // ------------------------------------------------------------ windows
+
+    /// All standalone windows; call once a frame (editor + start page).
+    pub fn standalone_windows(&mut self, ctx: &egui::Context) {
+        if !self.standalone.asset_applied {
+            self.standalone.asset_applied = true;
+            rustudio_core::assets::set_asset_server_prefix(
+                load_asset_server_config().prefix,
+            );
+        }
+        self.standalone_refresh_offline(false);
+        self.standalone_team_tick(ctx);
+        if let Some(rx) = &self.standalone.export_rx {
+            match rx.try_recv() {
+                Ok(Ok(msg)) => {
+                    self.standalone.export_rx = None;
+                    self.standalone.notice = Some(msg.clone());
+                    self.system(msg);
+                }
+                Ok(Err(e)) => {
+                    self.standalone.export_rx = None;
+                    self.standalone.notice = Some(format!("Export failed: {e}"));
+                    self.error(format!("Export failed: {e}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.standalone.export_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                }
+            }
+        }
+        self.asset_server_window(ctx);
+        self.disclaimer_window(ctx);
+        self.export_profiles_window(ctx);
+        self.local_team_window(ctx);
+    }
+
+    fn asset_server_window(&mut self, ctx: &egui::Context) {
+        if !self.standalone.asset_open {
+            return;
+        }
+        let mut open = true;
+        let mut action: Option<&str> = None;
+        egui::Window::new("Asset Server")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(
+                    "Alternative asset-delivery prefix. Every asset request appends \
+                     just the asset id, e.g. http://localhost:8000/v1/asset?id=",
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.standalone.asset_text)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        action = Some("cancel");
+                    }
+                    if ui.button("Reset to default").clicked() {
+                        action = Some("reset");
+                    }
+                    if ui.button("Confirm").clicked() {
+                        action = Some("confirm");
+                    }
+                });
+            });
+        match action {
+            Some("cancel") => self.standalone.asset_open = false,
+            Some("reset") => {
+                match reset_asset_server_config() {
+                    Ok(cfg) => {
+                        rustudio_core::assets::set_asset_server_prefix(cfg.prefix);
+                        self.system("Asset Server reset to the official default")
+                    }
+                    Err(e) => self.error(format!("Asset Server: {e}")),
+                }
+                self.standalone.asset_open = false;
+            }
+            Some("confirm") => {
+                let text = self.standalone.asset_text.trim().to_string();
+                let cfg = AssetServerConfig {
+                    prefix: (!text.is_empty() && text != DEFAULT_ASSET_SERVER_PREFIX)
+                        .then_some(text),
+                };
+                match save_asset_server_config(&cfg) {
+                    Ok(()) => {
+                        rustudio_core::assets::set_asset_server_prefix(cfg.prefix.clone());
+                        self.system(match &cfg.prefix {
+                        Some(p) => format!("Asset Server prefix set to {p}"),
+                        None => "Asset Server uses the official default".into(),
+                        })
+                    }
+                    Err(e) => self.error(format!("Asset Server: {e}")),
+                }
+                self.standalone.asset_open = false;
+            }
+            _ => {}
+        }
+        if !open {
+            self.standalone.asset_open = false;
+        }
+    }
+
+    fn disclaimer_window(&mut self, ctx: &egui::Context) {
+        if !self.standalone.disclaimer_open {
+            return;
+        }
+        let started = *self
+            .standalone
+            .disclaimer_started
+            .get_or_insert_with(Instant::now);
+        let delay = std::time::Duration::from_secs(DISCLAIMER_DELAY_SECS as u64);
+        let remaining = delay.saturating_sub(started.elapsed());
+        let mut acknowledged = false;
+        egui::Window::new("Export to Standalone")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_width(520.0);
+                ui.add(egui::Label::new(DISCLAIMER_TEXT).wrap());
+                ui.add_space(12.0);
+                let label = if remaining.is_zero() {
+                    DISCLAIMER_BUTTON.to_string()
+                } else {
+                    format!(
+                        "{} ({}s)",
+                        DISCLAIMER_BUTTON,
+                        remaining.as_secs() + 1
+                    )
+                };
+                if ui
+                    .add_enabled(remaining.is_zero(), egui::Button::new(label))
+                    .clicked()
+                {
+                    acknowledged = true;
+                }
+            });
+        if remaining.is_zero() {
+            // no repaint needed
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        if acknowledged {
+            self.standalone.disclaimer_open = false;
+            self.standalone.disclaimer_started = None;
+            self.standalone.disclaimer_acknowledged = true;
+            self.standalone.persist();
+            self.standalone.export_open = true;
+        }
+    }
+
+    fn export_profiles_window(&mut self, ctx: &egui::Context) {
+        if !self.standalone.export_open {
+            return;
+        }
+        self.standalone.ensure_loaded();
+        let mut open = true;
+        let mut do_export = false;
+        let mut pick: Option<crate::file_dialog::Purpose> = None;
+        let busy = self.standalone.export_rx.is_some();
+        egui::Window::new("Export Profiles")
+            .collapsible(false)
+            .open(&mut open)
+            .default_width(760.0)
+            .show(ctx, |ui| {
+                ui.horizontal_top(|ui| {
+                    // Profile list
+                    ui.vertical(|ui| {
+                        ui.set_width(170.0);
+                        ui.strong("Profiles");
+                        let names: Vec<String> =
+                            self.standalone.profiles.iter().map(|p| p.name.clone()).collect();
+                        for (i, name) in names.iter().enumerate() {
+                            if ui
+                                .selectable_label(self.standalone.selected == i, name)
+                                .clicked()
+                            {
+                                self.standalone.selected = i;
+                                self.standalone.persist();
+                            }
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Add").clicked() {
+                                let mut p = ProfileDraft::default();
+                                p.name = format!("Profile {}", self.standalone.profiles.len() + 1);
+                                self.standalone.profiles.push(p);
+                                self.standalone.selected = self.standalone.profiles.len() - 1;
+                                self.standalone.persist();
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.standalone.profiles.len() > 1,
+                                    egui::Button::new("Remove"),
+                                )
+                                .clicked()
+                            {
+                                self.standalone.profiles.remove(self.standalone.selected);
+                                self.standalone.selected = self
+                                    .standalone
+                                    .selected
+                                    .min(self.standalone.profiles.len() - 1);
+                                self.standalone.persist();
+                            }
+                        });
+                    });
+                    ui.separator();
+                    // Selected profile fields
+                    let sel = self.standalone.selected;
+                    let p = &mut self.standalone.profiles[sel];
+                    let mut changed = false;
+                    egui::ScrollArea::vertical()
+                        .max_height(560.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("export_profile_fields")
+                                .num_columns(2)
+                                .spacing([10.0, 6.0])
+                                .show(ui, |ui| {
+                                    fn row(
+                                        ui: &mut egui::Ui,
+                                        label: &str,
+                                        v: &mut String,
+                                        changed: &mut bool,
+                                    ) {
+                                        ui.label(label);
+                                        *changed |= ui
+                                            .add(egui::TextEdit::singleline(v).desired_width(300.0))
+                                            .changed();
+                                        ui.end_row();
+                                    }
+                                    row(ui, "Profile name", &mut p.name, &mut changed);
+                                    row(ui, "Game name", &mut p.game_name, &mut changed);
+                                    row(ui, "Creator", &mut p.creator, &mut changed);
+                                    row(ui, "GameId", &mut p.game_id, &mut changed);
+                                    row(ui, "Main place id", &mut p.main_place_id, &mut changed);
+                                    row(ui, "Default UserId", &mut p.default_user_id, &mut changed);
+                                    row(ui, "Default username", &mut p.default_username, &mut changed);
+                                    row(ui, "Default display name", &mut p.default_display_name, &mut changed);
+                                    ui.label("Icon");
+                                    ui.horizontal(|ui| {
+                                        changed |= ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut p.icon_path)
+                                                    .desired_width(240.0),
+                                            )
+                                            .changed();
+                                        if ui.button("Browse…").clicked() {
+                                            pick = Some(crate::file_dialog::Purpose::ExportIcon);
+                                        }
+                                    });
+                                    ui.end_row();
+                                    ui.label("Platform");
+                                    egui::ComboBox::from_id_salt("export_platform")
+                                        .selected_text(p.platform.clone())
+                                        .show_ui(ui, |ui| {
+                                            for v in ["Windows", "Linux"] {
+                                                changed |= ui
+                                                    .selectable_value(&mut p.platform, v.into(), v)
+                                                    .changed();
+                                            }
+                                        });
+                                    ui.end_row();
+                                    ui.label("Template");
+                                    egui::ComboBox::from_id_salt("export_template")
+                                        .selected_text(p.template.clone())
+                                        .show_ui(ui, |ui| {
+                                            for v in ["Client", "Server"] {
+                                                changed |= ui
+                                                    .selectable_value(&mut p.template, v.into(), v)
+                                                    .changed();
+                                            }
+                                        });
+                                    ui.end_row();
+                                    ui.label("Teleport mode");
+                                    egui::ComboBox::from_id_salt("export_teleport")
+                                        .selected_text(match p.teleport_mode.as_str() {
+                                            "HostTeleportsAll" => "Host teleports all",
+                                            "LocalTeleport" => "Local teleport",
+                                            _ => "Multi-instance (default)",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            for (v, label) in [
+                                                ("MultiInstance", "Multi-instance (default)"),
+                                                ("HostTeleportsAll", "Host teleports all"),
+                                                ("LocalTeleport", "Local teleport"),
+                                            ] {
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut p.teleport_mode,
+                                                        v.into(),
+                                                        label,
+                                                    )
+                                                    .changed();
+                                            }
+                                        });
+                                    ui.end_row();
+                                    ui.label("Template path");
+                                    ui.horizontal(|ui| {
+                                        changed |= ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut p.template_path)
+                                                    .desired_width(240.0),
+                                            )
+                                            .changed();
+                                        if ui.button("Browse…").clicked() {
+                                            pick =
+                                                Some(crate::file_dialog::Purpose::ExportTemplate);
+                                        }
+                                    });
+                                    ui.end_row();
+                                    ui.label("Output folder");
+                                    ui.horizontal(|ui| {
+                                        changed |= ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut p.output_dir)
+                                                    .desired_width(240.0),
+                                            )
+                                            .changed();
+                                        if ui.button("Browse…").clicked() {
+                                            pick =
+                                                Some(crate::file_dialog::Purpose::ExportOutputDir);
+                                        }
+                                    });
+                                    ui.end_row();
+                                    ui.label("Contents folder");
+                                    ui.horizontal(|ui| {
+                                        changed |= ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut p.contents_dir)
+                                                    .desired_width(240.0),
+                                            )
+                                            .changed();
+                                        if ui.button("Browse…").clicked() {
+                                            pick = Some(
+                                                crate::file_dialog::Purpose::ExportContentsDir,
+                                            );
+                                        }
+                                    });
+                                    ui.end_row();
+                                });
+                            ui.add_space(6.0);
+                            for (label, v) in [
+                                ("Allow multiplayer", &mut p.allow_multiplayer),
+                                ("Single-file executable", &mut p.single_file),
+                                ("Embed places in the executable", &mut p.embed_places),
+                                ("Compile scripts to bytecode", &mut p.bytecode_scripts),
+                                ("Encrypt / obfuscate", &mut p.obfuscate),
+                                (
+                                    "Allow changing identity in Config",
+                                    &mut p.allow_config_identity,
+                                ),
+                            ] {
+                                changed |= ui.checkbox(v, label).changed();
+                            }
+                        });
+                    if changed {
+                        self.standalone.persist();
+                    }
+                });
+                ui.separator();
+                if let Some(proj) = &self.standalone.offline {
+                    ui.label(format!(
+                        "Offline project: {} ({} place(s), all packed)",
+                        proj.root.display(),
+                        proj.places.len()
+                    ));
+                } else {
+                    ui.label("No offline project open: only the current place is packed.");
+                }
+                if let Some(notice) = &self.standalone.notice {
+                    ui.label(notice.clone());
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Export"))
+                        .clicked()
+                    {
+                        do_export = true;
+                    }
+                    if busy {
+                        ui.spinner();
+                        ui.label("Exporting…");
+                    }
+                });
+            });
+        if !open {
+            self.standalone.export_open = false;
+        }
+        if let Some(purpose) = pick {
+            use crate::file_dialog::Kind;
+            let (d, kind) = match purpose {
+                crate::file_dialog::Purpose::ExportIcon => (
+                    rfd::AsyncFileDialog::new()
+                        .set_title("Game icon")
+                        .add_filter("Image", &["png", "jpg", "jpeg"]),
+                    Kind::PickFile,
+                ),
+                crate::file_dialog::Purpose::ExportTemplate => (
+                    rfd::AsyncFileDialog::new().set_title("Export template"),
+                    Kind::PickFile,
+                ),
+                _ => (rfd::AsyncFileDialog::new(), Kind::PickFolder),
+            };
+            self.dialogs.start(purpose, d, kind);
+        }
+        if do_export {
+            self.standalone_start_export(ctx);
+        }
+    }
+
+    pub fn standalone_export_path_picked(
+        &mut self,
+        purpose: &crate::file_dialog::Purpose,
+        path: PathBuf,
+    ) {
+        self.standalone.ensure_loaded();
+        let sel = self.standalone.selected;
+        let p = &mut self.standalone.profiles[sel];
+        match purpose {
+            crate::file_dialog::Purpose::ExportIcon => {
+                p.icon_path = path.display().to_string()
+            }
+            crate::file_dialog::Purpose::ExportTemplate => {
+                p.template_path = path.display().to_string()
+            }
+            crate::file_dialog::Purpose::ExportOutputDir => {
+                p.output_dir = path.display().to_string()
+            }
+            crate::file_dialog::Purpose::ExportContentsDir => {
+                p.contents_dir = path.display().to_string()
+            }
+            _ => return,
+        }
+        self.standalone.persist();
+    }
+
+    fn standalone_start_export(&mut self, ctx: &egui::Context) {
+        if self.standalone.export_rx.is_some() {
+            return;
+        }
+        self.standalone.ensure_loaded();
+        let draft = self.standalone.profiles[self.standalone.selected].clone();
+        // Bundled templates live in templates/ beside the studio exe
+        // (windows-client.exe, windows-server.exe, linux-client,
+        // linux-server); an explicit template path overrides them.
+        let template_path = if draft.template_path.trim().is_empty() {
+            let name = format!(
+                "{}-{}{}",
+                draft.platform.to_lowercase(),
+                draft.template.to_lowercase(),
+                if draft.platform == "Windows" { ".exe" } else { "" }
+            );
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("templates").join(name)))
+                .filter(|path| path.is_file())
+        } else {
+            Some(PathBuf::from(draft.template_path.trim()))
+        };
+        let Some(template_path) = template_path else {
+            self.standalone.notice = Some(
+                "Choose an export template first (no bundled template found beside the studio)."
+                    .into(),
+            );
+            return;
+        };
+        if draft.output_dir.trim().is_empty() {
+            self.standalone.notice = Some("Choose an output folder first.".into());
+            return;
+        }
+        // Make sure the place on disk is what is on screen.
+        if self.game.doc.dirty() {
+            self.save();
+            if self.game.doc.dirty() {
+                self.standalone.notice =
+                    Some("Save the place first, then export.".into());
+                return;
+            }
+        }
+        let current_place = self.game.doc.path.clone().map(|path| {
+            let id = self
+                .game
+                .doc
+                .cloud
+                .as_ref()
+                .map(|o| o.place_id)
+                .filter(|&id| id != 0)
+                .or_else(|| {
+                    path.file_stem()
+                        .and_then(|s| s.to_str())
+                        .and_then(|s| s.parse::<u64>().ok())
+                })
+                .unwrap_or_else(|| ProfileDraft::id(&draft.main_place_id).max(1));
+            (id, path)
+        });
+        let request = ExportRequest {
+            profile: draft.to_export_profile(),
+            project_root: self.standalone.offline.as_ref().map(|p| p.root.clone()),
+            current_place,
+            template_path,
+            output_dir: PathBuf::from(draft.output_dir.trim()),
+            contents_dir: if draft.contents_dir.trim().is_empty() {
+                // Default: the studio's downloaded contents, so the
+                // standalone runs fully offline.
+                let dir = rustudio_core::assets::content_dir();
+                dir.is_dir().then_some(dir)
+            } else {
+                Some(PathBuf::from(draft.contents_dir.trim()))
+            },
+            extra_asset_dirs: self
+                .standalone
+                .offline
+                .as_ref()
+                .map(|p| vec![p.root.join("assets")])
+                .unwrap_or_default(),
+        };
+        let (tx, rx) = channel();
+        self.standalone.export_rx = Some(rx);
+        self.standalone.notice = Some("Exporting…".into());
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("standalone-export".into())
+            .spawn(move || {
+                let result = export_standalone(&request).map(|report| {
+                    let mut msg = format!(
+                        "Export finished: {} ({} place(s), {} asset(s){})",
+                        report.exe_path.display(),
+                        report.places_packed,
+                        report.assets_packed,
+                        if report.single_file { ", single file" } else { "" }
+                    );
+                    for w in &report.warnings {
+                        msg.push_str(&format!("\nWarning: {w}"));
+                    }
+                    msg
+                });
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            });
+        if let Err(e) = spawned {
+            self.standalone.export_rx = None;
+            self.error(format!("Export: could not start thread ({e})"));
+        }
+    }
+
+    // -------------------------------------------------------- Project Tree
+
+    /// The Project Tree panel (the old File Sync tab): the offline project's
+    /// places and assets; click a place to open it, star = main scene.
+    pub fn project_tree_panel_ui(&mut self, ui: &mut egui::Ui) {
+        self.file_sync.last_panel_frame = ui.ctx().cumulative_frame_nr();
+        self.standalone_refresh_offline(false);
+        ui.spacing_mut().item_spacing = egui::Vec2::new(6.0, 6.0);
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(10, 10))
+            .show(ui, |ui| {
+                ui.strong("Project Tree");
+                let Some(proj) = self.standalone.offline.clone() else {
+                    ui.label(
+                        "No offline project is open. Use File > Save as Offline \
+                         Project, or open a folder containing offline-project.json.",
+                    );
+                    if ui.button("Save as Offline Project…").clicked() {
+                        self.standalone_save_as_offline_project();
+                    }
+                    return;
+                };
+                ui.label(proj.root.display().to_string());
+                ui.separator();
+                ui.strong("Places");
+                let current = self.game.doc.path.clone();
+                let mut open_place: Option<PathBuf> = None;
+                let mut set_main: Option<u64> = None;
+                for entry in &proj.places {
+                    let place = proj.root.join(&entry.file_name);
+                    let name = entry.file_name.clone();
+                    let id = Some(entry.place_id);
+                    let is_main = proj.main_place_id == entry.place_id;
+                    let is_current = current.as_deref() == Some(place.as_path());
+                    ui.horizontal(|ui| {
+                        let star = if is_main { "★" } else { "☆" };
+                        if ui
+                            .add_enabled(id.is_some(), egui::Button::new(star))
+                            .on_hover_text("Set as main scene (the place the standalone starts in)")
+                            .clicked()
+                        {
+                            set_main = id;
+                        }
+                        if ui
+                            .selectable_label(is_current, &name)
+                            .on_hover_text("Open this place")
+                            .clicked()
+                            && !is_current
+                        {
+                            open_place = Some(place);
+                        }
+                        if is_main {
+                            ui.label("(main scene)");
+                        }
+                    });
+                }
+                ui.label(
+                    "Tip: Explorer > right-click > Set Current Place as Main Scene \
+                     does the same for the open place.",
+                );
+                ui.separator();
+                ui.strong("Assets");
+                let assets_dir = proj.root.join("assets");
+                match std::fs::read_dir(&assets_dir) {
+                    Ok(entries) => {
+                        let mut names: Vec<String> = entries
+                            .flatten()
+                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                            .collect();
+                        names.sort();
+                        if names.is_empty() {
+                            ui.label("(assets/ is empty; fetched assets are cached here)");
+                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("project_tree_assets")
+                            .show(ui, |ui| {
+                                for n in names.iter().take(500) {
+                                    ui.label(n);
+                                }
+                                if names.len() > 500 {
+                                    ui.label(format!("… and {} more", names.len() - 500));
+                                }
+                            });
+                    }
+                    Err(_) => {
+                        ui.label("(no assets/ folder yet)");
+                    }
+                }
+                if let Some(id) = set_main {
+                    self.standalone_set_main_scene(id);
+                }
+                if let Some(place) = open_place {
+                    if self.game.doc.dirty() {
+                        self.warn(
+                            "Save the current place before switching places in the project",
+                        );
+                    } else {
+                        self.open_path(place);
+                        self.standalone_refresh_offline(true);
+                    }
+                }
+            });
+    }
+
+    // ---------------------------------------------------- Local Team Create
+
+    fn local_team_window(&mut self, ctx: &egui::Context) {
+        if !self.standalone.local_open {
+            return;
+        }
+        let mut open = true;
+        let mut do_host = false;
+        let mut do_join = false;
+        let mut do_stop = false;
+        let mut do_send = false;
+        egui::Window::new("Local Team Create")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label(
+                    "Edit together over your own network — no Roblox Team Create. \
+                     The host shares the open place; edits sync to everyone \
+                     (whole-place sync, last writer wins).",
+                );
+                ui.add_space(8.0);
+                if let Some(team) = &self.standalone.team {
+                    ui.strong(&team.label);
+                    if !self.standalone.team_status.is_empty() {
+                        ui.label(self.standalone.team_status.clone());
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Send current place now").clicked() {
+                            do_send = true;
+                        }
+                        if ui.button("Stop session").clicked() {
+                            do_stop = true;
+                        }
+                    });
+                } else {
+                    ui.strong("Host local session");
+                    ui.horizontal(|ui| {
+                        ui.label("Port");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.standalone.host_port)
+                                .desired_width(90.0),
+                        );
+                        if ui.button("Start hosting").clicked() {
+                            do_host = true;
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.strong("Join local session");
+                    ui.horizontal(|ui| {
+                        ui.label("Host");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.standalone.join_addr)
+                                .hint_text("192.168.1.10:53641")
+                                .desired_width(200.0),
+                        );
+                        if ui.button("Join").clicked() {
+                            do_join = true;
+                        }
+                    });
+                    if !self.standalone.team_status.is_empty() {
+                        ui.label(self.standalone.team_status.clone());
+                    }
+                }
+            });
+        if !open {
+            self.standalone.local_open = false;
+        }
+        if do_host {
+            self.standalone_team_host();
+        }
+        if do_join {
+            self.standalone_team_join();
+        }
+        if do_stop {
+            self.standalone_team_stop();
+        }
+        if do_send {
+            self.standalone_team_send_now();
+        }
+    }
+
+    fn team_display_name(&self) -> String {
+        self.game
+            .account
+            .profile()
+            .map(|p| p.name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Player".into())
+    }
+
+    fn current_place_bytes(&mut self) -> Option<(String, Vec<u8>)> {
+        let name = self
+            .game
+            .doc
+            .path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "place.rbxl".into());
+        match self.with_restored_anim_pose(|ed| ed.game.doc.encode_all(false)) {
+            Ok(bytes) => Some((name, bytes)),
+            Err(e) => {
+                self.error(format!("Local Team Create: could not encode place ({e})"));
+                None
+            }
+        }
+    }
+
+    fn standalone_team_host(&mut self) {
+        let port: u16 = match self.standalone.host_port.trim().parse() {
+            Ok(p) => p,
+            Err(_) => {
+                self.standalone.team_status = "Enter a valid port number.".into();
+                return;
+            }
+        };
+        let listener = match TcpListener::bind(("0.0.0.0", port)) {
+            Ok(l) => l,
+            Err(e) => {
+                self.standalone.team_status = format!("Could not listen on port {port}: {e}");
+                return;
+            }
+        };
+        let _ = listener.set_nonblocking(true);
+        let (tx, rx) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let writers: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+        // The place snapshot handed to each new joiner; refreshed on send.
+        let snapshot: Arc<Mutex<Option<(String, Vec<u8>)>>> = Arc::new(Mutex::new(
+            self.current_place_bytes(),
+        ));
+        if let Some((_, bytes)) = snapshot.lock().ok().and_then(|s| s.clone()) {
+            self.standalone.last_sent_hash = hash_bytes(&bytes);
+        }
+        {
+            let stop = stop.clone();
+            let writers = writers.clone();
+            let snapshot = snapshot.clone();
+            std::thread::Builder::new()
+                .name("local-team-host".into())
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        match listener.accept() {
+                            Ok((mut stream, addr)) => {
+                                let _ = stream.set_nodelay(true);
+                                if let Ok(mut w) = stream.try_clone() {
+                                    if let Ok(snap) = snapshot.lock() {
+                                        if let Some((name, bytes)) = &*snap {
+                                            let _ = write_place(&mut w, name, bytes);
+                                        }
+                                    }
+                                    if let Ok(mut ws) = writers.lock() {
+                                        ws.push(w);
+                                    }
+                                }
+                                let _ = tx.send(TeamMsg::Status(format!("{addr} joined")));
+                                let tx2 = tx.clone();
+                                let relay = writers.clone();
+                                std::thread::spawn(move || {
+                                    read_frames(stream, addr.to_string(), tx2, Some(relay))
+                                });
+                            }
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .ok();
+        }
+        self.standalone.team = Some(TeamSession {
+            rx,
+            stop,
+            writers,
+            label: format!("Hosting on port {port} — joiners connect to <your IP>:{port}"),
+            hosting: true,
+        });
+        self.standalone.team_status = "Waiting for joiners…".into();
+        self.standalone.last_seen_revision = self.game.doc.place_revision;
+        self.system(format!("Local Team Create: hosting on port {port}"));
+    }
+
+    fn standalone_team_join(&mut self) {
+        let addr = self.standalone.join_addr.trim().to_string();
+        if addr.is_empty() {
+            self.standalone.team_status = "Enter the host's ip:port.".into();
+            return;
+        }
+        let stream = match TcpStream::connect(&addr) {
+            Ok(s) => s,
+            Err(e) => {
+                self.standalone.team_status = format!("Could not connect to {addr}: {e}");
+                return;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let mut writer = match stream.try_clone() {
+            Ok(w) => w,
+            Err(e) => {
+                self.standalone.team_status = format!("Could not connect to {addr}: {e}");
+                return;
+            }
+        };
+        let _ = writer.write_all(format!("HELLO {}\n", self.team_display_name()).as_bytes());
+        let (tx, rx) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let writers = Arc::new(Mutex::new(vec![writer]));
+        std::thread::Builder::new()
+            .name("local-team-join".into())
+            .spawn(move || read_frames(stream, addr.clone(), tx, None))
+            .ok();
+        self.standalone.team = Some(TeamSession {
+            rx,
+            stop,
+            writers,
+            label: format!("Joined {}", self.standalone.join_addr.trim()),
+            hosting: false,
+        });
+        self.standalone.team_status = "Connected; waiting for the host's place…".into();
+        self.standalone.last_seen_revision = self.game.doc.place_revision;
+    }
+
+    fn standalone_team_stop(&mut self) {
+        if let Some(team) = self.standalone.team.take() {
+            team.stop.store(true, Ordering::Relaxed);
+            if let Ok(mut ws) = team.writers.lock() {
+                for w in ws.iter_mut() {
+                    let _ = w.shutdown(std::net::Shutdown::Both);
+                }
+                ws.clear();
+            }
+            self.standalone.team_status = "Session stopped.".into();
+            self.info("Local Team Create session stopped");
+        }
+    }
+
+    fn standalone_team_send_now(&mut self) {
+        let Some((name, bytes)) = self.current_place_bytes() else {
+            return;
+        };
+        self.standalone.last_sent_hash = hash_bytes(&bytes);
+        if let Some(team) = &self.standalone.team {
+            if let Ok(mut ws) = team.writers.lock() {
+                ws.retain_mut(|w| write_place(w, &name, &bytes).is_ok());
+                self.standalone.team_status =
+                    format!("Sent the current place to {} peer(s)", ws.len());
+            }
+        }
+        self.standalone.dirty_since = None;
+    }
+
+    /// Poll the session; apply incoming places; broadcast local edits
+    /// (debounced ~1s after the last change).
+    fn standalone_team_tick(&mut self, ctx: &egui::Context) {
+        if self.standalone.team.is_none() {
+            return;
+        }
+        let mut msgs = Vec::new();
+        if let Some(team) = &self.standalone.team {
+            while let Ok(m) = team.rx.try_recv() {
+                msgs.push(m);
+            }
+        }
+        for msg in msgs {
+            match msg {
+                TeamMsg::Status(s) => {
+                    self.standalone.team_status = s.clone();
+                    self.info(format!("Local Team Create: {s}"));
+                }
+                TeamMsg::Error(e) => {
+                    self.standalone.team_status = e.clone();
+                    self.error(format!("Local Team Create: {e}"));
+                }
+                TeamMsg::Place { from, name, bytes } => {
+                    let h = hash_bytes(&bytes);
+                    if h == self.standalone.last_sent_hash {
+                        continue; // our own place relayed back
+                    }
+                    match rustudio_core::doc::Document::from_place_bytes(&bytes, name.clone()) {
+                        Ok(mut doc) => {
+                            // Keep editing the same file, if any.
+                            doc.path = self.game.doc.path.clone();
+                            self.set_document(doc);
+                            self.start.visible = false;
+                            self.standalone.last_sent_hash = h;
+                            self.standalone.last_seen_revision =
+                                self.game.doc.place_revision;
+                            self.standalone.dirty_since = None;
+                            self.standalone.team_status =
+                                format!("Received {name} from {from}");
+                            self.info(format!(
+                                "Local Team Create: received {name} from {from}"
+                            ));
+                        }
+                        Err(e) => self.error(format!(
+                            "Local Team Create: could not open place from {from} ({e})"
+                        )),
+                    }
+                }
+            }
+        }
+        // Broadcast local edits, debounced.
+        let rev = self.game.doc.place_revision;
+        if rev != self.standalone.last_seen_revision {
+            self.standalone.last_seen_revision = rev;
+            self.standalone.dirty_since = Some(Instant::now());
+        }
+        if let Some(since) = self.standalone.dirty_since {
+            if since.elapsed() >= std::time::Duration::from_secs(1) {
+                if self.game.play.is_none() {
+                    self.standalone_team_send_now();
+                } else {
+                    self.standalone.dirty_since = None;
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+    }
+}

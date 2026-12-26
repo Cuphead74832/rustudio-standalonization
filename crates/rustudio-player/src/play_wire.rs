@@ -255,6 +255,37 @@ pub(super) enum ToHost {
     MemoryPressure(bool),
     TouchInterest(Vec<Ref>),
     Collected(Vec<(Ref, u64)>),
+    /// Standalone guest identity, sent first on connect and again when
+    /// rejoining after a LocalTeleport. The host holds the join until it
+    /// arrives so the Player is created with this name/UserId.
+    StandaloneHello {
+        username: String,
+        display_name: String,
+        user_id: i64,
+    },
+    /// A standalone guest's client-side TeleportService call, forwarded to
+    /// the host (which owns every place instance).
+    StandaloneTeleport {
+        place_id: u64,
+        data_json: Option<String>,
+        reserved: bool,
+    },
+}
+
+/// A standalone teleport instruction from host to guest. The guest drops
+/// its current session and joins the destination instance on the same
+/// connection exactly like a normal join (the welcome snapshot follows),
+/// or, with `load_local`, loads the place locally (LocalTeleport) while
+/// the connection stays open for the return. `failed` carries a
+/// TeleportInitFailed message instead; the guest stays where it is.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(crate) struct StandaloneTeleport {
+    pub place_id: u64,
+    pub source_place_id: u64,
+    pub data_json: Option<String>,
+    pub reserved: bool,
+    pub load_local: bool,
+    pub failed: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -302,6 +333,9 @@ pub(super) struct Update {
     /// Chat lines delivered to this guest's player, with their senders' UserIds.
     #[serde(default)]
     pub chat: Vec<(i64, ChatLine)>,
+    /// Standalone teleport instruction (see [`StandaloneTeleport`]).
+    #[serde(default)]
+    pub teleport: Option<StandaloneTeleport>,
 }
 
 impl Update {
@@ -329,6 +363,7 @@ impl Update {
             char_impulses: Vec::new(),
             kicked: None,
             chat: Vec::new(),
+            teleport: None,
         }
     }
 
@@ -349,6 +384,7 @@ impl Update {
             && self.char_impulses.is_empty()
             && self.kicked.is_none()
             && self.chat.is_empty()
+            && self.teleport.is_none()
     }
 }
 

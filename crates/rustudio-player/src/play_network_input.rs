@@ -429,6 +429,7 @@ mod tests {
             server_input_depth: None,
             host_time: 0.0,
             host_step: 0.0,
+            teleport: None,
         };
         host.shown_front();
         let mut guest = Game::new(None);

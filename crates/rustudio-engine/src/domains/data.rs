@@ -165,6 +165,38 @@ pub fn scratch_universe() -> u64 {
         .unwrap_or(0)
 }
 
+/// Where the local DataStore savefile lives, when the host pins it: the
+/// offline project folder in the studio, the folder beside the exe in a
+/// standalone (single-file or not). Setting it also forces local mode in
+/// [`install`], so a standalone never touches the cloud wire. The file
+/// itself is created lazily, only on the first actual write; loading or
+/// reading never creates a blank savefile, and the savefile is never
+/// bundled into an export.
+static DATASTORE_SAVEFILE_DIR: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
+
+pub fn set_datastore_savefile_dir(dir: Option<std::path::PathBuf>) {
+    if let Ok(mut g) = DATASTORE_SAVEFILE_DIR.lock() {
+        *g = dir;
+    }
+}
+
+pub fn datastore_savefile_dir() -> Option<std::path::PathBuf> {
+    // The studio/player pin the folder through
+    // `crate::standalone::set_datastore_savefile_dir`; this domain's own
+    // setter above is the same knob for direct callers. Either counts.
+    DATASTORE_SAVEFILE_DIR
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .or_else(crate::standalone::datastore_savefile_dir)
+}
+
+/// Serializes savefile writes (the write queue): concurrent DataStore
+/// writes from several runtimes/threads take turns instead of racing
+/// the same temporary file and corrupting or losing each other's data.
+static DATASTORE_WRITE_QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 
 /// Whether this Play keeps DataStores, MemoryStores and Messaging in memory.
 /// A published place other than the scratch experience does, unless either:
@@ -197,12 +229,18 @@ fn local_datastore_file(lua: &Lua) -> Option<std::path::PathBuf> {
     if std::env::var("RUSTUDIO_DATASTORE_MEMORY_ONLY").as_deref() == Ok("1") {
         return None;
     }
+    // The pinned savefile folder (offline project / beside the exe)
+    // wins over the test folder, the env override and the state folder.
     #[cfg(test)]
-    let base_dir = TEST_DATASTORE_DIR.with(|c| c.borrow().clone())?;
+    let base_dir = datastore_savefile_dir()
+        .or_else(|| TEST_DATASTORE_DIR.with(|c| c.borrow().clone()))?;
     #[cfg(not(test))]
-    let base_dir = std::env::var_os("RUSTUDIO_LOCAL_DATASTORE_DIR")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
+    let base_dir = datastore_savefile_dir()
+        .or_else(|| {
+            std::env::var_os("RUSTUDIO_LOCAL_DATASTORE_DIR")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+        })
         .unwrap_or_else(|| rustudio_core::paths::state().join("rustudio").join("datastores"));
 
     let universe = PLAY_UNIVERSE.load(std::sync::atomic::Ordering::Relaxed);
@@ -243,7 +281,12 @@ fn local_datastore_file(_lua: &Lua) -> Option<std::path::PathBuf> {
 
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     let universe = PLAY_UNIVERSE.load(std::sync::atomic::Ordering::Relaxed);
-    install_mode(lua, local_mode_for(universe))
+    // A pinned savefile folder (offline project / standalone) always
+    // means local DataStores, whatever universe the place emulates.
+    install_mode(
+        lua,
+        local_mode_for(universe) || datastore_savefile_dir().is_some(),
+    )
 }
 fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
     lua.set_app_data(State::default());
@@ -274,15 +317,46 @@ fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
             let _ = (&lua, &load_path);
             Ok(Value::Nil)
         })?;
+        // Lazy creation: this is the only place the savefile (and its
+        // folder) is created, and the local store calls it only after
+        // an actual mutation. Loading/reading a missing savefile just
+        // yields nil above; a game with no DataStore writes never
+        // creates a blank file.
         let save_fn = lua.create_function(move |_, text: String| {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                if let Some(parent) = save_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let tmp = save_path.with_extension(format!("json.tmp.{}", std::process::id()));
-                if std::fs::write(&tmp, text.as_bytes()).is_ok() {
-                    let _ = std::fs::rename(&tmp, &save_path);
+                // Write queue: one save at a time, process-wide.
+                let _queue = DATASTORE_WRITE_QUEUE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                static SAVE_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let write = || -> std::io::Result<()> {
+                    if let Some(parent) = save_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    let tmp = save_path
+                        .with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+                    std::fs::write(&tmp, text.as_bytes())?;
+                    match std::fs::rename(&tmp, &save_path) {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&tmp);
+                            Err(e)
+                        }
+                    }
+                };
+                if let Err(e) = write() {
+                    // Read-only location (a DVD, a locked folder): say so
+                    // and keep running; data lives in memory this run.
+                    eprintln!(
+                        "rustudio: could not write DataStore savefile {}: {e} \
+                         (continuing without saving)",
+                        save_path.display()
+                    );
                 }
             }
             let _ = (&save_path, text);

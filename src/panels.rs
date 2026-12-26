@@ -100,7 +100,7 @@ pub const PLACEMENTS: &[Placement] = &[
     // Right: Explorer above Properties, two groups (not tabbed together).
     row("explorer", "Explorer", Right, &[Above("properties", 0.54)], 0.24),
     row("properties", "Properties", Right, &[Below("explorer", 0.46)], 0.24),
-    row("file_sync", "File Sync", Right, &[TabWith("properties")], 0.24),
+    row("file_sync", "Project Tree", Right, &[TabWith("properties")], 0.24),
     row("bytecode", "Bytecode", Right, &[RightOf("viewport", 0.56), TabWith("properties")], 0.30),
     row("reshade", "ReShade Effects", Right, &[TabWith("properties")], 0.28),
     row("assistant", "AI Assistant", Right, &[], 0.28),

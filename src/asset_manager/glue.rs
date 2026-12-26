@@ -12,7 +12,6 @@ use rustudio_core::ios_dialog as rfd;
 use crate::app::Editor;
 use crate::file_dialog::Purpose;
 use crate::toolbox::insert::Target;
-use rustudio_account::VersionType;
 
 use super::ui::DrawCtx;
 use super::{Action, ImportModal, Scope, EXPERIENCE_SCAN_SLICE};
@@ -224,7 +223,7 @@ impl Editor {
                     self.asset_manager_open_import();
                 }
                 Action::SaveToRoblox => {
-                    self.open_roblox_destination(VersionType::Saved);
+                    self.warn("Save to Roblox was removed; save to a file instead");
                 }
                 Action::OpenAccount => {
                     self.game.account.open = true;

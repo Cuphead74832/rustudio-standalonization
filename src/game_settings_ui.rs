@@ -2754,7 +2754,7 @@ impl Editor {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new("This place must be saved to Roblox to configure cloud experience settings.")
+                    RichText::new("Cloud experience settings need a Roblox experience; publishing was removed. Local settings stay editable offline.")
                         .strong()
                         .size(13.5)
                         .color(Color32::WHITE),
@@ -2763,14 +2763,7 @@ impl Editor {
                     ui.add_space(4.0);
                     ui.label(RichText::new(note).size(12.0).color(theme::text_dim()));
                 }
-                ui.add_space(10.0);
-                let btn = egui::Button::new(RichText::new("  Save to Roblox  ").strong().size(12.5).color(Color32::WHITE))
-                    .fill(STUDIO_BLUE)
-                    .corner_radius(CornerRadius::same(4))
-                    .min_size(Vec2::new(0.0, 28.0));
-                if ui.add(btn).clicked() {
-                    *trigger_publish_save = true;
-                }
+                let _ = trigger_publish_save;
             });
     }
 
@@ -3559,13 +3552,13 @@ impl Editor {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Open Collaborate…").color(theme::text_on(theme::accent())),
+                                        RichText::new("Open Local Team Create…").color(theme::text_on(theme::accent())),
                                     )
                                     .fill(theme::accent()),
                                 )
                                 .clicked()
                             {
-                                self.cloud.live_collaborators_open = true;
+                                self.standalone.local_open = true;
                             }
                             if ui.button("Manage Collaborators on Creator Hub ↗").clicked() {
                                 open_url = Some(creator_hub::collaborators(origin.universe_id));

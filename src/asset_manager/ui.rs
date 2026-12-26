@@ -393,7 +393,7 @@ impl AssetManager {
                 let tip = if can_add {
                     "Add a new sub-place to this experience"
                 } else {
-                    "Save this place to Roblox and sign in to add a sub-place"
+                    "Sub-places need a Roblox experience; publishing was removed"
                 };
                 if btn_resp.on_hover_text(tip).clicked() {
                     if let Some(u) = dctx.universe_id {
@@ -936,8 +936,8 @@ impl AssetManager {
                         &mut child,
                         "map-pin",
                         "Local Place",
-                        "Save or publish this place to Roblox to view and manage all places in your experience.",
-                        Some(("Save to Roblox", Action::SaveToRoblox)),
+                        "This is a local place. Use the Project Tree for offline-project places.",
+                        None,
                         &mut self.actions,
                     );
                     return;

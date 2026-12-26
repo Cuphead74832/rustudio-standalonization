@@ -1117,6 +1117,33 @@ pub fn local_assets() -> Option<PathBuf> {
     resolve_local_assets(env("RUSTUDIO_LOCAL_ASSETS").as_deref(), saved("local_assets").as_ref())
 }
 
+/// Asset Server prefix (Files tab > Asset Server): the full alternative
+/// asset-delivery base the user typed, protocol included, with the asset
+/// id appended verbatim per request. Saved only; `None` (or blank) is
+/// official Roblox delivery. Login/session/token are untouched either
+/// way. The fetcher reads this through
+/// `crate::assets::asset_server_prefix` unless
+/// `crate::assets::set_asset_server_prefix` was called.
+pub fn asset_server_prefix() -> Option<String> {
+    saved("asset_server_prefix")
+        .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+}
+
+/// Persists the Asset Server prefix (`None`/blank resets to official
+/// delivery). Takes effect for the fetcher immediately when paired with
+/// `crate::assets::set_asset_server_prefix`; on its own it is what the
+/// next run starts with.
+pub fn set_asset_server_prefix(prefix: Option<String>) {
+    let prefix = prefix
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    set(
+        "asset_server_prefix",
+        prefix.map(serde_json::Value::String),
+    );
+}
+
 /// Roblox's CoreScripts in Play (core_scripts.rs): `RUSTUDIO_CORE_SCRIPTS`
 /// when set (`0` / `false` / `off` turns them off; any other value turns them
 /// on), then saved, then on by default (falling back silently to native UI when

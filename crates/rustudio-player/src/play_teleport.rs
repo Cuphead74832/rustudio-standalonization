@@ -81,9 +81,21 @@ impl Game {
     }
 
     /// The open place (its edit DataModel), else the place's latest saved
-    /// version from Roblox with the signed-in session.
+    /// version from Roblox with the signed-in session. In a standalone,
+    /// the destination is the payload's `<PlaceId>.rbxl` and nothing is
+    /// ever fetched.
     fn load_destination(&mut self, req: &Request) -> Receiver<Result<Document, String>> {
         let (tx, rx) = mpsc::channel();
+        if rustudio_engine::standalone::is_standalone() {
+            let result = crate::standalone::place_document(req.place_id).ok_or_else(|| {
+                format!(
+                    "place {} is not part of this game (no {}.rbxl in the standalone)",
+                    req.place_id, req.place_id
+                )
+            });
+            let _ = tx.send(result);
+            return rx;
+        }
         let open = self.play_saved_doc();
         let is_open = |d: &&Document| match d.cloud.as_ref() {
             Some(o) => o.place_id == req.place_id,

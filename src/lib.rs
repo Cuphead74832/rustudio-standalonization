@@ -40,6 +40,11 @@ pub mod macos;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cloud_ui;
 pub mod collaborate_ui;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod standalone_ui;
+#[cfg(target_arch = "wasm32")]
+#[path = "standalone_ui_wasm.rs"]
+pub mod standalone_ui;
 pub mod game_settings_ui;
 pub mod join_ui;
 pub mod app;

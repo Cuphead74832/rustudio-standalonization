@@ -118,7 +118,7 @@ impl Tab {
             Tab::TerrainEditor => "Terrain Editor",
             Tab::Toolbox => "Toolbox",
             Tab::AssetManager => "Asset Manager",
-            Tab::FileSync => "File Sync",
+            Tab::FileSync => "Project Tree",
             Tab::Assistant => "AI Assistant",
             Tab::Generator => "Material Generator",
             Tab::ControllerEmulator => "Controller Emulator",
@@ -473,6 +473,9 @@ pub struct Editor {
     pub avatar_settings_open: bool,
     /// Full Studio Collaborate window (src/collaborate_ui.rs).
     pub collaborate: crate::collaborate_ui::CollaborateState,
+    /// Standalonization UI: Asset Server, Offline Projects, Export Profiles,
+    /// Project Tree, Local Team Create (src/standalone_ui.rs).
+    pub standalone: crate::standalone_ui::StandaloneUi,
     /// Native Team Create Drafts panel state (src/drafts_panel.rs).
     pub drafts_panel: crate::drafts_panel::DraftsPanelState,
     /// Team Create 3D part commenting overlay & popover state (src/part_comments.rs).
@@ -990,6 +993,7 @@ impl RustudioApp {
             game_settings: Default::default(),
             avatar_settings_open: false,
             collaborate: Default::default(),
+            standalone: Default::default(),
             drafts_panel: Default::default(),
             part_comments: Default::default(),
             bytecode_panel: Default::default(),
@@ -1518,7 +1522,8 @@ impl Editor {
         self.plugin_shortcut_keys(ctx);
         // Dialogs plugins opened (src/plugin_host/prompts.rs).
         crate::plugin_host::prompts::ui(ctx, &self.game.doc);
-        // Explorer > Save / Export > Save to Roblox… dialog.
+        // Save-to-Roblox dialog removed (standalonization); never shown.
+        self.save_to_roblox = None;
         if let Some(dlg) = self.save_to_roblox.as_mut() {
             match dlg.show(ctx, egui::Id::new("explorer_save_to_roblox")) {
                 crate::save_to_roblox::DialogEvent::Closed => {
@@ -1880,6 +1885,9 @@ impl Editor {
     /// several and `ask`, else default.project.json or the first).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_folder(&mut self, dir: PathBuf, ask: bool) {
+        if self.standalone_try_open_offline_folder(&dir) {
+            return;
+        }
         let files = crate::project::project_files(&dir);
         match files.len() {
             0 => self.error(format!("{} has no *.project.json", dir.display())),
@@ -2318,6 +2326,13 @@ impl Editor {
                 self.native_plugin_handle_file(&plugin_id, &tag, path)
             }
             Purpose::FileSyncProject => self.file_sync.pick = path.display().to_string(),
+            Purpose::OfflineProjectFolder => self.standalone_offline_folder_picked(path),
+            Purpose::ExportTemplate
+            | Purpose::ExportOutputDir
+            | Purpose::ExportIcon
+            | Purpose::ExportContentsDir => {
+                self.standalone_export_path_picked(&purpose, path)
+            }
             #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
             Purpose::ReShade(what) => self.reshade_picked(what, path),
             Purpose::ProjectParent => {
@@ -2396,9 +2411,16 @@ impl Editor {
                 None => self.save_as(),
             };
         }
-        // A place opened from Roblox: Ctrl+S is Save to Roblox, as in Studio.
+        // Publish/Save to Roblox was removed (standalonization): a place
+        // opened from Roblox saves to a local file like any other place.
         if self.game.doc.cloud.is_some() || self.live_team_create_ids().is_some() {
-            return self.save_cloud(rustudio_account::VersionType::Saved, false);
+            #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+            return self.save_as();
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            return match self.game.doc.path.clone() {
+                Some(p) => self.save_to(p),
+                None => self.save_as(),
+            };
         }
         #[cfg(any(target_arch = "wasm32", target_os = "android"))]
         {
@@ -2969,6 +2991,10 @@ impl Editor {
     }
 
     pub fn save_selection_to_roblox(&mut self) {
+        // Removed in the standalonization: selections save to files, not Roblox.
+        self.warn("Save to Roblox was removed; use Save to File instead");
+        return;
+        #[allow(unreachable_code)]
         let sel = self.game.doc.selection.clone();
         if sel.is_empty() {
             self.warn("Select something to save to Roblox");
@@ -4603,7 +4629,7 @@ impl Editor {
                 ui.label(RichText::new("Save changes before joining Team Create?").strong());
                 if saves_to_roblox {
                     ui.label(format!(
-                        "{doc_title} has unsaved changes. Joining Team Create loads Roblox's saved version and replaces your local edits."
+                        "{doc_title} has unsaved changes. Joining Team Create replaces your local edits with the live server version."
                     ));
                 } else {
                     ui.label(format!(
@@ -4617,7 +4643,7 @@ impl Editor {
             ui.horizontal(|ui| {
                 let save_label = if is_join {
                     if saves_to_roblox {
-                        "Save to Roblox & Join"
+                        "Save local copy & Join"
                     } else {
                         "Save local copy & Join"
                     }
@@ -4915,7 +4941,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Addon(id) => self.ed.addon_panel_ui(ui, id),
             Tab::Toolbox => self.ed.toolbox_ui(ui),
             Tab::AssetManager => self.ed.asset_manager_ui(ui),
-            Tab::FileSync => self.ed.file_sync_panel_ui(ui),
+            Tab::FileSync => self.ed.project_tree_panel_ui(ui),
             Tab::Assistant => self.ed.assistant_ui(ui),
             Tab::Generator => self.ed.generator_panel_ui(ui),
             Tab::ControllerEmulator => self.ed.controller_emulator_ui(ui),
@@ -6773,7 +6799,8 @@ impl RustudioApp {
         }
         self.watchdog.stage("plugins", "project and scene synchronization");
         ed.project_tick();
-        ed.file_sync_tick();
+        // Rojo/Argon File Sync removed (standalonization): its tab is the
+        // Project Tree now and the sync engine no longer runs.
         ed.autosave_tick(&ctx);
         ed.start_preview_tick(&ctx);
         ed.plugins_tick();
@@ -6930,6 +6957,7 @@ impl RustudioApp {
             ed.addon_toasts_ui(&ctx);
             ed.account_window(&ctx);
             ed.cloud_windows(&ctx);
+            ed.standalone_windows(&ctx);
             if ed.game.doc.id != ed.start.doc_id {
                 ed.start.visible = false;
                 ctx.request_repaint();
@@ -6990,6 +7018,7 @@ impl RustudioApp {
                 ed.character_builder_window(&ctx);
             }
             ed.cloud_windows(&ctx);
+            ed.standalone_windows(&ctx);
             ed.mcp_windows(&ctx);
             if let Some(s) = self.layout.as_mut() {
                 if std::mem::take(&mut self.ed.ui.layout_dirty)
@@ -7357,7 +7386,7 @@ impl RustudioApp {
             (Tab::TerrainEditor, "Terrain Editor"),
             (Tab::Toolbox, "Toolbox"),
             (Tab::AssetManager, "Asset Manager"),
-            (Tab::FileSync, "File Sync"),
+            (Tab::FileSync, "Project Tree"),
             (Tab::Assistant, "AI Assistant"),
             (Tab::Generator, "Material Generator"),
             (Tab::ControllerEmulator, "Controller Emulator"),
@@ -7451,6 +7480,7 @@ impl RustudioApp {
             ed.character_builder_window(&ctx);
         }
         ed.cloud_windows(&ctx);
+            ed.standalone_windows(&ctx);
         ed.mcp_windows(&ctx);
         ed.desktop_virtual_keyboard_ui(&ctx);
         self.watchdog.stage("dock UI", "harness and screenshot readback");
@@ -8911,14 +8941,19 @@ mod insert_gui_tests {
 
     #[test]
     fn beta_publish_blocks_only_published_versions_and_rechecks_the_picker() {
-        use rustudio_account::VersionType::{Published, Saved};
+        use rustudio_account::VersionType::Published;
         let ctx = egui::Context::default();
         let mut app = super::RustudioApp::new_in(
             &ctx, None, None, None, super::Harness::test_empty(), false,
         );
         let ed = &mut app.ed;
-        ed.ui_action(&ctx, "publish_as");
-        assert_eq!(ed.cloud_upload_mode(), Some(Published));
+        // Publish/Save to Roblox entry points were removed (standalonization):
+        // the actions are disabled and open no upload dialog.
+        for action in ["publish", "publish_as", "save_roblox", "save_roblox_as", "publish_plugin"] {
+            assert!(!ed.action_state(action).0, "{action} must be disabled");
+            ed.ui_action(&ctx, action);
+            assert!(ed.cloud_upload_mode().is_none());
+        }
 
         let doc = &mut ed.game.doc;
         let gui = doc.find_child(doc.dom.root_ref(), "StarterGui").unwrap();
@@ -8928,16 +8963,8 @@ mod insert_gui_tests {
         let error = ed.submit_cloud_upload(0, 0, Published).unwrap_err();
         assert!(error.contains("StarterGui.Panel.Frost"), "{error}");
         ed.close_cloud_upload();
-        for action in ["publish", "publish_as"] {
-            ed.ui_action(&ctx, action);
-            assert_eq!(ed.cloud.save_error.take(), Some(error.clone()));
-            assert!(ed.cloud_upload_mode().is_none());
-            assert!(!ed.cloud_upload_pending());
-        }
         ed.save_cloud(Published, true);
         assert_eq!(ed.cloud.save_error.take(), Some(error));
-        ed.ui_action(&ctx, "save_roblox_as");
-        assert_eq!(ed.cloud_upload_mode(), Some(Saved));
         assert!(ed.game.doc.encode_all(true).unwrap().windows(6).any(|w| w == b"UIBlur"));
         ed.game.doc.remove_to_limbo(blur).unwrap();
         assert!(ed.check_cloud_submission(Published).is_ok());

@@ -29,6 +29,7 @@ mod simulation;
 #[path = "play_wire.rs"]
 pub(super) mod wire;
 use wire::{decode, decode_within, encode, Call, CallKind, Motion, ToHost, Update};
+pub(crate) use wire::StandaloneTeleport;
 
 /// Largest frame a guest may send, compressed or not; a compressed one may
 /// not expand past `MAX_GUEST_FRAME_BYTES`.
@@ -239,16 +240,21 @@ impl PeerLink {
         match self {
             Self::Quic(link) => {
                 let Some(data) = link.recv()? else { return Ok(None) };
-                if !joined || data.len() > MAX_GUEST_PACKET_BYTES {
+                if data.len() > MAX_GUEST_PACKET_BYTES {
                     return Err("invalid client packet".into());
                 }
                 let bytes = data.len();
                 let msg = decode_within::<ToHost>(&data, MAX_GUEST_FRAME_BYTES)?;
+                // A standalone guest's identity Hello is the one packet
+                // allowed before the join snapshot goes out.
+                if !joined && !matches!(msg, ToHost::StandaloneHello { .. }) {
+                    return Err("invalid client packet".into());
+                }
                 Ok(Some((msg, bytes)))
             }
             Self::Local { rx, .. } => match rx.try_recv() {
                 Ok(msg) => {
-                    if !joined {
+                    if !joined && !matches!(msg, ToHost::StandaloneHello { .. }) {
                         return Err("invalid client packet".into());
                     }
                     Ok(Some((msg, 0)))
@@ -347,6 +353,11 @@ pub(crate) struct Peer {
     /// The host's clock at the last publish, and its last step.
     host_time: f64,
     host_step: f32,
+    /// Standalone guest identity from its Hello (username, display, id).
+    pub(crate) standalone_identity: Option<(String, String, i64)>,
+    /// A standalone guest's client-side teleport request, for the host
+    /// manager: (place_id, teleport data JSON, reserved).
+    pub(crate) standalone_teleport: Option<(u64, Option<String>, bool)>,
 }
 
 /// A large place's join snapshot crossing in several frames. The snapshot
@@ -447,11 +458,48 @@ impl Peer {
             kick_sent: false,
             host_time: 0.0,
             host_step: 0.0,
+            standalone_identity: None,
+            standalone_teleport: None,
         }
     }
 
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    /// A fresh peer over an existing link (standalone teleport: the guest
+    /// rejoins another place instance on the same connection, exactly
+    /// like a normal join).
+    pub(crate) fn rejoin(id: u64, link: PeerLink, identity: Option<(String, String, i64)>) -> Self {
+        let mut peer = Self::new(id, link);
+        peer.standalone_identity = identity;
+        peer
+    }
+
+    pub(crate) fn into_link(self) -> PeerLink {
+        self.link
+    }
+
+    /// Sends a standalone teleport instruction to this guest.
+    pub(crate) fn send_teleport(&self, teleport: wire::StandaloneTeleport) -> Result<(), String> {
+        let mut update = Update::empty();
+        update.teleport = Some(teleport);
+        self.link.send_update(update)
+    }
+
+    /// Polls a limbo peer (LocalTeleport: guest is in a local place, the
+    /// connection stays open) for its rejoin Hello. Other packets are
+    /// stale traffic from the session it left and are dropped.
+    pub(crate) fn poll_hello(&mut self) -> Result<Option<(String, String, i64)>, String> {
+        for _ in 0..32 {
+            let Some((packet, _)) = self.link.recv(true)? else { return Ok(None) };
+            if let ToHost::StandaloneHello { username, display_name, user_id } = packet {
+                let id = (username, display_name, user_id);
+                self.standalone_identity = Some(id.clone());
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) fn host_wake_handle(&self) -> Option<Arc<LocalWake>> {
@@ -985,6 +1033,9 @@ pub(crate) struct Guest {
     /// preventing continuous 60+ Hz telemetry remotes from accelerating the
     /// 60 Hz server while keeping discrete click/ability remotes low-latency.
     last_call_host_wake: Option<Instant>,
+    /// A standalone teleport instruction from the host, for the app
+    /// (loading screen / local load / failure notice).
+    teleport_notice: Option<wire::StandaloneTeleport>,
 }
 
 impl Guest {
@@ -1041,7 +1092,48 @@ impl Guest {
             last_recv_drain_ms: 0.0,
             last_host_msgs_drained: 0,
             last_call_host_wake: None,
+            teleport_notice: None,
         }
+    }
+
+    /// Resets the guest to a fresh join over the same link (standalone
+    /// teleport rejoin / return from a LocalTeleport local place).
+    pub(crate) fn reset_for_rejoin(&mut self) {
+        self.simulation = Default::default();
+        self.bodies = Default::default();
+        self.char_sim = Default::default();
+        self.terrain = Default::default();
+        self.tracks = None;
+        self.camera_subject = None;
+        self.targets = Default::default();
+        self.streams = Default::default();
+        self.memory_check_at = 0.0;
+        self.low_memory = false;
+        self.core_start = None;
+        self.early = None;
+        self.is_core_done = false;
+        self.bootstrap = None;
+        self.physics_ready = false;
+        self.last_char_state = None;
+        self.last_camera_yaw = None;
+        self.last_link_sync = None;
+        self.link_hidden.clear();
+        self.link_nocollide.clear();
+        self.link_materials.clear();
+        self.link_moved.clear();
+        self.guest_equipped_tool = None;
+        self.latest_server_frame = None;
+        self.latest_server_input_depth = None;
+        self.clock_synced = false;
+        self.host_clock = HostClockSync::new(self.link.is_local());
+        self.pose_interp.clear();
+        self.local_root_extrap = None;
+        self.display_dt_ema = 0.0;
+        self.link_sync_accum = 0.0;
+        self.link_sync_started = false;
+        self.last_host_sim_time = 0.0;
+        self.char_vel_overlay = None;
+        self.last_call_host_wake = None;
     }
 
     /// Builds the mirror's collider world the first time it is needed (a
@@ -1089,6 +1181,26 @@ impl Network {
         Ok(Self::Guest(Guest::new(GuestLink::Quic(link), None)))
     }
 
+    /// Connect to a standalone game server by ip:port and present the
+    /// local identity (Hello) before the join snapshot is made.
+    pub fn connect_standalone(
+        addr: SocketAddr,
+        bearer_key: [u8; 16],
+        identity: (String, String, i64),
+    ) -> Result<Self, String> {
+        let link = Link::connect_standalone(addr, bearer_key)?;
+        let guest = Guest::new(GuestLink::Quic(link), None);
+        guest.link.send(
+            ToHost::StandaloneHello {
+                username: identity.0,
+                display_name: identity.1,
+                user_id: identity.2,
+            },
+            false,
+        )?;
+        Ok(Self::Guest(guest))
+    }
+
     pub fn tick(
         &mut self,
         game: &mut Game,
@@ -1099,84 +1211,209 @@ impl Network {
     ) -> Result<(), String> {
         match self {
             Network::Host(listener, peers) => {
-                if game.play.is_none() {
-                    game.start_play_multi(0, host, false, None);
-                    if game.play.is_none() {
-                        return Err("Unable to start Play server".into());
-                    }
-                }
-                if listener.take_wrong_version() {
-                    game.warn(
-                        "A player could not join: their Rustudio is a different version from this one. \
-                         Use the same version on both computers.",
-                    );
-                }
-                // Slot numbers shift on disconnect. Resolve by session ID,
-                // never by a user ID or player supplied by a client.
-                if let Some(link) = listener.accept() {
-                    if let Some(slot) = game.add_play_slot(host, true) {
-                        let id = game.play.as_ref().unwrap().client_ids[slot];
-                        peers.push(Peer::new(id, PeerLink::Quic(link)));
-                    }
-                }
-                for publish in [false, true] {
-                    if publish {
-                        game.play_tick(ctx, dt, host, true, shift);
-                    }
-                    if !peers.is_empty() && (publish || game.has_pending_play_physics()) {
-                        game.wait_for_play_physics();
-                    }
-                    peers.retain_mut(|peer| {
-                        let Some(slot) = game
-                            .play
-                            .as_ref()
-                            .and_then(|p| p.client_ids.iter().position(|&id| id == peer.id))
-                        else {
-                            if let Some(s) = game.play.as_mut() {
-                                peer.bodies.release(s);
-                            }
-                            return false;
-                        };
-                        game.server_front();
-                        game.swap_client(slot);
-                        let result = if publish {
-                            let schemas = input::schemas(game, &mut peer.sent_fields);
-                            let ack = peer.targets.capture(game);
-                            peer.publish(game.play.as_mut().unwrap(), schemas, ack)
-                        } else {
-                            let mut actions = Vec::new();
-                            let r = {
-                                let server_doc = &game.doc;
-                                peer.receive(game.play.as_mut().unwrap(), server_doc, &mut actions)
-                            };
-                            if r.is_ok() && !actions.is_empty() {
-                                game.apply_peer_actions(actions);
-                            }
-                            r
-                        };
-                        if let Err(e) = result {
-                            {
-                                let Game { doc, play, .. } = game;
-                                if let Some(s) = play.as_mut() {
-                                    peer.bodies.release(s);
-                                    if s.client_count <= 1 {
-                                        s.physics.clear_remote_client_link(doc);
-                                    }
-                                }
-                            }
-                            game.shown_front();
-                            game.info(format!("Play peer {} left ({e})", peer.id));
-                            game.remove_play_client(slot, host);
-                            return false;
-                        }
-                        game.shown_front();
-                        true
-                    });
-                }
-                Ok(())
+                tick_host(Some(listener), peers, game, host, ctx, dt, shift, true)
             }
             Network::Guest(guest) => guest.tick(game, host, ctx, dt, shift),
         }
+    }
+
+    /// Standalone guest: the host's latest teleport instruction, if any.
+    pub(crate) fn take_teleport_notice(&mut self) -> Option<wire::StandaloneTeleport> {
+        match self {
+            Network::Guest(guest) => guest.teleport_notice.take(),
+            Network::Host(..) => None,
+        }
+    }
+
+    /// Standalone guest returning from a LocalTeleport local place:
+    /// present identity again and wait for a fresh join snapshot on the
+    /// same connection.
+    pub(crate) fn standalone_rejoin(&mut self, identity: (String, String, i64)) -> Result<(), String> {
+        match self {
+            Network::Guest(guest) => {
+                guest.reset_for_rejoin();
+                guest.link.send(
+                    ToHost::StandaloneHello {
+                        username: identity.0,
+                        display_name: identity.1,
+                        user_id: identity.2,
+                    },
+                    false,
+                )
+            }
+            Network::Host(..) => Err("not a guest".into()),
+        }
+    }
+
+    /// Standalone guest: forward a client-side TeleportService call to
+    /// the host, which owns every place instance.
+    pub(crate) fn standalone_teleport_request(
+        &mut self,
+        place_id: u64,
+        data_json: Option<String>,
+        reserved: bool,
+    ) -> Result<(), String> {
+        match self {
+            Network::Guest(guest) => guest.link.send(
+                ToHost::StandaloneTeleport { place_id, data_json, reserved },
+                false,
+            ),
+            Network::Host(..) => Err("not a guest".into()),
+        }
+    }
+}
+
+/// One host instance's frame: accept (only the instance that owns the
+/// listener), receive guest packets, tick the session, publish updates.
+/// Standalone runs several of these (one per place instance) on a single
+/// listener/port; `autostart` is the playtest host's start-on-first-tick.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tick_host(
+    listener: Option<&Listener>,
+    peers: &mut Vec<Peer>,
+    game: &mut Game,
+    host: &mut dyn GameHost,
+    ctx: &egui::Context,
+    dt: f32,
+    shift: bool,
+    autostart: bool,
+) -> Result<(), String> {
+    if game.play.is_none() {
+        if !autostart {
+            return Ok(());
+        }
+        game.start_play_multi(0, host, false, None);
+        if game.play.is_none() {
+            return Err("Unable to start Play server".into());
+        }
+    }
+    if let Some(listener) = listener {
+        if listener.take_wrong_version() {
+            game.warn(
+                "A player could not join: their Rustudio is a different version from this one. \
+                 Use the same version on both computers.",
+            );
+        }
+        // Slot numbers shift on disconnect. Resolve by session ID,
+        // never by a user ID or player supplied by a client.
+        if let Some(link) = listener.accept() {
+            if let Some(slot) = game.add_play_slot(host, true) {
+                let id = game.play.as_ref().unwrap().client_ids[slot];
+                peers.push(Peer::new(id, PeerLink::Quic(link)));
+            }
+        }
+    }
+    for publish in [false, true] {
+        if publish {
+            game.play_tick(ctx, dt, host, true, shift);
+        }
+        if !peers.is_empty() && (publish || game.has_pending_play_physics()) {
+            game.wait_for_play_physics();
+        }
+        peers.retain_mut(|peer| {
+            let Some(slot) = game
+                .play
+                .as_ref()
+                .and_then(|p| p.client_ids.iter().position(|&id| id == peer.id))
+            else {
+                if let Some(s) = game.play.as_mut() {
+                    peer.bodies.release(s);
+                }
+                return false;
+            };
+            game.server_front();
+            game.swap_client(slot);
+            let result = if publish {
+                let schemas = input::schemas(game, &mut peer.sent_fields);
+                let ack = peer.targets.capture(game);
+                peer.publish(game.play.as_mut().unwrap(), schemas, ack)
+            } else {
+                let mut actions = Vec::new();
+                let r = {
+                    let server_doc = &game.doc;
+                    peer.receive(game.play.as_mut().unwrap(), server_doc, &mut actions)
+                };
+                if r.is_ok() && !actions.is_empty() {
+                    game.apply_peer_actions(actions);
+                }
+                r
+            };
+            if let Err(e) = result {
+                {
+                    let Game { doc, play, .. } = game;
+                    if let Some(s) = play.as_mut() {
+                        peer.bodies.release(s);
+                        if s.client_count <= 1 {
+                            s.physics.clear_remote_client_link(doc);
+                        }
+                    }
+                }
+                game.shown_front();
+                game.info(format!("Play peer {} left ({e})", peer.id));
+                game.remove_play_client(slot, host);
+                return false;
+            }
+            game.shown_front();
+            true
+        });
+        if !publish {
+            apply_standalone_identities(peers, game);
+        }
+    }
+    Ok(())
+}
+
+/// Standalone: a guest's Hello identity lands on its slot and releases
+/// the held join, so the Player is created with the guest's name/UserId
+/// (duplicate usernames get a numeric suffix, as Player instance names
+/// must stay findable).
+fn apply_standalone_identities(peers: &mut [Peer], game: &mut Game) {
+    if !rustudio_engine::standalone::is_standalone() {
+        return;
+    }
+    for peer in peers.iter() {
+        let Some((username, display_name, user_id)) = &peer.standalone_identity else {
+            continue;
+        };
+        let Some(s) = game.play.as_mut() else { return };
+        let Some(slot) = s.client_ids.iter().position(|&id| id == peer.id) else {
+            continue;
+        };
+        if s.client_user_ids.get(slot) == Some(user_id)
+            && s.client_names.get(slot) == Some(username)
+        {
+            continue;
+        }
+        let mut name = if username.trim().is_empty() {
+            format!("Player{}", slot + 1)
+        } else {
+            username.clone()
+        };
+        if s.client_names
+            .iter()
+            .enumerate()
+            .any(|(i, n)| i != slot && *n == name)
+        {
+            let mut n = 2;
+            while s.client_names.iter().any(|existing| *existing == format!("{name}_{n}")) {
+                n += 1;
+            }
+            name = format!("{name}_{n}");
+        }
+        if slot < s.client_names.len() {
+            s.client_names[slot] = name.clone();
+        }
+        if slot < s.client_display_names.len() {
+            s.client_display_names[slot] = if display_name.trim().is_empty() {
+                name
+            } else {
+                display_name.clone()
+            };
+        }
+        if slot < s.client_user_ids.len() {
+            s.client_user_ids[slot] = *user_id;
+        }
+        s.join_hold.remove(&peer.id);
     }
 }
 
@@ -1204,6 +1441,7 @@ fn update_is_empty(update: &Update) -> bool {
         && update.char_impulses.is_empty()
         && update.kicked.is_none()
         && update.chat.is_empty()
+        && update.teleport.is_none()
 }
 
 fn send_update(link: &Link, mut update: Update) -> Result<(), String> {
@@ -1598,6 +1836,7 @@ impl Peer {
             char_impulses,
             kicked,
             chat,
+            teleport: None,
         };
         if let Some(welcome_doc) = local_welcome_doc {
             rustudio_core::load_trace::mark("session: join sent");
@@ -1626,6 +1865,18 @@ impl Peer {
                 .ok_or("missing player world")?;
             let doc = s.other_doc.as_ref().ok_or("missing client replica")?;
             match packet {
+                ToHost::StandaloneHello { username, display_name, user_id } => {
+                    // Applied to the slot by tick_host after the receive
+                    // phase, before the held join creates the Player.
+                    self.standalone_identity = Some((
+                        username.chars().take(64).collect(),
+                        display_name.chars().take(64).collect(),
+                        user_id,
+                    ));
+                }
+                ToHost::StandaloneTeleport { place_id, data_json, reserved } => {
+                    self.standalone_teleport = Some((place_id, data_json, reserved));
+                }
                 ToHost::Collected(ids) => s.map.release_parked(&ids),
                 ToHost::TouchInterest(ids) => {
                     // A guest can request overlap tests for visible objects.
@@ -2228,6 +2479,29 @@ impl Guest {
     }
 
     fn deliver(&mut self, game: &mut Game, host: &mut dyn GameHost, mut frame: Update) -> Result<(), String> {
+        // Standalone teleport: the host sends this alone, then (for an
+        // instance move) a fresh join snapshot on the same connection.
+        // Drop the current session and reset to a fresh guest so the
+        // destination joins exactly like a normal join. For load_local
+        // the app starts the local place; for failed the app notifies.
+        if let Some(tp) = frame.teleport.take() {
+            if tp.failed.is_none() && !tp.load_local {
+                rustudio_engine::play_teleport::set_arrival(Some(
+                    rustudio_engine::play_teleport::Arrival {
+                        source_place_id: tp.source_place_id,
+                        source_universe_id: rustudio_engine::standalone::game_id(),
+                        data_json: tp.data_json.clone(),
+                        members: None,
+                    },
+                ));
+                if game.play.is_some() {
+                    game.stop_play_now(host);
+                }
+                self.reset_for_rejoin();
+            }
+            self.teleport_notice = Some(tp);
+            return Ok(());
+        }
         if let Some((player, acc)) = self.bootstrap.as_mut() {
             // The rest of a chunked join snapshot: nothing else travels
             // with it, and the guest joins on its last frame.

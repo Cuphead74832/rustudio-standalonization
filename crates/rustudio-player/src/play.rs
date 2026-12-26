@@ -341,6 +341,8 @@ impl PlaySession {
     /// Sets parity/runtime flags (`RunService:IsStudio()`, `FFlagEnableLoadModule`)
     /// across the server and every connected client's `World`.
     pub fn set_world_flags(&mut self, is_studio: bool, load_module_enabled: bool, display_command_as_4: bool) {
+        // A standalone is never Studio, whatever a parity harness asks.
+        let is_studio = is_studio && !rustudio_engine::standalone::is_standalone();
         let apply = |s: &mut SideState| {
             if let Some(w) = s.world.as_mut() {
                 w.is_studio = is_studio;
@@ -1344,8 +1346,15 @@ pub struct PlaySession {
     pub next_client_number: usize,
     /// Player names per client slot (used in multi-client mode).
     pub client_names: Vec<String>,
+    /// Player DisplayNames per client slot (standalone identities; empty
+    /// entries fall back to the username).
+    pub client_display_names: Vec<String>,
     /// Player UserIds per client slot (used in multi-client mode: -1, -2, ...).
     pub client_user_ids: Vec<i64>,
+    /// Standalone remote joins held until the guest's identity Hello
+    /// arrives (client_id -> deadline; on expiry the join proceeds with
+    /// the placeholder PlayerN identity).
+    pub(crate) join_hold: HashMap<u64, rustudio_core::time::Instant>,
     /// Inactive client slots (`client_slots[active_client]` is always `None`).
     pub(super) client_slots: Vec<Option<ClientSlot>>,
     /// Accumulated dt while this client is an unfocused background window in
@@ -1513,7 +1522,9 @@ impl PlaySession {
             client_evals: Default::default(),
             next_client_number: 1,
             client_names: Vec::new(),
+            client_display_names: Vec::new(),
             client_user_ids: Vec::new(),
+            join_hold: HashMap::new(),
             client_slots: Vec::new(),
             bg_accum_dt: 0.0,
             bg_stepped: true,
@@ -2887,7 +2898,8 @@ impl Game {
         }
         // The local player is the signed-in account (identity and avatar),
         // as in Studio: a session check still running at Play is waited for.
-        if mode == RunMode::Play && !multi_client {
+        // (Standalone is offline with a profile identity: no account, no web.)
+        if mode == RunMode::Play && !multi_client && !rustudio_engine::standalone::is_standalone() {
             // Wait for the signed-in user's avatar before scripts start, even
             // when CharacterAutoLoads is false: scripts commonly call
             // Players:GetHumanoidDescriptionFromUserId in PlayerAdded for lobby
@@ -2951,7 +2963,7 @@ impl Game {
         }
         rustudio_core::load_trace::mark("play: runtimes made");
         // Start account identity fetch early so create_player never blocks on HTTP.
-        if !multi_client {
+        if !multi_client && !rustudio_engine::standalone::is_standalone() {
             if let Some(uid) = self.account.user_id() {
                 rustudio_engine::runtime::domains::players_chat::prefetch_account_identity(uid as i64);
             }
@@ -3093,19 +3105,36 @@ impl Game {
         // named "Player", as Roblox names such a client (REE
         // tools/parity/expected/loopback/clients_relay.txt "me 2 Player",
         // clients_wire.txt); a local test's are Player1..PlayerN.
+        // Standalone solo/host: slot 0 is the local player with the
+        // profile/config identity; remote guests append their Hello
+        // identities. (Server template starts multi with 0 clients.)
+        let standalone_local = if !multi_client && client_count == 1 {
+            crate::standalone::local_identity()
+        } else {
+            None
+        };
         let client_names: Vec<String> = if multi_client {
             if custom_user_ids.is_some() {
                 vec!["Player".to_string(); client_count]
             } else {
                 (0..client_count).map(|i| format!("Player{}", i + 1)).collect()
             }
+        } else if let Some(id) = &standalone_local {
+            vec![id.0.clone()]
         } else {
             Vec::new()
+        };
+        let client_display_names: Vec<String> = if let Some(id) = &standalone_local {
+            vec![id.1.clone()]
+        } else {
+            vec![String::new(); client_names.len()]
         };
         let client_user_ids: Vec<i64> = if let Some(ids) = custom_user_ids {
             ids.to_vec()
         } else if multi_client {
             (0..client_count).map(|i| -(i as i64 + 1)).collect()
+        } else if let Some(id) = &standalone_local {
+            vec![id.2]
         } else {
             Vec::new()
         };
@@ -3304,6 +3333,7 @@ impl Game {
             client_ids,
             next_client_number: client_count + 1,
             client_names,
+            client_display_names,
             client_user_ids,
             client_slots,
             avatar_revision,
@@ -3457,6 +3487,22 @@ impl Game {
             for idx in 0..client_count {
                 if !joining.is_empty() {
                     break;
+                }
+                // Standalone remote join held for the guest's identity
+                // Hello (add_play_slot): skip until it lands or expires.
+                let held = self.play.as_mut().is_some_and(|s| {
+                    let Some(&cid) = s.client_ids.get(idx) else { return false };
+                    match s.join_hold.get(&cid) {
+                        Some(deadline) if *deadline > rustudio_core::time::Instant::now() => true,
+                        Some(_) => {
+                            s.join_hold.remove(&cid);
+                            false
+                        }
+                        None => false,
+                    }
+                });
+                if held {
+                    continue;
                 }
                 self.swap_client(idx);
                 let Some(core_scripts) = self.play.as_mut().and_then(|s| s.join_pending.take()) else {
@@ -3702,7 +3748,11 @@ impl Game {
         }) else {
             return None;
         };
-        if (!multi_client && !(remote && client_count == 0)) || client_count >= 8 {
+        // Standalone hosting is a solo session (local player) plus remote
+        // guest slots, and the local player can leave/rejoin an instance
+        // (teleports), so slot add/remove is allowed outside multi-client.
+        let standalone = rustudio_engine::standalone::is_standalone();
+        if (!multi_client && !(remote && client_count == 0) && !standalone) || client_count >= 8 {
             return None;
         }
         self.server_front();
@@ -3720,23 +3770,36 @@ impl Game {
                 return None;
             }
         };
-        let (player_num, client_id, name, user_id, tag) = if multi_client {
+        let local_id = if standalone && !remote {
+            crate::standalone::local_identity()
+        } else {
+            None
+        };
+        let (player_num, client_id, name, display_name, user_id, tag) = if let Some(id) = local_id {
+            // The standalone local player (re)joining an instance.
+            let s = self.play.as_mut().expect("playing");
+            let num = s.next_client_number.max(1);
+            s.next_client_number = num + 1;
+            (num, num as u64, id.0, id.1, id.2, "Client".to_string())
+        } else if multi_client || standalone {
+            // Remote guest: placeholder identity until its Hello arrives
+            // (the join is held meanwhile, see join_hold).
             let s = self.play.as_mut().expect("playing");
             let num = s.next_client_number.max(1);
             s.next_client_number = num + 1;
             let name = format!("Player{num}");
-            (num, num as u64, name.clone(), -(num as i64), name)
+            (num, num as u64, name.clone(), String::new(), -(num as i64), name)
         } else {
             let s = self.play.as_mut().expect("playing");
             s.next_client_number = 2;
-            (1, 1u64, self.player_name(), self.player_user_id(), "Client".to_string())
+            (1, 1u64, self.player_name(), self.player_display_name(), self.player_user_id(), "Client".to_string())
         };
         rustudio_engine::lua_bridge::seed_vm(&side.runtime.lua, 2 + client_id);
         let (s2c_lag, c2s_lag) = configured_network_lag();
         let simulated_rtt = s2c_lag + c2s_lag;
         if let Some(w) = side.world.as_mut() {
             w.groups = groups;
-            w.avatar = if multi_client { None } else { self.account.avatar().cloned() };
+            w.avatar = if multi_client || standalone { None } else { self.account.avatar().cloned() };
             w.authority = authority;
             w.sim.fixed = authority.fixed_simulation;
             w.network_ping = simulated_rtt;
@@ -3864,7 +3927,14 @@ impl Game {
             }
             s.client_ids.push(client_id);
             s.client_names.push(name.clone());
+            s.client_display_names.push(display_name);
             s.client_user_ids.push(user_id);
+            if standalone && remote {
+                s.join_hold.insert(
+                    client_id,
+                    rustudio_core::time::Instant::now() + rustudio_core::time::Duration::from_secs(3),
+                );
+            }
             s.client_count += 1;
             if s.multi_window {
                 s.focused_client = Some(new_idx);
@@ -3923,7 +3993,7 @@ impl Game {
         else {
             return false;
         };
-        if !multi_client || idx >= client_count {
+        if (!multi_client && !rustudio_engine::standalone::is_standalone()) || idx >= client_count {
             return false;
         }
         self.wait_for_play_physics();
@@ -4065,7 +4135,9 @@ impl Game {
                 s.client_slots.clear();
                 s.client_ids.clear();
                 s.client_names.clear();
+                s.client_display_names.clear();
                 s.client_user_ids.clear();
+                s.join_hold.clear();
                 if let Some(r) = self.renderer.as_mut() {
                     for win in &mut s.client_windows {
                         win.draw_cache.forget_skin_slots(r);
@@ -4089,6 +4161,9 @@ impl Game {
                 }
                 if idx < s.client_names.len() {
                     s.client_names.remove(idx);
+                }
+                if idx < s.client_display_names.len() {
+                    s.client_display_names.remove(idx);
                 }
                 if idx < s.client_user_ids.len() {
                     s.client_user_ids.remove(idx);
@@ -4680,6 +4755,11 @@ impl Game {
     /// The active player's name: in multi-client mode `"Player1"`..`"PlayerN"`,
     /// otherwise the signed-in account's (or offline Studio's `"Player"`).
     pub fn player_name(&self) -> String {
+        // Standalone: the active slot's identity (local profile/config
+        // identity, or a remote guest's Hello identity).
+        if let Some(id) = crate::standalone::slot_identity(self) {
+            return id.0;
+        }
         if let Some(s) = self.play.as_ref().filter(|s| s.multi_client) {
             return s.client_label(s.active_client);
         }
@@ -4687,6 +4767,9 @@ impl Game {
     }
 
     fn player_display_name(&self) -> String {
+        if let Some(id) = crate::standalone::slot_identity(self) {
+            return id.1;
+        }
         if let Some(s) = self.play.as_ref().filter(|s| s.multi_client) {
             return s.client_label(s.active_client);
         }
@@ -4694,6 +4777,9 @@ impl Game {
     }
 
     fn player_user_id(&self) -> i64 {
+        if let Some(id) = crate::standalone::slot_identity(self) {
+            return id.2;
+        }
         if let Some(s) = self.play.as_ref().filter(|s| s.multi_client) {
             return s
                 .client_user_ids
@@ -4803,7 +4889,10 @@ impl Game {
                 .dom
                 .insert(root, InstanceBuilder::new("Players").with_name("Players")),
         };
-        let account = self.account.user_id().filter(|_| !multi);
+        let account = self
+            .account
+            .user_id()
+            .filter(|_| !multi && !rustudio_engine::standalone::is_standalone());
         let player = new_player(&self.doc, self.player_name(), self.player_display_name(), self.player_user_id(), account);
         let player = self.doc.dom.insert(players, player);
         // (StarterGear first: a spawn's new Backpack comes last, REE

@@ -8818,18 +8818,6 @@ impl Editor {
                         }
                         if !self.game.doc.selection.is_empty() {
                             ui.add_space(6.0);
-                            let save_roblox_btn = egui::Button::new(
-                                RichText::new("Save to Roblox…")
-                                    .size(12.0)
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(glass_ink(20))
-                            .corner_radius(9.0);
-                            if ui.add_sized([210.0, 30.0], save_roblox_btn).clicked() {
-                                save_sel_to_roblox = true;
-                                close = true;
-                            }
-                            ui.add_space(6.0);
                             let reupload_anims_btn = egui::Button::new(
                                 RichText::new("Re-upload Animations…")
                                     .size(12.0)
@@ -10823,9 +10811,6 @@ impl Editor {
             if pill(ui, "Save Local", false) {
                 pending_action = Some("save_local_plugin");
             }
-            if pill(ui, "Publish", false) {
-                pending_action = Some("publish_plugin");
-            }
         });
 
         if let Some((msg, is_err)) = self.plugin_store.ui.import_status.clone() {
@@ -12644,7 +12629,7 @@ impl Editor {
                                     MobileMenuTab::Place => {
                                         let th = 32.0;
                                         let edit = !self.game.is_playing();
-                                        let can_cloud = edit
+                                        let _can_cloud = edit
                                             && self.game.doc.kind
                                                 == rustudio_core::doc::DocKind::Place;
                                         section_hdr(ui, "FILE");
@@ -12690,7 +12675,7 @@ impl Editor {
                                         });
 
                                         ui.add_space(3.0);
-                                        section_hdr(ui, "SAVE & PUBLISH");
+                                        section_hdr(ui, "SAVE");
                                         ui.add_enabled_ui(edit, |ui| {
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = gap;
@@ -12703,39 +12688,6 @@ impl Editor {
                                                     close = true;
                                                 }
                                             });
-                                        });
-                                        ui.add_enabled_ui(can_cloud, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = gap;
-                                                if menu_tile(ui, col_w, th, "cloud-upload", "Save Roblox") {
-                                                    action = Some("save_roblox");
-                                                    close = true;
-                                                }
-                                                if menu_tile(ui, col_w, th, "upload", "Publish") {
-                                                    action = Some("publish");
-                                                    close = true;
-                                                }
-                                            });
-                                            if self.can_direct_publish_cloud() {
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = gap;
-                                                    if menu_tile(ui, col_w, th, "cloud-upload", "Save Roblox As…") {
-                                                        action = Some("save_roblox_as");
-                                                        close = true;
-                                                    }
-                                                    if menu_tile(ui, col_w, th, "upload", "Publish As…") {
-                                                        action = Some("publish_as");
-                                                        close = true;
-                                                    }
-                                                });
-                                            }
-                                        });
-                                        let has_sel = !self.game.doc.selection.is_empty();
-                                        ui.add_enabled_ui(has_sel, |ui| {
-                                            if menu_tile(ui, inner_w, th, "cloud-upload", "Save Selection to Roblox…") {
-                                                save_selection_to_roblox = true;
-                                                close = true;
-                                            }
                                         });
                                         ui.add_enabled_ui(edit, |ui| {
                                             if menu_tile(ui, inner_w, th, "refresh", "Re-upload Animations…") {
@@ -12817,8 +12769,8 @@ impl Editor {
                                                 self.mcp.panel_open = true;
                                                 close = true;
                                             }
-                                            if menu_tile(ui, col_w, th, "users", "Collaborate") {
-                                                self.cloud.live_collaborators_open = true;
+                                            if menu_tile(ui, col_w, th, "users", "Local Team Create") {
+                                                self.standalone.local_open = true;
                                                 close = true;
                                             }
                                         });

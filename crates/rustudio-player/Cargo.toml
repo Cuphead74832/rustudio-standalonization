@@ -38,6 +38,8 @@ rcgen = "0.13"
 rand = "0.8"
 mlua = { version = "0.12", features = ["luau"] }
 libc = "0.2"
+# Standalone payload reading at startup (native templates only).
+rustudio-standalone = { path = "../rustudio-standalone" }
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
 gilrs = "0.11"
