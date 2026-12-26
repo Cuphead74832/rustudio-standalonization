@@ -109,7 +109,12 @@ impl Game {
         let client = self.account.shared_client();
         let place = req.place_id;
         let universe = req.universe_id;
-        std::thread::spawn(move || {
+        // Download + place parse can recurse deeply; the default
+        // 2 MiB worker stack is not enough headroom for it.
+        let _ = std::thread::Builder::new()
+            .name("teleport-load".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
             let result = (|| {
                 let session = {
                     let g = client.as_ref().ok_or("sign in to teleport to other places")?;

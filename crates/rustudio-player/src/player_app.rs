@@ -40,9 +40,6 @@ struct PlayerApp {
     profiler: Option<rustudio_profiler_ui::ProfilerWindow>,
     /// Standalone (exported game) runtime, when the exe carries a payload.
     standalone: Option<Box<crate::standalone::StandaloneApp>>,
-    /// Standalone shell hid the OS cursor (in game): tracked so it is
-    /// shown again exactly once on menu/config/unfocus/leave.
-    standalone_cursor_hidden: bool,
 }
 
 impl PlayerApp {
@@ -115,7 +112,7 @@ impl PlayerApp {
             && std::env::var_os("RUSTUDIO_NO_LAYOUT").is_none();
         game.show_core_gui = run.show_core_gui;
         game.allow_multi_window = false;
-        Self { game, host: PlayerHost::default(), run, multi_clients, network, last_frame: Instant::now(), last_work_ms: 0.0, applied_theme_rev: theme::rev(), profiler: None, standalone, standalone_cursor_hidden: false }
+        Self { game, host: PlayerHost::default(), run, multi_clients, network, last_frame: Instant::now(), last_work_ms: 0.0, applied_theme_rev: theme::rev(), profiler: None, standalone }
     }
 
     /// Standalone frame: menu or session, no studio panels, no profiler.
@@ -140,9 +137,7 @@ impl PlayerApp {
         let shift = self.run.input.shift;
         let mut standalone = self.standalone.take().expect("standalone");
         standalone.frame(&mut self.game, &mut self.host, ui, dt, shift);
-        let in_game = standalone.in_game();
         self.standalone = Some(standalone);
-        self.standalone_cursor(&ctx, in_game);
         self.game.scene.sync(&mut self.game.doc);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, self.game.viewport_rect);
         self.run.end_value = self.host.end_value.take().or(self.run.end_value.take());
@@ -164,68 +159,6 @@ impl PlayerApp {
         }
         self.last_work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         ctx.request_repaint();
-    }
-
-    /// Standalone cursor: while in game the engine mouse is the only
-    /// mouse. Icon/status changes inside the viewport (hovering
-    /// something clickable sets egui's PointingHand, a custom MouseIcon
-    /// draws the engine icon and sets CursorIcon::None) used to make
-    /// the real OS cursor suddenly reappear beside the in-game one.
-    /// So after the frame, in game + focused + no in-game menu open,
-    /// force the OS cursor hidden every frame (last writer wins over
-    /// any PointingHand set during the frame), and paint a plain arrow
-    /// when the engine drew no icon of its own. The OS cursor comes
-    /// back in the main menu / Connect / Config, when the in-game menu
-    /// frees it, and on window unfocus.
-    fn standalone_cursor(&mut self, ctx: &egui::Context, in_game: bool) {
-        let focused = ctx.input(|i| i.focused);
-        let hide = in_game && focused && !self.game.any_menu_open() && !self.game.touch_mode();
-        if hide {
-            ctx.set_cursor_icon(egui::CursorIcon::None);
-            if !self.standalone_cursor_hidden {
-                self.standalone_cursor_hidden = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
-            }
-            // Engine-drawn icon cases need no fallback: a custom
-            // MouseIcon is drawn by the viewport, LockCenter draws its
-            // icon in the middle, MouseIconEnabled=false draws none on
-            // purpose. Only the plain default mouse needs an arrow.
-            let engine_draws = self.game.lock_center_held()
-                || self.game.play.as_ref().is_none_or(|s| {
-                    !s.mouse_icon || s.cursor_image.is_some()
-                });
-            if !engine_draws {
-                if let Some(pos) = ctx
-                    .input(|i| i.pointer.latest_pos())
-                    .filter(|p| self.game.viewport_rect.contains(*p))
-                {
-                    let painter = ctx.layer_painter(egui::LayerId::new(
-                        egui::Order::Foreground,
-                        egui::Id::new("standalone-mouse"),
-                    ));
-                    let arrow: Vec<egui::Pos2> = [
-                        (0.0, 0.0),
-                        (0.0, 17.0),
-                        (4.5, 13.0),
-                        (7.0, 19.0),
-                        (9.5, 18.0),
-                        (7.0, 12.0),
-                        (12.0, 12.0),
-                    ]
-                    .iter()
-                    .map(|(x, y)| pos + egui::vec2(*x, *y))
-                    .collect();
-                    painter.add(egui::Shape::convex_polygon(
-                        arrow,
-                        egui::Color32::WHITE,
-                        egui::Stroke::new(1.0, egui::Color32::BLACK),
-                    ));
-                }
-            }
-        } else if self.standalone_cursor_hidden {
-            self.standalone_cursor_hidden = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
-        }
     }
 
     fn frame(&mut self, ui: &mut egui::Ui) {
@@ -779,7 +712,7 @@ pub fn run() -> eframe::Result<()> {
     // Standalone payload in this exe (or the dev override): menu/server
     // runtime instead of the plain player. Detection also enters engine
     // standalone mode (IsStudio false, offline assets, DataStore dir).
-    let standalone = match crate::standalone::detect(standalone_payload, standalone_port) {
+    let standalone = match crate::standalone::detect(standalone_payload.clone(), standalone_port) {
         Ok(app) => app.map(Box::new),
         Err(e) => {
             eprintln!("Standalone: {e}");
@@ -805,8 +738,14 @@ pub fn run() -> eframe::Result<()> {
             rustudio_core::crash::install();
             let _ = rustudio_engine::runtime::process_start();
             rustudio_engine::runtime::luau_flags();
-            let mut app = standalone.expect("standalone app");
-            std::process::exit(app.run_server());
+            // Run the server on a large-stack thread (the Windows
+            // main thread's 1 MiB overflowed on TeleportService);
+            // the app is re-detected there because Game is !Send.
+            drop(standalone);
+            std::process::exit(crate::standalone::run_server_on_large_stack(
+                standalone_payload,
+                standalone_port,
+            ));
         }
     }
     if device_scale.is_some() && !headless { invalid("--device-scale: only with --headless or --no-render (a window takes its display's scale)"); }

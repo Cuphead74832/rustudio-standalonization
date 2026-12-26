@@ -79,6 +79,22 @@ pub enum TeleportMode {
     MultiInstance,
 }
 
+/// Serde default for the mandatory protection flags on [`ExportProfile`].
+fn mandatory_true() -> bool {
+    true
+}
+
+/// Deserializes a mandatory protection flag, ignoring a stored `false`
+/// from an old profile/manifest: embed-places, bytecode and obfuscation
+/// have no opt-out.
+fn deserialize_mandatory_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _stored = bool::deserialize(deserializer)?;
+    Ok(true)
+}
+
 /// One Godot-like export profile: everything the export wizard asks for.
 /// Serialized into the payload manifest and `export-manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,15 +121,39 @@ pub struct ExportProfile {
     /// Embed assets and contents in the exe payload instead of writing a
     /// `contents/` folder beside it. DataStores still live beside the exe.
     pub single_file: bool,
-    /// Embed every place file in the exe payload. When false, places are
-    /// written to a `places/` folder beside the exe instead.
+    /// Mandatory, always `true`: every place file is embedded in the exe
+    /// payload. There is no opt-out and no exposed `places/` folder in a
+    /// new export. The field stays in the serialized profile so old
+    /// `export-profiles.json` files and old payload manifests still
+    /// deserialize; a stored `false` is ignored (forced to `true` on
+    /// deserialize and again at export/pack time). Old exports that did
+    /// write `places/` beside the exe still load at runtime: the runtime
+    /// keys off the payload carrying no places, not off this flag.
+    #[serde(
+        default = "mandatory_true",
+        deserialize_with = "deserialize_mandatory_true"
+    )]
     pub embed_places: bool,
-    /// Pre-compile every script in every place to Luau bytecode.
+    /// Mandatory, always `true`: every script in every place is
+    /// pre-compiled to Luau bytecode. A stored `false` is ignored, as
+    /// with `embed_places`.
+    #[serde(
+        default = "mandatory_true",
+        deserialize_with = "deserialize_mandatory_true"
+    )]
     pub bytecode_scripts: bool,
-    /// Encrypt/obfuscate the payload with a per-session key patched
-    /// into the exe in split form. The key material ships inside the
-    /// exe, so this is obfuscation that makes extraction hard, not
-    /// protection against someone determined (see `payload` docs).
+    /// Mandatory, always `true`: the payload is encrypted/obfuscated
+    /// with a per-session key patched into the exe in split form. The
+    /// key material ships inside the exe, so this is obfuscation that
+    /// makes extraction hard, not protection against someone determined
+    /// (see `payload` docs). A stored `false` is ignored, as with
+    /// `embed_places`. Old unobfuscated (plain-frame) exports still
+    /// load at runtime for compatibility; every new export is
+    /// obfuscated.
+    #[serde(
+        default = "mandatory_true",
+        deserialize_with = "deserialize_mandatory_true"
+    )]
     pub obfuscate: bool,
     pub teleport_mode: TeleportMode,
     pub icon_path: Option<PathBuf>,
@@ -144,6 +184,21 @@ impl Default for ExportProfile {
     }
 }
 
+impl ExportProfile {
+    /// Forces the mandatory protections on: places embedded, scripts
+    /// compiled to bytecode, payload obfuscated. Returns `true` when a
+    /// stored/programmatic `false` had to be overridden, so callers can
+    /// warn that the opt-out was ignored. Export and payload packing
+    /// call this (or behave as if they had) regardless of the flags.
+    pub fn enforce_mandatory_protection(&mut self) -> bool {
+        let overridden = !(self.embed_places && self.bytecode_scripts && self.obfuscate);
+        self.embed_places = true;
+        self.bytecode_scripts = true;
+        self.obfuscate = true;
+        overridden
+    }
+}
+
 /// One place file in an offline project / standalone: its PlaceId and the
 /// file name it is stored under (`<place_id>.rbxl` in a project folder).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,9 +224,11 @@ pub struct StandaloneManifest {
 /// `assets` and `contents` entries are `(relative_path, bytes)` with `/`
 /// separators; asset names are normally flat `<asset_id>` or
 /// `<asset_id>.<ext>` files, matching the local asset store layout
-/// `rustudio_core::assets` looks up. `places` may be empty when
-/// `profile.embed_places` is false: the places then live in a `places/`
-/// folder beside the exe and `manifest.places` still lists them.
+/// `rustudio_core::assets` looks up. New exports always embed `places`
+/// here. `places` is empty only in an old export made with the removed
+/// embed opt-out: its places live in a `places/` folder beside the exe
+/// and `manifest.places` still lists them, and the runtime still loads
+/// such an export for compatibility.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Payload {
     pub manifest: StandaloneManifest,
@@ -202,10 +259,9 @@ mod tests {
         dir
     }
 
-    fn sample_payload(obfuscate: bool) -> Payload {
+    fn sample_payload() -> Payload {
         let profile = ExportProfile {
             game_name: "Sample".to_string(),
-            obfuscate,
             ..ExportProfile::default()
         };
         let entry = PlaceEntry {
@@ -248,19 +304,39 @@ mod tests {
     }
 
     #[test]
-    fn payload_roundtrip_plain_and_obfuscated() {
-        // Plain payloads roundtrip as a bare frame.
-        let payload = sample_payload(false);
-        let packed = pack_payload(&payload, None).unwrap();
-        assert_eq!(unpack_payload(&packed).unwrap(), payload);
-        let mut tampered = packed.clone();
-        let mid = tampered.len() / 2;
-        tampered[mid] ^= 0xff;
-        assert!(unpack_payload(&tampered).is_err());
+    fn mandatory_protection_ignores_stored_false() {
+        // Old export-profiles.json / manifest JSON with the opt-outs off
+        // deserializes with every protection forced back on.
+        let p: ExportProfile = serde_json::from_str(
+            r#"{"embed_places":false,"bytecode_scripts":false,"obfuscate":false}"#,
+        )
+        .unwrap();
+        assert!(p.embed_places && p.bytecode_scripts && p.obfuscate);
+        // And a programmatically built profile is forced the same way.
+        let mut p = ExportProfile {
+            embed_places: false,
+            bytecode_scripts: false,
+            obfuscate: false,
+            ..ExportProfile::default()
+        };
+        assert!(p.enforce_mandatory_protection());
+        assert!(p.embed_places && p.bytecode_scripts && p.obfuscate);
+        assert!(!p.enforce_mandatory_protection());
+    }
+
+    #[test]
+    fn payload_packing_is_always_obfuscated() {
+        // Even a profile built with obfuscate=false packs obfuscated:
+        // packing without a session key is an error, never a plain frame.
+        let mut payload = sample_payload();
+        payload.manifest.profile.obfuscate = false;
+        payload.manifest.profile.embed_places = false;
+        payload.manifest.profile.bytecode_scripts = false;
+        assert!(pack_payload(&payload, None).is_err());
 
         // Obfuscated payloads need the session key, and the bare frame
         // alone cannot be opened: the key lives in the exe's key slot.
-        let payload = sample_payload(true);
+        let payload = sample_payload();
         assert!(pack_payload(&payload, None).is_err());
         let key = PayloadKey::from_bytes([7u8; 32]);
         let packed = pack_payload(&payload, Some(&key)).unwrap();
@@ -272,6 +348,11 @@ mod tests {
         let packed_other = pack_payload(&payload, Some(&other)).unwrap();
         assert_ne!(packed, packed_other);
         assert!(!packed.windows(32).any(|w| w == [7u8; 32]));
+        // A tampered frame never opens.
+        let mut tampered = packed.clone();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 0xff;
+        assert!(unpack_payload(&tampered).is_err());
     }
 
     #[test]
@@ -285,7 +366,7 @@ mod tests {
         assert_eq!(read_payload_from_exe(&template).unwrap(), None);
 
         let out = dir.join("game.bin");
-        let payload = sample_payload(true);
+        let payload = sample_payload();
         let key = PayloadKey::from_bytes([7u8; 32]);
         append_payload_to_exe(&template, &out, &payload, Some(&key)).unwrap();
         assert_eq!(read_payload_from_exe(&out).unwrap(), Some(payload.clone()));
@@ -305,17 +386,21 @@ mod tests {
         assert_ne!(std::fs::read(&out_other).unwrap(), exe_bytes);
         assert_eq!(read_payload_from_exe(&out_other).unwrap(), Some(payload));
 
-        // A template without a key slot cannot take an obfuscated
-        // payload (old template), but a plain one still appends.
+        // A template without a key slot cannot take a payload at all
+        // (old template): obfuscation is mandatory, so there is no plain
+        // fallback append, even for a profile claiming obfuscate=false.
         let bare = dir.join("bare.bin");
         std::fs::write(&bare, b"FAKE-EXE-BYTES").unwrap();
-        assert!(append_payload_to_exe(&bare, &out, &sample_payload(true), Some(&key)).is_err());
-        append_payload_to_exe(&bare, &out, &sample_payload(false), None).unwrap();
+        assert!(append_payload_to_exe(&bare, &out, &sample_payload(), Some(&key)).is_err());
+        let mut unprotected = sample_payload();
+        unprotected.manifest.profile.obfuscate = false;
+        assert!(append_payload_to_exe(&bare, &out, &unprotected, None).is_err());
+        assert!(append_payload_to_exe(&template, &out, &unprotected, None).is_err());
 
         // Re-appending over an exe that already carries a payload replaces
         // it (and re-patches the slot) instead of stacking a second frame.
         let out2 = dir.join("game2.bin");
-        let mut payload2 = sample_payload(true);
+        let mut payload2 = sample_payload();
         payload2.manifest.profile.game_name = "Other".to_string();
         append_payload_to_exe(&out_other, &out2, &payload2, Some(&key)).unwrap();
         assert_eq!(read_payload_from_exe(&out2).unwrap(), Some(payload2));
@@ -342,6 +427,22 @@ mod tests {
 
         let scanned = scan_offline_project(&dir).unwrap();
         assert_eq!(scanned, saved);
+
+        // A newly added place appears on rescan; removing the main scene
+        // falls back to the first remaining place instead of pointing at
+        // the removed file. The project file itself is not rewritten, so
+        // re-adding 45.rbxl restores it as main scene.
+        std::fs::write(dir.join("9.rbxl"), b"e").unwrap();
+        let scanned = scan_offline_project(&dir).unwrap();
+        assert_eq!(
+            scanned.places.iter().map(|p| p.place_id).collect::<Vec<_>>(),
+            vec![9, 45, 123]
+        );
+        std::fs::remove_file(dir.join("45.rbxl")).unwrap();
+        let scanned = scan_offline_project(&dir).unwrap();
+        assert_eq!(scanned.main_place_id, 9);
+        std::fs::write(dir.join("45.rbxl"), b"b").unwrap();
+        assert_eq!(scan_offline_project(&dir).unwrap().main_place_id, 45);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -366,8 +467,14 @@ mod tests {
     #[test]
     fn transform_place_scripts_to_bytecode() {
         let rbxl = place_bytes("Main", "-- SECRET_SOURCE_MARKER\nlocal x = 1\nreturn x\n");
-        // Bytecode off: bytes pass through untouched.
-        assert_eq!(transform_place_scripts(&rbxl, false).unwrap(), rbxl);
+        // Bytecode is mandatory: even the legacy `false` argument (kept
+        // for call-site compatibility) compiles scripts, never passes
+        // source through.
+        let out_false = transform_place_scripts(&rbxl, false).unwrap();
+        assert_ne!(out_false, rbxl);
+        assert!(!out_false
+            .windows("SECRET_SOURCE_MARKER".len())
+            .any(|w| w == b"SECRET_SOURCE_MARKER"));
 
         let out = transform_place_scripts(&rbxl, true).unwrap();
         assert_ne!(out, rbxl);
@@ -390,7 +497,7 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(
             project.join("7.rbxl"),
-            place_bytes("Main", "print('hi')"),
+            place_bytes("Main", "-- SECRET_SOURCE_MARKER\nprint('hi')"),
         )
         .unwrap();
         save_offline_project(&project, 7).unwrap();
@@ -471,11 +578,16 @@ mod tests {
         assert_eq!(payload.contents.len(), 1);
         assert_eq!(payload.contents[0].0, "textures/a.txt");
 
-        // embed_places off: places land in a places/ folder, payload empty.
+        // All three protections are mandatory: a profile with every
+        // opt-out set to false still embeds places (no places/ folder),
+        // compiles scripts to bytecode, and obfuscates the payload
+        // (here with no session key supplied, so export generates one).
         let out_places = dir.join("out-places");
         let report = export_standalone(&ExportRequest {
             profile: ExportProfile {
                 embed_places: false,
+                bytecode_scripts: false,
+                obfuscate: false,
                 ..profile
             },
             project_root: Some(project),
@@ -484,13 +596,30 @@ mod tests {
             output_dir: out_places.clone(),
             contents_dir: None,
             extra_asset_dirs: Vec::new(),
-            session_key: Some(PayloadKey::from_bytes([3u8; 32])),
+            session_key: None,
         })
         .unwrap();
+        assert!(
+            report.warnings.iter().any(|w| w.contains("mandatory")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(!out_places.join("places").exists());
         let payload = read_payload_from_exe(&report.exe_path).unwrap().unwrap();
-        assert!(payload.places.is_empty());
+        assert_eq!(payload.places.len(), 1);
         assert_eq!(payload.manifest.places.len(), 1);
-        assert!(out_places.join("places/7.rbxl").is_file());
+        let mp = &payload.manifest.profile;
+        assert!(mp.embed_places && mp.bytecode_scripts && mp.obfuscate);
+        assert!(!payload.places[0]
+            .1
+            .windows("SECRET_SOURCE_MARKER".len())
+            .any(|w| w == b"SECRET_SOURCE_MARKER"));
+        // The exe bytes carry neither the script source nor the game
+        // name in plain form (obfuscated frame, key in the slot).
+        let exe_bytes = std::fs::read(&report.exe_path).unwrap();
+        assert!(!exe_bytes
+            .windows("SECRET_SOURCE_MARKER".len())
+            .any(|w| w == b"SECRET_SOURCE_MARKER"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

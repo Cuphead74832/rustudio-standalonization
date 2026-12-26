@@ -1,0 +1,91 @@
+# Standalonization fork — modifications
+
+This is a modified version of rustudio (GPL-3.0-only; see LICENSE and
+CREDITS.md for original authorship/attribution), based on commit 560adf00.
+Modifications in this fork, for personal game preservation:
+
+- Removed Publish/Save to Roblox entry points and official Team Create UI.
+  Roblox account login/token remains for official asset delivery.
+- Asset Server setting (alternative asset-delivery prefix, id appended).
+- Offline Projects: multi-place `<PlaceId>.rbxl` folders, `assets/`
+  priority + HTTP-200-only auto-cache, Project Tree (replacing Rojo UI),
+  main-scene selection, auto-reload on creation.
+- Godot-style standalone export: profiles, one-time disclaimer, every
+  place embedded in the exe with scripts bytecode-compiled and payload
+  always obfuscated (no opt-out), contents +
+  `contents/gameasseting` offline assets, single-file option,
+  Linux/Windows Client+Server templates in `templates/`.
+- Standalone runtime: joinscript menu (Play / Play Offline / Connect /
+  Config), headless Server template, TeleportService between place files
+  (multi-instance replication default), local DataStore savefile beside
+  the exe (never bundled, created lazily on first write, read-only
+  tolerant), `IsStudio()` false, no internet fetching.
+- Local Team Create: host/join a session from the home page over TCP
+  (whole-place sync).
+
+Windows build fix (2026-12-25): Windows exes must be linked with
+clang + ld.lld and a static mingw runtime
+(`tools/standalone/build-windows.sh`). Linking with the default mingw
+gcc/GNU ld (binutils 2.41) produced exes that crashed with 0xC0000005 in
+`std::rt::lang_start_internal` (native TLS) before main. The shipped
+Windows studio/templates import no libstdc++/libgcc/libwinpthread DLLs.
+
+Standalones are for personal use/preservation and sharing with friends;
+they include the contents folder and must not be publicly distributed or
+monetized. See the in-app export disclaimer.
+
+Fix round (2026-12-26, the Windows test report):
+- Asset crawling force-unloads and re-requests every referenced asset on
+  offline-project creation, missing assets on project load, and all
+  assets before export (bypassing memory/disk/project caches); only
+  successful responses are cached into the project. Script numeric ids
+  (require/LoadAsset) and a StarterCharacter/HumanoidDescription pass
+  are included in enumeration. Project Tree has a Re-crawl button.
+- Standalone menu: no loading bar, no year, no creator checkmark.
+- Export Profiles window reformatted (bounded size, stacked options).
+- Ctrl+C copy works during playtest when Explorer/a Studio tool/the
+  Server view owns the keyboard; paste after Stop works.
+- Export profiles live in the offline project (export-profiles.json),
+  not the studio config. Standalones only export from an offline
+  project.
+- Single-file exports write literally one file; contents ship as the
+  whole Studio root (content/ + ExtraContent/ + PlatformContent/) and
+  the runtime resolves them from the bundle with no internet fetch.
+- Profile icon is embedded as the Windows exe icon resource and used
+  as menu/window icon on every platform.
+
+Edit round 2 (2026-12-26, the test report):
+- Memory-only standalones: no .standalone-cache and no exposed rbxl on
+  disk for single-file or folder exports. Places parse from memory;
+  single-file contents/assets serve from an in-memory VFS. Folder
+  exports keep contents/gameasseting on disk as before. Stale caches
+  from older builds are removed at startup.
+- Export crawl is incremental: asset ids already in the offline
+  project's assets/ are skipped (not re-requested); project creation
+  and the Re-crawl button still force every asset. Failures are never
+  cached.
+- Standalones never look up real Roblox user info: name/id/avatar/
+  thumbnail/userinfo requests answer from the established identity or
+  fail offline; no network identity lookup.
+- Leave returns to the main menu (host and client), with BindToClose
+  run gracefully; server quit likewise.
+- Windows Server exports get a real console (PE subsystem patched to
+  CUI at export, runtime console attach fallback); client stays GUI.
+- Client standalone can join a Server standalone (host instance routing
+  fixed); join key mismatches are logged/explained. Default port
+  53640 UDP.
+- Payload key is unique per studio start (fresh OS-random key each
+  session, CLI per invocation), patched into the exported exe as two
+  masked shares; the old constant key is gone and old constant-key
+  payload frames are rejected (re-export). Key material still ships in
+  the exe, so this is harder obfuscation, not impossibility.
+- Edit round 3: round-2 mouse/cursor changes reverted (previous mouse
+  behavior restored); anticheat motion-validation kicks removed (bad
+  packets dropped, peers never disconnected for motion); studio window
+  refocus rescans the Offline Project folder; embed/bytecode/obfuscate
+  are mandatory with no opt-out checkboxes (old profiles migrated,
+  legacy plain payload frames still load); server TeleportService
+  thread-overflow fixed (64 MiB stack server thread + PE stack reserve,
+  no double place parse); client teleport fully unloads previous place
+  (terrain/grass/sky/GUI/sounds); chat microphone button never created
+  (no voice backend: eligibility and default voice always off).

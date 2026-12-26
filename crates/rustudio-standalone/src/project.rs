@@ -86,11 +86,16 @@ pub fn scan_offline_project(root: &Path) -> Result<OfflineProject, String> {
     // `0123.rbxl` and `123.rbxl` are the same place; keep one.
     places.dedup_by(|a, b| a.place_id == b.place_id);
 
+    // The recorded main scene only counts while its file is still in
+    // the folder: if it was removed/renamed externally, fall back to
+    // the first remaining place (0 when none) instead of pointing at a
+    // missing file. The project file is not rewritten here, so putting
+    // the file back restores the recorded main scene on the next scan.
     let main_place_id = std::fs::read(root.join(OFFLINE_PROJECT_FILE))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<ProjectFile>(&bytes).ok())
         .map(|file| file.main_place_id)
-        .filter(|id| *id != 0)
+        .filter(|id| *id != 0 && places.iter().any(|place| place.place_id == *id))
         .or_else(|| places.first().map(|place| place.place_id))
         .unwrap_or(0);
     Ok(OfflineProject {

@@ -2885,6 +2885,13 @@ impl Game {
         // A play-testing teleport plays its destination instead of the edit
         // document, and its player arrives with the teleport's data.
         let teleport = self.teleport_to.take();
+        if teleport.is_some() {
+            // Offline/studio teleport: unload the old place's scene,
+            // terrain/grass, lighting/sky, GUIs and sounds before the
+            // destination session starts (play is None here, so the
+            // renderer reset runs too).
+            self.reset_place_caches_for_teleport();
+        }
         rustudio_engine::play_teleport::clear_request();
         rustudio_engine::play_teleport::set_in_flight(false);
         rustudio_engine::play_teleport::set_arrival(teleport.as_ref().map(|t| t.arrival.clone()));

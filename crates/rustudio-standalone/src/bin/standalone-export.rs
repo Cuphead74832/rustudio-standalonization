@@ -4,7 +4,11 @@
 //!   [--contents <dir>] [--game-name <name>] [--creator <name>]
 //!   [--game-id <n>] [--main-place-id <n>] [--platform windows|linux]
 //!   [--kind client|server] [--single-file] [--no-multiplayer] [--icon <png>]
-//!   [--no-embed] [--no-bytecode] [--no-obfuscate]
+//!
+//! Places are always embedded, scripts always compiled to bytecode and
+//! the payload always obfuscated. The old `--no-embed` / `--no-bytecode`
+//! / `--no-obfuscate` flags are accepted for script compatibility but
+//! ignored with a warning.
 
 use std::path::PathBuf;
 use rustudio_standalone::{
@@ -59,9 +63,16 @@ fn main() {
             "--single-file" => profile.single_file = true,
             "--icon" => profile.icon_path = Some(PathBuf::from(next(&args, &mut i))),
             "--no-multiplayer" => profile.allow_multiplayer = false,
-            "--no-embed" => profile.embed_places = false,
-            "--no-bytecode" => profile.bytecode_scripts = false,
-            "--no-obfuscate" => profile.obfuscate = false,
+            // Removed opt-outs: accepted so old scripts keep working,
+            // but ignored — embedding, bytecode and obfuscation are
+            // mandatory.
+            "--no-embed" | "--no-bytecode" | "--no-obfuscate" => {
+                eprintln!(
+                    "warning: {} is ignored; places are always embedded, scripts \
+                     always compiled to bytecode and the payload always obfuscated",
+                    args[i]
+                );
+            }
             other => eprintln!("unknown arg: {other}"),
         }
         i += 1;

@@ -38,8 +38,9 @@ impl Targets {
             }
         }
         if targets != self.0 {
+            // Over budget: predict a subset, never disconnect for it.
             if targets.len() > MAX_TARGETS {
-                return Err("Network prediction target budget exceeded".into());
+                targets = targets.into_iter().take(MAX_TARGETS).collect();
             }
             link.send(ToHost::Predict(targets.iter().copied().collect()), false)?;
             self.0 = targets;
@@ -48,11 +49,19 @@ impl Targets {
     }
 
     pub fn subscribe(&mut self, targets: Vec<Ref>, s: &PlaySession) -> Result<(), String> {
-        if !s.authority.server || targets.len() > MAX_TARGETS {
-            return Err("Invalid prediction subscription".into());
+        // Not a kickable offence: prediction is advisory only. In a
+        // client-owned session it is simply not used; over budget, keep
+        // a subset.
+        if !s.authority.server {
+            return Ok(());
         }
         self.0.clear();
-        self.0.extend(targets.into_iter().filter(|r| s.map.c2s.contains_key(r)));
+        self.0.extend(
+            targets
+                .into_iter()
+                .filter(|r| s.map.c2s.contains_key(r))
+                .take(MAX_TARGETS),
+        );
         Ok(())
     }
 

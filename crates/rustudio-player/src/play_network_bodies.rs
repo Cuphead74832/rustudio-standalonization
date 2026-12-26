@@ -748,8 +748,9 @@ impl Host {
             if state.extra_samples.len() != held.extra_bodies.len() {
                 continue;
             }
+            // Drop a non-finite/degenerate sample; never kick for it.
             if !sample.valid() || !state.extra_samples.iter().all(|es| es.sample.valid()) {
-                return Err("invalid guest body state".into());
+                continue;
             }
             if !state
                 .extra_samples

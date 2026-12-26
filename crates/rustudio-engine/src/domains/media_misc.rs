@@ -6,9 +6,15 @@
 //! - AudioSpeechToText: never hears a voice (VoiceDetected false, Text "").
 //! - AudioRecorder: Studio's RecordAsync / CanRecordAsync /
 //!   GetUnrecordableInstancesAsync raise "AudioRecorder is not enabled yet".
-//! - Voice: VoiceChatInternal answers as a client with no voice session
-//!   (GetVoiceChatAvailable -1, JoinByGroupId true, …); eligibility for
-//!   others raises Studio's error; GetChatGroupsAsync is disabled.
+//! - Voice: there is no voice backend, so nobody is voice-eligible and
+//!   default voice is off (IsVoiceEnabledForUserIdAsync false,
+//!   VoiceChatService.EnableDefaultVoice false): the CoreScripts chat /
+//!   top-bar UI therefore never creates its microphone button, in
+//!   standalone and in player/Studio play alike, with no layout hole
+//!   where it would have been. VoiceChatInternal answers as a client
+//!   with no voice session (GetVoiceChatAvailable -1, JoinByGroupId
+//!   true, …); eligibility for others raises Studio's error;
+//!   GetChatGroupsAsync is disabled.
 //! - Video: VideoPlayer / VideoFrame load the WebM (session download),
 //!   read its duration and frame size from the container, and keep time
 //!   (TimePosition, DidEnd / Ended, DidLoop) and their events. media_video
@@ -258,14 +264,18 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                         "VoiceChatService:IsVoiceEnabledForUserIdAsync() the player must be connected to the current server",
                     ));
                 }
-                return voice_enabled(lua, uid).map(|b| one(Value::Boolean(b))).map_err(rt_err);
+                return Ok(one(Value::Boolean(false)));
             }
             if me != Some(uid) {
                 return Err(rt_err(
                     "VoiceChatService:IsVoiceEnabledForUserIdAsync() cannot access eligibility info for other users",
                 ));
             }
-            voice_enabled(lua, uid).map(|b| one(Value::Boolean(b))).map_err(rt_err)
+            // No voice backend: not eligible, whatever the account's
+            // real Roblox voice setting says. This is the gate the
+            // CoreScripts chat/top-bar UI checks before creating its
+            // microphone button, so the button is never created.
+            Ok(one(Value::Boolean(false)))
         })(),
         ("VideoSampler", "GetSamplesAtTimesAsync") => samples(lua, this, args),
         ("VoiceChatService", "GetChatGroupsAsync") => Err(rt_err("VoiceChatService:GetChatGroupsAsync is disabled.")),
@@ -308,6 +318,9 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         ("VoiceChatInternal", "VoiceChatState") => {
             return Err(rt_err("VoiceChatInternal API security check failed"))
         }
+        // No voice backend: default voice is off even when the place
+        // enables it, so the CoreScripts never add a mic button.
+        ("VoiceChatService", "EnableDefaultVoice") => Some(Value::Boolean(false)),
         ("VideoPlayer" | "VideoFrame", "IsLoaded" | "IsPlaying" | "Playing" | "Resolution" | "TimeLength" | "TimePosition") => {
             if (class, key) == ("VideoPlayer", "Playing") || (class, key) == ("VideoFrame", "IsPlaying") {
                 return Ok(None);
@@ -372,57 +385,6 @@ fn content_of(lua: &Lua, r: Ref, class: &str) -> mlua::Result<String> {
     let d = w.d();
     let c = pstr(d, r, "VideoContent");
     Ok(if c.is_empty() && class == "VideoFrame" { pstr(d, r, "Video") } else { c })
-}
-
-/// The signed-in user's voice eligibility, as Studio asks for it: GET
-/// voice.roblox.com/v1/settings with the login session (read-only),
-/// `isVoiceEnabled` from the reply; cached per user for the session as
-/// Studio's VoiceChatService does ("returning cached value").
-fn voice_enabled(lua: &Lua, uid: i64) -> Result<bool, String> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (lua, uid);
-        return Err("HTTP 401 (Unauthorized)".into());
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-    static CACHE: std::sync::Mutex<Option<HashMap<i64, bool>>> = std::sync::Mutex::new(None);
-    if let Some(v) = CACHE.lock().ok().and_then(|c| c.as_ref()?.get(&uid).copied()) {
-        return Ok(v);
-    }
-    let reply = outside_budget(lua, || -> Result<(u16, String), String> {
-        if !rustudio_core::assets::wait_for_session(std::time::Duration::from_secs(20)) {
-            return Err("HTTP 401 (Unauthorized)".into());
-        }
-        let shared = rustudio_core::assets::session_client().ok_or("HTTP 401 (Unauthorized)")?;
-        let guard = shared.lock().map_err(|_| "account busy".to_string())?;
-        let c = guard.as_ref().ok_or("HTTP 401 (Unauthorized)")?;
-        c.session.get("https://voice.roblox.com/v1/settings").map_err(|e| e.to_string())
-    })?;
-    let (status, body) = reply;
-    if status != 200 {
-        let reason = match status {
-            400 => "Bad Request",
-            401 => "Unauthorized",
-            403 => "Forbidden",
-            404 => "Not Found",
-            429 => "Too Many Requests",
-            500 => "Internal Server Error",
-            503 => "Service Unavailable",
-            _ => "Error",
-        };
-        return Err(format!("HTTP {status} ({reason})"));
-    }
-    let v: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|_| "VoiceChatExtension:IsVoiceEnabledForUserIdAsync() voice settings returned invalid response.".to_string())?;
-    let on = v["isVoiceEnabled"]
-        .as_bool()
-        .ok_or("VoiceChatExtension:IsVoiceEnabledForUserIdAsync() voice settings returned invalid response.")?;
-    if let Ok(mut c) = CACHE.lock() {
-        c.get_or_insert_with(HashMap::new).insert(uid, on);
-    }
-    Ok(on)
-    }
 }
 
 /// The video, demuxed (session download through the asset cache).
@@ -965,5 +927,59 @@ mod tests {
         let rms = (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt();
         assert!((0.08..0.10).contains(&rms), "{rms}");
     }
-}
 
+    #[test]
+    fn no_voice_backend_means_no_mic_button_gate() {
+        // The CoreScripts chat/top-bar UI creates its microphone button
+        // only for a voice-eligible user in a voice-enabled experience.
+        // With no voice backend both answers are false, even when the
+        // place turns EnableDefaultVoice on.
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let root = doc.dom.root_ref();
+        let players = doc.find_child(root, "Players").unwrap();
+        let me = doc.dom.insert(
+            players,
+            rbx_dom_weak::InstanceBuilder::new("Player")
+                .with_name("Me")
+                .with_property("UserId", 5i64),
+        );
+        doc.dom
+            .get_by_ref_mut(players)
+            .unwrap()
+            .properties
+            .insert(ustr("LocalPlayer"), Variant::Ref(me));
+        doc.dom.insert(
+            root,
+            rbx_dom_weak::InstanceBuilder::new("VoiceChatService")
+                .with_name("VoiceChatService")
+                .with_property("EnableDefaultVoice", true),
+        );
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(doc, RunMode::Play);
+        w.side = Side::Client;
+        w.has_peer = true;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                local vcs = game:GetService("VoiceChatService")
+                -- EnableDefaultVoice needs PluginOrOpenCloud to read from
+                -- Luau; its forced-false prop_get arm is covered by the
+                -- eligibility gate below, which CoreScripts also check.
+                task.spawn(function()
+                    _G.voice_eligible = vcs:IsVoiceEnabledForUserIdAsync(5)
+                end)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        for _ in 0..10 {
+            rt.step_tasks(1.0 / 60.0);
+            rt.dispatch();
+        }
+        let eligible: Option<bool> = rt.lua.globals().get("voice_eligible").unwrap();
+        assert_eq!(eligible, Some(false), "eligible");
+    }
+}

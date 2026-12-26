@@ -171,6 +171,14 @@ mod imp {
         Some(config_identity(&rt))
     }
 
+    /// Whether the payload carries this place, without parsing it
+    /// (teleport routing used to fully parse the destination just to
+    /// check, then parse it again to start the instance — deep,
+    /// nested work on the ticking thread).
+    pub fn place_exists(place_id: u64) -> bool {
+        runtime().is_some_and(|rt| rt.places.iter().any(|(id, _, _)| *id == place_id))
+    }
+
     pub fn place_document(place_id: u64) -> Option<Document> {
         let rt = runtime()?;
         let (_, name, bytes) = rt.places.iter().find(|(id, _, _)| *id == place_id)?;
@@ -496,6 +504,37 @@ mod imp {
         Ok(Some(StandaloneApp::new(rt)))
     }
 
+    /// Server-template entry: detect + run on a large-stack thread.
+    /// The Windows main thread's default 1 MiB stack overflowed when a
+    /// TeleportService attempt nested a second place load + session
+    /// start inside the server tick ("thread overflow" crash); Play
+    /// normally gets an 8 MiB worker thread (play_worker.rs), a
+    /// standalone server ticked on main. The app is constructed on
+    /// the thread that runs it because Game is !Send.
+    pub fn run_server_on_large_stack(payload_file: Option<PathBuf>, cli_port: Option<u16>) -> i32 {
+        let spawned = std::thread::Builder::new()
+            .name("standalone-server".into())
+            .stack_size(INSTANCE_STACK)
+            .spawn(move || match detect(payload_file, cli_port) {
+                Ok(Some(mut app)) => app.run_server(),
+                Ok(None) => {
+                    eprintln!("Standalone server: no payload found");
+                    1
+                }
+                Err(e) => {
+                    eprintln!("Standalone server: {e}");
+                    1
+                }
+            });
+        match spawned {
+            Ok(handle) => handle.join().unwrap_or(1),
+            Err(e) => {
+                eprintln!("Standalone server: could not start server thread: {e}");
+                1
+            }
+        }
+    }
+
     fn save_config(rt: &Runtime) {
         let cfg = rt.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Ok(text) = serde_json::to_string_pretty(&cfg) {
@@ -539,6 +578,14 @@ mod imp {
         Some((rt.game_id, place_id))
     }
 
+    /// Stack for instance creation / the server loop. Play normally
+    /// runs on an 8 MiB worker thread (play_worker.rs), but a
+    /// standalone ticks on the main thread — 1 MiB by default on
+    /// Windows — and a teleport nests a whole second place load +
+    /// session start inside that tick, which overflowed the server
+    /// thread ("thread overflow" on every TeleportService attempt).
+    const INSTANCE_STACK: usize = 64 * 1024 * 1024;
+
     fn new_instance_game(rt: &Runtime, place_id: u64, host: &mut dyn GameHost, solo: bool) -> Option<Game> {
         let doc = place_document(place_id)?;
         let mut game = Game::new(None);
@@ -573,6 +620,12 @@ mod imp {
         to.keep_game_settings = from.keep_game_settings;
         to.fixed_dt = from.fixed_dt;
         to.frame_no = from.frame_no;
+        // The transferred scene/renderer/GUI caches are the source
+        // place's; the destination session is already running, so
+        // force the full unload (terrain/grass/sky/GUIs/sounds)
+        // instead of letting old-place decoration leak through.
+        // The asset store above stays warm.
+        to.reset_place_caches_for_teleport();
     }
 
     impl HostManager {
@@ -982,7 +1035,7 @@ mod imp {
             let Some(src_idx) = self.instance(src_id) else { return };
             let src_place = self.instances[src_idx].place_id;
             let src_solo = self.instances[src_idx].solo_local;
-            if place_document(req.place_id).is_none() {
+            if !place_exists(req.place_id) {
                 self.fail_teleport(
                     rendered,
                     src_id,
@@ -1249,13 +1302,6 @@ mod imp {
 
         pub fn is_server_template(&self) -> bool {
             self.rt.template == TemplateKind::Server
-        }
-
-        /// In a game session (or joining/leaving one), as opposed to
-        /// the main menu / Connect / Config screens. The shell keeps
-        /// the OS cursor hidden while this is true (player_app.rs).
-        pub fn in_game(&self) -> bool {
-            self.screen == Screen::InGame
         }
 
         pub fn window_title(&self) -> String {

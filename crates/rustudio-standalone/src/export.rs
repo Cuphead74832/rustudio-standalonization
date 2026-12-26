@@ -32,8 +32,9 @@ pub struct ExportRequest {
     pub extra_asset_dirs: Vec<PathBuf>,
     /// The export session's payload key: the studio generates one fresh
     /// random key per studio start and passes it for every export in
-    /// that session; the CLI generates one per invocation. `None` with
-    /// obfuscation on generates a fresh key for this export alone.
+    /// that session; the CLI generates one per invocation. Obfuscation
+    /// is mandatory, so `None` generates a fresh key for this export
+    /// alone rather than exporting unobfuscated.
     pub session_key: Option<PayloadKey>,
 }
 
@@ -166,22 +167,33 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// Runs one export and reports what landed where. See [`ExportRequest`]
 /// for the inputs; the layout written is:
 ///
-/// - `<output>/<game name>[.exe]`: the template with the payload appended
-///   (places embedded unless `profile.embed_places` is false; assets and
-///   contents embedded only when `profile.single_file`).
+/// - `<output>/<game name>[.exe]`: the template with the payload appended.
+///   Places are always embedded in the payload (bytecode-compiled
+///   scripts, obfuscated frame; no opt-outs and no exposed `places/`
+///   folder, and embedded places are never written to disk at runtime);
+///   assets and contents are embedded only when `profile.single_file`.
 /// - `<output>/contents/...` plus `<output>/contents/gameasseting/<asset>`
 ///   in a folder export; nothing in single-file mode.
-/// - `<output>/places/<PlaceId>.rbxl` when places are not embedded.
-///   That is exposed `.rbxl` on disk by explicit opt-out
-///   (`embed_places` off): the runtime reads them from `places/` beside
-///   the exe. Embedded places are never written to disk at runtime.
 /// - `<output>/export-manifest.json`: the manifest, for inspection
 ///   (folder exports only; single-file writes just the exe).
 ///
+/// A profile carrying `embed_places`/`bytecode_scripts`/`obfuscate` as
+/// `false` (old `export-profiles.json`, old CLI flags) is ignored: the
+/// export proceeds with all three on and reports a warning.
+///
 /// DataStore savefiles are never copied or packed, in any mode.
 pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
-    let profile = &req.profile;
+    let mut enforced_profile = req.profile.clone();
+    let protection_overridden = enforced_profile.enforce_mandatory_protection();
+    let profile = &enforced_profile;
     let mut warnings = Vec::new();
+    if protection_overridden {
+        warnings.push(
+            "embed_places/bytecode_scripts/obfuscate are mandatory and cannot be \
+             turned off; the false value(s) in the profile were ignored"
+                .to_string(),
+        );
+    }
     if !req.template_path.is_file() {
         return Err(format!(
             "template executable {} does not exist",
@@ -245,7 +257,9 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
     for (entry, path) in &place_files {
         let bytes =
             std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-        let bytes = transform_place_scripts(&bytes, profile.bytecode_scripts).map_err(|e| {
+        // Bytecode is mandatory; transform_place_scripts ignores a
+        // false argument anyway, pass the enforced value for clarity.
+        let bytes = transform_place_scripts(&bytes, true).map_err(|e| {
             format!("place {} ({}): {e}", entry.place_id, path.display())
         })?;
         places.push((entry.clone(), bytes));
@@ -331,21 +345,10 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
     std::fs::create_dir_all(&req.output_dir)
         .map_err(|e| format!("creating {}: {e}", req.output_dir.display()))?;
 
-    let payload_places = if profile.embed_places {
-        places.clone()
-    } else {
-        if profile.single_file {
-            warnings.push(
-                "single_file is on but embed_places is off: places are written to a places/ \
-                 folder beside the exe, so the export is not literally one file"
-                    .to_string(),
-            );
-        }
-        for (entry, bytes) in &places {
-            write_file(&req.output_dir.join("places").join(&entry.file_name), bytes)?;
-        }
-        Vec::new()
-    };
+    // Places are always embedded in the payload; there is no exposed
+    // places/ folder opt-out anymore (old exports with one still load
+    // at runtime, see payload docs).
+    let payload_places = places.clone();
 
     let (payload_assets, payload_contents) = if profile.single_file {
         (
@@ -391,11 +394,13 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
         }
     }
     let template_for_payload = icon_template.as_deref().unwrap_or(&req.template_path);
-    let session_key = match (&req.session_key, profile.obfuscate) {
-        (Some(key), _) => Some(key.clone()),
-        (None, true) => Some(PayloadKey::generate()),
-        (None, false) => None,
-    };
+    // Obfuscation is mandatory: use the caller's per-studio-start key,
+    // or generate a fresh one for this export alone.
+    let session_key = Some(
+        req.session_key
+            .clone()
+            .unwrap_or_else(PayloadKey::generate),
+    );
     let append_result =
         append_payload_to_exe(template_for_payload, &exe_path, &payload, session_key.as_ref());
     if let Some(path) = &icon_template {

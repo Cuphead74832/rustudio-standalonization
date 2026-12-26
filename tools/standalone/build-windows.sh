@@ -23,7 +23,11 @@ for cand in /usr/lib/gcc/x86_64-w64-mingw32/13-win32/libstdc++.a \
 done
 [ -f "$STATICLIBS/libstdc++.a" ] || { echo "static libstdc++.a not found" >&2; exit 1; }
 
-export RUSTFLAGS="-C linker=clang -C link-arg=--target=x86_64-pc-windows-gnu -C link-arg=-fuse-ld=lld -C link-arg=-static-libgcc -C link-arg=-L$STATICLIBS"
+# --stack: reserve a 64 MiB main-thread stack. The PE default is 1 MiB;
+# standalone Play ticks on the main thread (unlike Studio's 8 MiB play
+# worker) and a TeleportService instance load nested in that tick
+# overflowed it ("thread overflow" crash on the server template).
+export RUSTFLAGS="-C linker=clang -C link-arg=--target=x86_64-pc-windows-gnu -C link-arg=-fuse-ld=lld -C link-arg=-static-libgcc -C link-arg=-L$STATICLIBS -C link-arg=-Wl,--stack,67108864"
 cargo build --release --target x86_64-pc-windows-gnu -p rustudio -p rustudio-player "$@"
 
 # Fail loudly if a mingw runtime DLL sneaks back into the imports.

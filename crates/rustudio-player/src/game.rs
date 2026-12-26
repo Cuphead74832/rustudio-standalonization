@@ -1104,8 +1104,26 @@ impl Game {
     /// skinning slots, and geometry/collision/audio caches) when switching to
     /// another place, then returns freed heap pages to the OS.
     pub fn reset_place_caches(&mut self) {
+        self.reset_place_caches_inner(false);
+    }
+
+    /// Full unload for a teleport seat change: like
+    /// [`Self::reset_place_caches`] but the renderer is reset even
+    /// though the destination session is already running (host
+    /// MultiInstance move: the renderer was just transferred from the
+    /// source place's Game, so its terrain/grass/sky/GUI GPU state is
+    /// the old place's), and GUI layout/image caches and sounds from
+    /// the old place go too. Everything rebuilds from the new
+    /// document on the next frames.
+    pub fn reset_place_caches_for_teleport(&mut self) {
+        self.stop_all_sounds();
+        self.gui = Default::default();
+        self.reset_place_caches_inner(true);
+    }
+
+    fn reset_place_caches_inner(&mut self, force_renderer: bool) {
         rustudio_render::render_thread::wait();
-        if self.play.is_none() {
+        if force_renderer || self.play.is_none() {
             if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
                 renderer.reset_for_new_place(rs);
             }

@@ -1923,8 +1923,10 @@ impl Peer {
                     if s.authority.server {
                         continue;
                     }
+                    // No anticheat kicks: a bad motion/state packet is
+                    // dropped, never a disconnect (round 3).
                     if !valid_tracks(&tracks) {
-                        return Err("invalid animation slot update".into());
+                        continue;
                     }
                     w.play_peer.as_mut().ok_or("missing peer")?.tracks = Some((animator, tracks));
                 }
@@ -1966,7 +1968,9 @@ impl Peer {
                             }
                             Motion::Linear(v) if v.is_finite() => s.physics.set_velocity(part, v),
                             Motion::Angular(v, add) if v.is_finite() => s.physics.set_spin(part, v, add),
-                            _ => return Err("invalid body motion".into()),
+                            // Non-finite / degenerate motion: drop this
+                            // command only; never kick the peer for it.
+                            _ => {}
                         }
                     }
                 }
@@ -1976,7 +1980,7 @@ impl Peer {
                     }
                     let dir = Vec3::from_array(dir);
                     if !dir.is_finite() {
-                        return Err("invalid movement".into());
+                        continue;
                     }
                     w.play_peer.as_mut().ok_or("missing peer")?.direction = dir.clamp_length_max(1.0);
                     s.game.jump |= jump;
@@ -2002,10 +2006,11 @@ impl Peer {
                     }
                     if let Some(hum) = &ctrl.state.humanoid {
                         let dir = Vec3::from_array(hum.move_direction);
-                        if !dir.is_finite() {
-                            return Err("invalid character move direction".into());
-                        }
-                        peer.direction = dir.clamp_length_max(1.0);
+                        peer.direction = if dir.is_finite() {
+                            dir.clamp_length_max(1.0)
+                        } else {
+                            Vec3::ZERO
+                        };
                     } else {
                         peer.direction = Vec3::ZERO;
                     }
@@ -2130,7 +2135,7 @@ impl Peer {
                             && (xf.rot.transpose() * xf.rot).abs_diff_eq(glam::Mat3::IDENTITY, 0.01)
                     };
                     if !valid_xf(&pose.root_pose) || !lv.is_finite() || !av.is_finite() {
-                        return Err("invalid character pose".into());
+                        continue;
                     }
                     let Some(&server_model) = s.map.c2s.get(&pose.character) else {
                         continue;
@@ -2247,7 +2252,7 @@ impl Peer {
                 ToHost::Stream(id, pos) => {
                     let position = Vec3::from_array(pos);
                     if !position.is_finite() || self.streams.len() >= streams::WINDOW {
-                        return Err("invalid stream request".into());
+                        continue;
                     }
                     let complete = Arc::new(AtomicBool::new(false));
                     self.streams.push((id, complete.clone()));
@@ -2528,6 +2533,11 @@ impl Guest {
                 if game.play.is_some() {
                     game.stop_play_now(host);
                 }
+                // Full unload of the old place before the destination
+                // snapshot joins: scene, terrain/grass, lighting/sky,
+                // GUIs, sounds (stale grass from the previous rbxl
+                // survived a teleport without this).
+                game.reset_place_caches_for_teleport();
                 self.reset_for_rejoin();
             }
             self.teleport_notice = Some(tp);

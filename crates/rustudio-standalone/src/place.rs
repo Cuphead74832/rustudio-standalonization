@@ -14,8 +14,9 @@ use rbx_dom_weak::ustr;
 /// is silently left as source. Scripts whose `Source` is already a
 /// `BinaryString` are left alone.
 ///
-/// With `bytecode == false` the input is returned unchanged, byte for
-/// byte (no parse/re-serialize round trip).
+/// Bytecode compilation is mandatory for exported places: the legacy
+/// `bytecode` argument is kept for call-site compatibility and ignored,
+/// so `false` no longer passes script source through.
 ///
 /// Loader note: binary serialization writes a `BinaryString` `Source` as
 /// a plain string chunk, and a stock `rbx_binary` deserialize with the
@@ -23,10 +24,9 @@ use rbx_dom_weak::ustr;
 /// which would corrupt the bytecode. Whoever loads an exported place
 /// must preserve the raw bytes (deserialize without the reflection
 /// database, or special-case `Source`) and hand the bytecode to Luau.
-pub fn transform_place_scripts(rbxl: &[u8], bytecode: bool) -> Result<Vec<u8>, String> {
-    if !bytecode {
-        return Ok(rbxl.to_vec());
-    }
+pub fn transform_place_scripts(rbxl: &[u8], _bytecode: bool) -> Result<Vec<u8>, String> {
+    // `_bytecode` is ignored on purpose: bytecode is mandatory (see
+    // module/function docs), there is no source pass-through opt-out.
     let mut dom = rbx_binary::from_reader(std::io::Cursor::new(rbxl))
         .map_err(|e| format!("could not parse place: {e}"))?;
 

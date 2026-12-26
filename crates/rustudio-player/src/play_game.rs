@@ -4716,7 +4716,7 @@ impl Game {
         }
     }
 
-    pub(super) fn stop_all_sounds(&mut self) {
+    pub(crate) fn stop_all_sounds(&mut self) {
         if let Some(s) = self.play.as_mut() {
             if let Some(a) = s.game.audio.as_mut() {
                 a.stop_all();
@@ -5421,11 +5421,7 @@ impl Game {
             s.game.input.slots.extend(slots);
             s.game.input.slot_moves.extend(slot_moves);
             s.game.input.drop_tool |= drop_tool;
-            // A custom MouseIcon is drawn by the engine with the OS
-            // cursor hidden; setting PointingHand here (after that draw
-            // set CursorIcon::None) brought the real cursor back beside
-            // the in-game one on every clickable hover.
-            if s.game.clickable && !menu && !over_gui && !studio && s.cursor_image.is_none() {
+            if s.game.clickable && !menu && !over_gui && !studio {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }

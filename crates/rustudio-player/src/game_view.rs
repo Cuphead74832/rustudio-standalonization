@@ -8427,9 +8427,7 @@ impl Game {
                         }
                     }
                 }
-                // (custom MouseIcon drawn by the engine: keep the OS
-                // cursor hidden, see play_game.rs)
-                if win.clickable && !over_gui && !lock_center_held && !studio && win.cursor_image.is_none() {
+                if win.clickable && !over_gui && !lock_center_held && !studio {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
             } else {

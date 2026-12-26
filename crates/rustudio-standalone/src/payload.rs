@@ -6,12 +6,18 @@
 //! The body is the serialized [`Payload`] (manifest JSON plus length-
 //! prefixed place/asset/content entries), zlib-compressed with flate2.
 //!
-//! When `profile.obfuscate` is set, the compressed body is XORed with a
-//! blake3 keystream (keyed hash of nonce and block counter) and the tag
-//! is a keyed blake3 MAC over nonce and ciphertext; otherwise the tag is
-//! a plain blake3 hash of the body. Either way the tag is verified before
-//! decompression, so a truncated or tampered payload is an error, never
-//! silently half-loaded.
+//! Obfuscation is mandatory for every new export (there is no opt-out):
+//! the compressed body is XORed with a blake3 keystream (keyed hash of
+//! nonce and block counter) and the tag is a keyed blake3 MAC over nonce
+//! and ciphertext. Packing without a session key is an error, never a
+//! plain frame, and a stored `profile.obfuscate = false` is ignored.
+//!
+//! Legacy plain frames (written by old exports that used the removed
+//! opt-out, tag = plain blake3 hash of the body) still load at runtime
+//! for compatibility, so already-exported unobfuscated games keep
+//! running; only new exports are forced to be obfuscated. Either way
+//! the tag is verified before decompression, so a truncated or tampered
+//! payload is an error, never silently half-loaded.
 //!
 //! The obfuscation key is per export session, never a constant: the
 //! studio generates one fresh random key per studio start (the CLI once
@@ -280,7 +286,7 @@ pub(crate) fn patch_key_slot(exe: &mut [u8], key: &PayloadKey) -> Result<(), Str
         ([], [only]) => *only,
         ([], []) => {
             return Err(
-                "template executable has no payload key slot (built before per-session                  keys); rebuild the template or export without obfuscation"
+                "template executable has no payload key slot (built before per-session                  keys); rebuild the template (obfuscation is mandatory, there is no                  unobfuscated export)"
                     .to_string(),
             )
         }
@@ -474,16 +480,19 @@ fn deserialize_inner(bytes: &[u8]) -> Result<Payload, String> {
 
 // ------------------------------------------------------------------- framing
 
-/// Serializes, compresses and (when the profile asks) obfuscates a
-/// payload into the frame that is appended to a template exe.
-/// Obfuscation requires the session `key`; the frame alone cannot be
-/// opened without the key slot patched into the exe it is appended to
-/// (see [`append_payload_to_exe`]).
+/// Serializes, compresses and obfuscates a payload into the frame that
+/// is appended to a template exe. Obfuscation is mandatory: `key` is
+/// required and a profile claiming `obfuscate = false` is ignored (the
+/// manifest written into the frame records the protections as on). The
+/// frame alone cannot be opened without the key slot patched into the
+/// exe it is appended to (see [`append_payload_to_exe`]).
 pub fn pack_payload(payload: &Payload, key: Option<&PayloadKey>) -> Result<Vec<u8>, String> {
-    let obfuscated = payload.manifest.profile.obfuscate;
-    if obfuscated && key.is_none() {
-        return Err("obfuscated payload needs a session key".to_string());
-    }
+    let key = key.ok_or_else(|| {
+        "payload obfuscation is mandatory and needs a session key".to_string()
+    })?;
+    let mut payload = payload.clone();
+    payload.manifest.profile.enforce_mandatory_protection();
+    let payload = &payload;
     let inner = serialize_inner(payload)?;
     let mut encoder =
         flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
@@ -495,17 +504,10 @@ pub fn pack_payload(payload: &Payload, key: Option<&PayloadKey>) -> Result<Vec<u
         .map_err(|e| format!("compressing payload: {e}"))?;
 
     let mut nonce = [0u8; 16];
-    let (flags, tag) = if obfuscated {
-        random_bytes(&mut nonce);
-        let key = key.expect("checked above");
-        keystream_xor(&mut body, &nonce, key);
-        (
-            FLAG_OBFUSCATED | FLAG_SESSION_KEY,
-            tag_for(Some(key), &nonce, &body),
-        )
-    } else {
-        (0, tag_for(None, &nonce, &body))
-    };
+    random_bytes(&mut nonce);
+    keystream_xor(&mut body, &nonce, key);
+    let flags = FLAG_OBFUSCATED | FLAG_SESSION_KEY;
+    let tag = tag_for(Some(key), &nonce, &body);
 
     let frame_len = HEADER_LEN + body.len() + FOOTER_LEN;
     let mut frame = Vec::with_capacity(frame_len);
@@ -579,6 +581,9 @@ fn unpack_frame(frame: &[u8], keys: &[PayloadKey]) -> Result<Payload, String> {
         keystream_xor(&mut body, &nonce, key);
         body
     } else {
+        // Legacy plain frame from an old export that used the removed
+        // unobfuscated opt-out. Still loaded for compatibility (the
+        // game keeps running); pack_payload never writes one anymore.
         if tag_for(None, &nonce, body).as_slice() != tag {
             return Err("payload integrity check failed (corrupt or tampered)".to_string());
         }
@@ -598,8 +603,9 @@ fn unpack_frame(frame: &[u8], keys: &[PayloadKey]) -> Result<Payload, String> {
 
 /// Inverse of [`pack_payload`]. Accepts a whole exe with the frame
 /// appended (the session key is recovered from the key slot patched
-/// into the exe bytes) or a bare plain frame. A bare obfuscated frame
-/// has no key slot and cannot be opened.
+/// into the exe bytes) or a bare legacy plain frame from an old
+/// unobfuscated export (still loaded for compatibility). A bare
+/// obfuscated frame has no key slot and cannot be opened.
 pub fn unpack_payload(bytes: &[u8]) -> Result<Payload, String> {
     let start = frame_start(bytes).ok_or_else(|| "no standalone payload found".to_string())?;
     let keys = slot_key_candidates(&bytes[..start]);
@@ -608,11 +614,11 @@ pub fn unpack_payload(bytes: &[u8]) -> Result<Payload, String> {
 
 /// Copies the template executable to `out` with the payload appended. A
 /// payload already appended to the template is stripped first, so
-/// re-exporting over a previous standalone replaces it. When the
-/// profile obfuscates, the session `key` is patched (split and masked)
-/// into the template copy's key slot; a template without a slot is an
-/// error. The template's file permissions (the executable bit) carry
-/// over on Unix.
+/// re-exporting over a previous standalone replaces it. Obfuscation is
+/// mandatory, so the session `key` is required and is patched (split
+/// and masked) into the template copy's key slot; a template without a
+/// slot is an error. The template's file permissions (the executable
+/// bit) carry over on Unix.
 pub fn append_payload_to_exe(
     template: &Path,
     out: &Path,
@@ -624,11 +630,11 @@ pub fn append_payload_to_exe(
     if let Some(start) = frame_start(&exe) {
         exe.truncate(start);
     }
-    if payload.manifest.profile.obfuscate {
-        let key = key.ok_or_else(|| "obfuscated payload needs a session key".to_string())?;
-        patch_key_slot(&mut exe, key)?;
-    }
-    exe.extend_from_slice(&pack_payload(payload, key)?);
+    let key = key.ok_or_else(|| {
+        "payload obfuscation is mandatory and needs a session key".to_string()
+    })?;
+    patch_key_slot(&mut exe, key)?;
+    exe.extend_from_slice(&pack_payload(payload, Some(key))?);
     if let Some(parent) = out.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -726,4 +732,72 @@ pub fn read_payload_from_current_exe() -> Result<Option<Payload>, String> {
     }
     let keys: Vec<PayloadKey> = own_slot_key().into_iter().collect();
     unpack_frame(&frame, &keys).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ExportProfile, PlaceEntry};
+
+    /// Hand-builds a legacy plain (unobfuscated) frame exactly as an old
+    /// export with the removed opt-out wrote it, to pin the runtime
+    /// compatibility decision: old plain frames still load, new packing
+    /// never produces one.
+    fn legacy_plain_frame(payload: &Payload) -> Vec<u8> {
+        let inner = serialize_inner(payload).unwrap();
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(&inner).unwrap();
+        let body = encoder.finish().unwrap();
+        let nonce = [0u8; 16];
+        let tag = tag_for(None, &nonce, &body);
+        let frame_len = HEADER_LEN + body.len() + FOOTER_LEN;
+        let mut frame = Vec::with_capacity(frame_len);
+        frame.extend_from_slice(MAGIC);
+        frame.push(0); // no FLAG_OBFUSCATED: the old opt-out
+        frame.extend_from_slice(&nonce);
+        frame.extend_from_slice(&tag);
+        frame.extend_from_slice(&(body.len() as u64).to_le_bytes());
+        frame.extend_from_slice(&body);
+        frame.extend_from_slice(&(frame_len as u64).to_le_bytes());
+        frame.extend_from_slice(MAGIC);
+        frame
+    }
+
+    #[test]
+    fn legacy_plain_frame_still_loads() {
+        let entry = PlaceEntry {
+            place_id: 7,
+            file_name: "7.rbxl".to_string(),
+        };
+        let mut profile = ExportProfile::default();
+        profile.embed_places = false;
+        profile.bytecode_scripts = false;
+        profile.obfuscate = false;
+        let payload = Payload {
+            manifest: StandaloneManifest {
+                version: 1,
+                profile,
+                places: vec![entry.clone()],
+                main_place_id: 7,
+            },
+            places: vec![(entry, b"old rbxl".to_vec())],
+            assets: Vec::new(),
+            contents: Vec::new(),
+            icon: None,
+        };
+        let frame = legacy_plain_frame(&payload);
+        let loaded = unpack_payload(&frame).unwrap();
+        assert_eq!(loaded.places.len(), 1);
+        assert_eq!(loaded.manifest.main_place_id, 7);
+        // The manifest's stored opt-outs are forced on in memory; the
+        // runtime does not key old places/ loading off them.
+        let p = &loaded.manifest.profile;
+        assert!(p.embed_places && p.bytecode_scripts && p.obfuscate);
+        // A tampered legacy frame is still rejected.
+        let mut tampered = frame.clone();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 0xff;
+        assert!(unpack_payload(&tampered).is_err());
+    }
 }

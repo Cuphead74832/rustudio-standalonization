@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use rustudio_standalone::{
     export_standalone, is_offline_project, load_asset_server_config, reset_asset_server_config,
@@ -84,6 +84,11 @@ pub struct ProfileDraft {
     pub template: String,
     pub allow_multiplayer: bool,
     pub single_file: bool,
+    /// Mandatory protections, always `true`, with no checkboxes in the
+    /// Export Profiles window. Kept in the persisted draft so an old
+    /// `export-profiles.json` still loads; a stored `false` is forced
+    /// back to `true` on load and the file is migrated (rewritten) —
+    /// see `enforce_mandatory_protection`.
     pub embed_places: bool,
     pub bytecode_scripts: bool,
     pub obfuscate: bool,
@@ -124,6 +129,17 @@ impl Default for ProfileDraft {
 }
 
 impl ProfileDraft {
+    /// Forces the mandatory protections on. Returns `true` when a
+    /// stored `false` (old `export-profiles.json`) had to be overridden,
+    /// so the caller can rewrite/migrate the file.
+    fn enforce_mandatory_protection(&mut self) -> bool {
+        let overridden = !(self.embed_places && self.bytecode_scripts && self.obfuscate);
+        self.embed_places = true;
+        self.bytecode_scripts = true;
+        self.obfuscate = true;
+        overridden
+    }
+
     fn id(s: &str) -> u64 {
         s.trim().parse().unwrap_or(0)
     }
@@ -152,9 +168,11 @@ impl ProfileDraft {
             },
             allow_multiplayer: self.allow_multiplayer,
             single_file: self.single_file,
-            embed_places: self.embed_places,
-            bytecode_scripts: self.bytecode_scripts,
-            obfuscate: self.obfuscate,
+            // Mandatory, no opt-outs (the draft fields are forced true
+            // on load; hardcode here too so export can never see false).
+            embed_places: true,
+            bytecode_scripts: true,
+            obfuscate: true,
             allow_config_identity: self.allow_config_identity,
             teleport_mode: match self.teleport_mode.as_str() {
                 "HostTeleportsAll" => TeleportMode::HostTeleportsAll,
@@ -220,6 +238,60 @@ struct TeamSession {
     hosting: bool,
 }
 
+/// On-disk fingerprint of the open offline project at the last scan,
+/// for the window-refocus rescan: place files (id, name, size, mtime),
+/// top-level `assets/` entries (name, size, mtime; the project asset
+/// store is flat), the `export-profiles.json` content hash, and the
+/// main scene. Compared against a fresh scan when the studio window
+/// regains focus so places/assets/profiles added, removed or changed
+/// externally show up without a restart.
+#[derive(Clone, PartialEq)]
+struct ProjectSnapshot {
+    root: PathBuf,
+    places: Vec<(u64, String, u64, Option<SystemTime>)>,
+    assets: Vec<(String, u64, Option<SystemTime>)>,
+    profiles_hash: Option<u64>,
+    main_place_id: u64,
+}
+
+fn file_stamp(path: &Path) -> (u64, Option<SystemTime>) {
+    match std::fs::metadata(path) {
+        Ok(m) => (m.len(), m.modified().ok()),
+        Err(_) => (0, None),
+    }
+}
+
+fn snapshot_project(proj: &OfflineProject) -> ProjectSnapshot {
+    let places = proj
+        .places
+        .iter()
+        .map(|entry| {
+            let (len, mtime) = file_stamp(&proj.root.join(&entry.file_name));
+            (entry.place_id, entry.file_name.clone(), len, mtime)
+        })
+        .collect();
+    let mut assets: Vec<(String, u64, Option<SystemTime>)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(proj.root.join("assets")) {
+        for entry in entries.flatten() {
+            if entry.path().is_file() {
+                let (len, mtime) = file_stamp(&entry.path());
+                assets.push((entry.file_name().to_string_lossy().into_owned(), len, mtime));
+            }
+        }
+    }
+    assets.sort();
+    let profiles_hash = std::fs::read(project_profiles_file(&proj.root))
+        .ok()
+        .map(|bytes| hash_bytes(&bytes));
+    ProjectSnapshot {
+        root: proj.root.clone(),
+        places,
+        assets,
+        profiles_hash,
+        main_place_id: proj.main_place_id,
+    }
+}
+
 pub struct StandaloneUi {
     // Asset Server popup
     pub asset_open: bool,
@@ -241,6 +313,12 @@ pub struct StandaloneUi {
     // Offline project of the open place, if any
     pub offline: Option<OfflineProject>,
     offline_checked_path: Option<PathBuf>,
+    // Window-refocus project rescan: last known OS focus of the main
+    // studio window, when the last focus rescan ran (debounce), and the
+    // project fingerprint it compares against.
+    window_focused: bool,
+    last_focus_rescan: Option<Instant>,
+    project_snapshot: Option<ProjectSnapshot>,
     // Local Team Create
     pub local_open: bool,
     host_port: String,
@@ -271,6 +349,13 @@ impl Default for StandaloneUi {
             notice: None,
             offline: None,
             offline_checked_path: None,
+            // Assume focused at startup: the project (if any) was just
+            // scanned on open, so no initial rescan is needed. A window
+            // that starts unfocused still registers the later gain
+            // (true -> false -> true, plus the WindowFocused event).
+            window_focused: true,
+            last_focus_rescan: None,
+            project_snapshot: None,
             local_open: false,
             host_port: "53641".into(),
             join_addr: String::new(),
@@ -310,6 +395,21 @@ impl StandaloneUi {
                     }
                 }
             }
+            if self.profiles.is_empty() {
+                self.profiles.push(ProfileDraft::default());
+            }
+            self.selected = self.selected.min(self.profiles.len() - 1);
+            // Migration: an old export-profiles.json may carry the
+            // removed embed/bytecode/obfuscate opt-outs as false. Force
+            // them on and rewrite the file so the stored profiles match
+            // what export will actually do.
+            let mut migrated = false;
+            for p in &mut self.profiles {
+                migrated |= p.enforce_mandatory_protection();
+            }
+            if migrated {
+                self.persist();
+            }
         }
         if self.profiles.is_empty() {
             self.profiles.push(ProfileDraft::default());
@@ -323,8 +423,14 @@ impl StandaloneUi {
         let Some(root) = &self.profiles_project else {
             return;
         };
+        // Never write a protection opt-out back to disk, even if an
+        // in-memory draft somehow carries one.
+        let mut profiles = self.profiles.clone();
+        for p in &mut profiles {
+            p.enforce_mandatory_protection();
+        }
         let p = Persisted {
-            profiles: self.profiles.clone(),
+            profiles,
             selected: self.selected,
         };
         if let Ok(text) = serde_json::to_string_pretty(&p) {
@@ -347,6 +453,46 @@ impl StandaloneUi {
 
     pub fn team_active(&self) -> bool {
         self.team.is_some()
+    }
+
+    /// Adopts the current on-disk stamp of the open place file into the
+    /// refocus fingerprint. Called on focused frames (never on the
+    /// focus-gain frame itself, which rescans first), so the studio's
+    /// own save of the open place is not later misreported as an
+    /// external change. One stat per frame.
+    fn adopt_current_place_stamp(&mut self, doc_path: Option<&Path>) {
+        let (Some(path), Some(snapshot)) = (doc_path, &mut self.project_snapshot) else {
+            return;
+        };
+        if path.parent() != Some(snapshot.root.as_path()) {
+            return;
+        }
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return;
+        };
+        if let Some(entry) = snapshot.places.iter_mut().find(|(_, n, ..)| *n == name) {
+            let (len, mtime) = file_stamp(path);
+            entry.2 = len;
+            entry.3 = mtime;
+        }
+    }
+
+    /// Adopts the current `assets/` + `export-profiles.json` fingerprint
+    /// after the studio's own crawl/export wrote into the project, so
+    /// the next refocus does not report the studio's own caching as an
+    /// external change. Place stamps are deliberately not adopted here:
+    /// a place changed externally during the crawl must still be
+    /// reported on refocus.
+    fn adopt_assets_and_profiles_fingerprint(&mut self) {
+        let (Some(proj), Some(snapshot)) = (&self.offline, &mut self.project_snapshot) else {
+            return;
+        };
+        if proj.root != snapshot.root {
+            return;
+        }
+        let fresh = snapshot_project(proj);
+        snapshot.assets = fresh.assets;
+        snapshot.profiles_hash = fresh.profiles_hash;
     }
 }
 
@@ -650,6 +796,11 @@ impl Editor {
         });
         let changed = found.as_ref().map(|p| &p.root) != self.standalone.offline.as_ref().map(|p| &p.root);
         self.standalone.offline = found;
+        // A scan just happened (open/switch/force): reset the refocus
+        // fingerprint to what is on disk now, so the next focus gain
+        // only reports changes made after this point.
+        self.standalone.project_snapshot =
+            self.standalone.offline.as_ref().map(snapshot_project);
         if changed {
             let root = self.standalone.offline.as_ref().map(|p| p.root.clone());
             self.standalone.ensure_loaded(root.as_deref());
@@ -675,6 +826,297 @@ impl Editor {
                 }
             }
         }
+    }
+
+    /// Window-refocus recheck: the studio window just regained OS focus,
+    /// so rescan the offline project folder for places/assets/export
+    /// profiles added, removed or changed externally (e.g. an `.rbxl`
+    /// copied in from Explorer/Finder) and refresh the Project Tree /
+    /// main-scene list / export profiles without a restart.
+    ///
+    /// Only called on a focus-gain transition and debounced to at most
+    /// once per 750 ms. It never reloads or saves the open place, so
+    /// unsaved edits are untouched even when the open place's own file
+    /// changed or vanished on disk (that is reported, not acted on);
+    /// other places are read from disk when switched to or exported, so
+    /// a changed sibling needs no reload here either. Returns whether
+    /// anything changed (caller requests a repaint).
+    fn standalone_focus_rescan(&mut self) -> bool {
+        if self
+            .standalone
+            .last_focus_rescan
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(750))
+        {
+            return false;
+        }
+        self.standalone.last_focus_rescan = Some(Instant::now());
+
+        let Some(old) = self.standalone.offline.clone() else {
+            // No project was open: one may have appeared around the open
+            // place while we were unfocused (offline-project.json +
+            // places dropped in). Rediscover it; refresh_offline resets
+            // the fingerprint, loads profiles and points the asset /
+            // DataStore dirs at the folder. No asset crawl on refocus:
+            // opening/exporting still crawls as before.
+            self.standalone_refresh_offline(true);
+            if let Some(proj) = &self.standalone.offline {
+                let msg = format!(
+                    "Offline project detected in {} ({} place(s))",
+                    proj.root.display(),
+                    proj.places.len()
+                );
+                self.system(msg);
+                return true;
+            }
+            return false;
+        };
+
+        let root = old.root.clone();
+        if !is_offline_project(&root) {
+            // Folder renamed/deleted or marker removed externally. Keep
+            // the open document exactly as-is (unsaved edits included);
+            // the project is simply no longer there to export from.
+            self.standalone.offline = None;
+            self.standalone.project_snapshot = None;
+            rustudio_core::assets::set_offline_project_assets_dir(None);
+            rustudio_engine::standalone::set_datastore_savefile_dir(None);
+            self.warn(format!(
+                "Offline project folder {} is gone or no longer an offline \
+                 project; the open place is kept as-is",
+                root.display()
+            ));
+            return true;
+        }
+        let scanned = match scan_offline_project(&root) {
+            Ok(proj) => proj,
+            Err(e) => {
+                self.warn(format!("Could not rescan offline project: {e}"));
+                return false;
+            }
+        };
+        let new_snapshot = snapshot_project(&scanned);
+        let baseline = self
+            .standalone
+            .project_snapshot
+            .clone()
+            .filter(|s| s.root == root);
+
+        // Place list diff against what the UI was showing.
+        let added: Vec<u64> = scanned
+            .places
+            .iter()
+            .map(|p| p.place_id)
+            .filter(|id| !old.places.iter().any(|p| p.place_id == *id))
+            .collect();
+        let removed: Vec<u64> = old
+            .places
+            .iter()
+            .map(|p| p.place_id)
+            .filter(|id| !scanned.places.iter().any(|p| p.place_id == *id))
+            .collect();
+        // Same id, different size/mtime since the last scan.
+        let changed_places: Vec<u64> = match &baseline {
+            Some(base) => new_snapshot
+                .places
+                .iter()
+                .filter(|(id, name, len, mtime)| {
+                    base.places.iter().any(|(bid, bname, blen, bmtime)| {
+                        bid == id && bname == name && (blen != len || bmtime != mtime)
+                    })
+                })
+                .map(|(id, ..)| *id)
+                .collect(),
+            None => Vec::new(),
+        };
+        let assets_changed = baseline
+            .as_ref()
+            .is_some_and(|base| base.assets != new_snapshot.assets);
+
+        let mut notes: Vec<String> = Vec::new();
+        if !added.is_empty() {
+            notes.push(format!(
+                "new place(s) {}",
+                added
+                    .iter()
+                    .map(|id| format!("{id}.rbxl"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !removed.is_empty() {
+            notes.push(format!(
+                "removed place(s) {}",
+                removed
+                    .iter()
+                    .map(|id| format!("{id}.rbxl"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !changed_places.is_empty() {
+            notes.push(format!(
+                "changed place(s) {}",
+                changed_places
+                    .iter()
+                    .map(|id| format!("{id}.rbxl"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if scanned.main_place_id != old.main_place_id {
+            // Includes the removed-main-scene case: scan_offline_project
+            // already fell back to the first remaining place (or 0), and
+            // offline-project.json is left alone so restoring the file
+            // restores the recorded main scene.
+            if removed.contains(&old.main_place_id) {
+                notes.push(if scanned.main_place_id != 0 {
+                    format!(
+                        "main scene {}.rbxl was removed; main scene is now {}.rbxl",
+                        old.main_place_id, scanned.main_place_id
+                    )
+                } else {
+                    format!(
+                        "main scene {}.rbxl was removed; the project has no places left",
+                        old.main_place_id
+                    )
+                });
+            } else if scanned.main_place_id != 0 {
+                notes.push(format!("main scene is now {}.rbxl", scanned.main_place_id));
+            }
+        }
+        if assets_changed {
+            notes.push("assets/ changed".to_string());
+            // Drop in-memory copies so changed/new asset files are
+            // re-read from the project folder instead of serving stale
+            // bytes. Skipped while a crawl/export is in flight (those
+            // already trim/re-read, and the fingerprint below adopts
+            // the new state either way).
+            if self.standalone.crawl_rx.is_none() && self.standalone.export_rx.is_none() {
+                self.game.assets.trim_memory();
+                self.game.textures.evict_all_loose();
+            }
+        }
+
+        // Export profiles changed externally? Only reload when the file
+        // hash moved since the last scan AND the file is not exactly
+        // what our own persist() last wrote (profile edits persist on
+        // every change, so an external edit is the only other writer;
+        // reloading then cannot clobber unsaved UI edits).
+        let mut profiles_reloaded = false;
+        let mut profiles_persisted = false;
+        if let Some(base) = &baseline {
+            if base.profiles_hash != new_snapshot.profiles_hash
+                && self.standalone.profiles_project.as_deref() == Some(root.as_path())
+            {
+                match std::fs::read(project_profiles_file(&root)) {
+                    Ok(bytes) => {
+                        let mut enforced = self.standalone.profiles.clone();
+                        for p in &mut enforced {
+                            p.enforce_mandatory_protection();
+                        }
+                        let own_write = serde_json::to_string_pretty(&Persisted {
+                            profiles: enforced,
+                            selected: self.standalone.selected,
+                        })
+                        .is_ok_and(|text| hash_bytes(text.as_bytes()) == hash_bytes(&bytes));
+                        if !own_write {
+                            match serde_json::from_slice::<Persisted>(&bytes) {
+                                Ok(mut p) => {
+                                    if p.profiles.is_empty() {
+                                        p.profiles.push(ProfileDraft::default());
+                                    }
+                                    let mut migrated = false;
+                                    for draft in &mut p.profiles {
+                                        migrated |= draft.enforce_mandatory_protection();
+                                    }
+                                    self.standalone.selected =
+                                        p.selected.min(p.profiles.len() - 1);
+                                    self.standalone.profiles = p.profiles;
+                                    profiles_reloaded = true;
+                                    if migrated {
+                                        // Rewrite with protections on.
+                                        self.standalone.persist();
+                                        profiles_persisted = true;
+                                    }
+                                }
+                                Err(e) => {
+                                    self.warn(format!(
+                                        "export-profiles.json changed on disk but could \
+                                         not be parsed ({e}); keeping the profiles in memory"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // Deleted externally: keep the in-memory profiles
+                        // (the next profile edit recreates the file).
+                        notes.push(
+                            "export-profiles.json was removed; keeping profiles in memory"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        if profiles_reloaded {
+            notes.push("export profiles reloaded".to_string());
+        }
+
+        // The open place's own file: report, never reload/save over it.
+        let current = self.game.doc.path.clone();
+        let current_in_project = current
+            .as_deref()
+            .is_some_and(|p| p.parent() == Some(root.as_path()));
+        let mut current_warning: Option<String> = None;
+        if current_in_project {
+            let current_name = current
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned());
+            let still_listed = current_name.as_ref().is_some_and(|name| {
+                scanned.places.iter().any(|p| &p.file_name == name)
+            });
+            let current_id = current
+                .as_deref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<u64>().ok());
+            if !still_listed && current.as_deref().is_some_and(|p| !p.is_file()) {
+                current_warning = Some(
+                    "The open place's file was removed from the project folder; \
+                     the open document (and any unsaved edits) is kept as-is"
+                        .to_string(),
+                );
+            } else if current_id.is_some_and(|id| changed_places.contains(&id)) {
+                current_warning = Some(
+                    "The open place's file changed on disk outside the studio; \
+                     it was not reloaded, so unsaved edits are untouched \
+                     (saving will overwrite the external change)"
+                        .to_string(),
+                );
+            }
+        }
+
+        let any_change = !notes.is_empty() || current_warning.is_some();
+        self.standalone.offline = Some(scanned);
+        self.standalone.project_snapshot = Some(if profiles_persisted {
+            // persist() rewrote export-profiles.json; fingerprint the
+            // migrated file, not the pre-migration one.
+            snapshot_project(self.standalone.offline.as_ref().unwrap())
+        } else {
+            new_snapshot
+        });
+        if !notes.is_empty() {
+            self.system(format!(
+                "Offline project rescanned on refocus: {}",
+                notes.join("; ")
+            ));
+        }
+        if let Some(w) = current_warning {
+            self.warn(w);
+        }
+        any_change
     }
 
     /// Opening a folder that is an offline project opens its main scene.
@@ -715,6 +1157,7 @@ impl Editor {
         };
         match save_offline_project(&proj.root, place_id) {
             Ok(proj) => {
+                self.standalone.project_snapshot = Some(snapshot_project(&proj));
                 self.standalone.offline = Some(proj);
                 self.system(format!("Main scene is now {place_id}.rbxl"));
             }
@@ -750,12 +1193,37 @@ impl Editor {
                 load_asset_server_config().prefix,
             );
         }
+        // Window-refocus recheck. This runs once a frame on the main
+        // studio window (editor, start page and mobile paths in
+        // app.rs), which is where egui reports OS focus: `i.focused`
+        // plus `Event::WindowFocused` (the same event app.rs uses for
+        // account.window_shown). The event catches a gain whose
+        // unfocused frames never ran; the transition catches a gain
+        // with no event. Rescan itself is debounced.
+        let (focused, focus_gained_event) = ctx.input(|i| {
+            (
+                i.focused,
+                i.events.contains(&egui::Event::WindowFocused(true)),
+            )
+        });
+        let focus_gained =
+            focus_gained_event || (focused && !self.standalone.window_focused);
+        self.standalone.window_focused = focused;
+        if focus_gained && self.standalone_focus_rescan() {
+            ctx.request_repaint();
+        } else if focused && !focus_gained {
+            // While focused, a stamp change on the open place file is
+            // our own save; adopt it so refocus doesn't flag it.
+            let doc_path = self.game.doc.path.clone();
+            self.standalone.adopt_current_place_stamp(doc_path.as_deref());
+        }
         self.standalone_refresh_offline(false);
         self.standalone_team_tick(ctx);
         if let Some(rx) = &self.standalone.crawl_rx {
             match rx.try_recv() {
                 Ok(msg) => {
                     self.standalone.crawl_rx = None;
+                    self.standalone.adopt_assets_and_profiles_fingerprint();
                     self.system(msg);
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -770,6 +1238,7 @@ impl Editor {
             match rx.try_recv() {
                 Ok(Ok(msg)) => {
                     self.standalone.export_rx = None;
+                    self.standalone.adopt_assets_and_profiles_fingerprint();
                     self.standalone.notice = Some(msg.clone());
                     self.system(msg);
                 }
@@ -1086,9 +1555,6 @@ impl Editor {
                                             for (i, (label, v)) in [
                                                 ("Allow multiplayer", &mut p.allow_multiplayer),
                                                 ("Single-file executable", &mut p.single_file),
-                                                ("Embed places in the executable", &mut p.embed_places),
-                                                ("Compile scripts to bytecode", &mut p.bytecode_scripts),
-                                                ("Encrypt / obfuscate", &mut p.obfuscate),
                                                 (
                                                     "Allow changing identity in Config",
                                                     &mut p.allow_config_identity,
@@ -1103,6 +1569,12 @@ impl Editor {
                                                 }
                                             }
                                         });
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        "Places are always embedded in the executable, \
+                                         scripts are always compiled to bytecode, and the \
+                                         payload is always encrypted / obfuscated.",
+                                    );
                                 });
                             });
                         if changed {
