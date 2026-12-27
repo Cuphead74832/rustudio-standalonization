@@ -14,7 +14,12 @@ mod asset_server;
 mod export;
 mod payload;
 mod place;
+mod platforms;
 mod project;
+mod signing;
+mod storage;
+mod templates;
+mod zipfile;
 
 pub use asset_server::{
     asset_server_config_path, asset_url, load_asset_server_config, reset_asset_server_config,
@@ -22,8 +27,22 @@ pub use asset_server::{
 };
 pub use export::{export_standalone, ExportReport, ExportRequest};
 pub use payload::{
-    append_payload_to_exe, pack_payload, read_payload_from_current_exe, read_payload_from_exe,
-    unpatched_key_slot, unpack_payload, PayloadKey,
+    append_payload_to_exe, embed_payload_in_carrier_bytes, pack_payload,
+    patch_payload_key_slot, read_payload_from_current_exe, read_payload_from_exe,
+    unpatched_key_slot, unpack_payload, unpack_payload_frame_with_carrier, PayloadKey,
+};
+pub use platforms::{
+    assemble_android_apk, assemble_mac_app, assemble_web_html, inject_apk_payload,
+    AndroidSigning, ANDROID_PAYLOAD_ASSET, WEB_PAYLOAD_GLOBAL, WEB_WASM_GLOBAL,
+};
+pub use signing::{
+    ensure_android_signing_key, find_apksigner, find_keytool, signing_key_needs_renewal,
+    standalone_signing_dir, SigningKeyInfo, RENEWAL_WINDOW_SECS, SIGNING_VALIDITY_DAYS,
+};
+pub use storage::{keys as storage_keys, MemoryStorage, StandaloneStorage};
+pub use templates::{
+    bundled_template_path, missing_template_error, template_build_script, TemplateCatalog,
+    TemplateCatalogEntry,
 };
 pub use place::transform_place_scripts;
 pub use project::{
@@ -47,12 +66,124 @@ pub const DISCLAIMER_BUTTON: &str =
 pub const DISCLAIMER_DELAY_SECS: u64 = 10;
 
 /// Operating system a standalone export targets. The matching prebuilt
-/// template executable is packed; no Rust toolchain is needed at export
-/// time, so any OS can export for either target.
+/// template is packed; no Rust toolchain is needed at export time, so
+/// any OS can export for any target (Android additionally needs the
+/// per-computer signing key plus `apksigner`, see `signing`).
+///
+/// Platform rules, enforced by the export and reflected in the Export
+/// Profiles window:
+///
+/// - Windows/Linux: Client or Server template, folder or single-file.
+/// - Mac: Client only, always a single-file `.app` bundle (no folder
+///   export, no Server).
+/// - Web: Client only, always one self-contained `.html` file (no
+///   folder toggle at all, no Server). A web standalone cannot host:
+///   its manifest carries `play_offline_only` + `connect_greyed`, so
+///   the menu offers Play (offline) only and Connect is greyed out.
+/// - Android: Client only, always a single signed `.apk` carrying
+///   every ABI the template was built with (no Server).
+///
+/// Old profiles/manifests only ever named Windows/Linux; the new
+/// variants are additive, so old JSON still deserializes unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TargetPlatform {
     Windows,
     Linux,
+    Mac,
+    Web,
+    Android,
+}
+
+impl TargetPlatform {
+    /// Every platform, in Export Profiles window order.
+    pub const ALL: [TargetPlatform; 5] = [
+        TargetPlatform::Windows,
+        TargetPlatform::Linux,
+        TargetPlatform::Mac,
+        TargetPlatform::Web,
+        TargetPlatform::Android,
+    ];
+
+    /// Display/storage label (`"Windows"`, `"Mac"`, …). The persisted
+    /// profile draft stores this string; parsing is case-insensitive
+    /// and accepts the common aliases (`macos`, `osx`, `html`).
+    pub fn label(self) -> &'static str {
+        match self {
+            TargetPlatform::Windows => "Windows",
+            TargetPlatform::Linux => "Linux",
+            TargetPlatform::Mac => "Mac",
+            TargetPlatform::Web => "Web",
+            TargetPlatform::Android => "Android",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<TargetPlatform> {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "windows" | "win" => Some(TargetPlatform::Windows),
+            "linux" => Some(TargetPlatform::Linux),
+            "mac" | "macos" | "osx" | "darwin" => Some(TargetPlatform::Mac),
+            "web" | "html" | "wasm" => Some(TargetPlatform::Web),
+            "android" | "apk" => Some(TargetPlatform::Android),
+            _ => None,
+        }
+    }
+
+    /// Whether a Server template may be exported for this platform.
+    /// Mac/Web/Android are Client-only.
+    pub fn allows_server(self) -> bool {
+        matches!(self, TargetPlatform::Windows | TargetPlatform::Linux)
+    }
+
+    /// Whether exports are always single-file (the single-file toggle
+    /// is forced on and disabled in the UI): Mac `.app`, Web `.html`
+    /// and Android `.apk` have no folder form.
+    pub fn forces_single_file(self) -> bool {
+        matches!(
+            self,
+            TargetPlatform::Mac | TargetPlatform::Web | TargetPlatform::Android
+        )
+    }
+
+    /// Whether the platform can host a multiplayer server at all. Web
+    /// cannot (a browser tab is not a listenable host), which the
+    /// manifest records as play-offline-only + connect-greyed.
+    pub fn can_host(self) -> bool {
+        self != TargetPlatform::Web
+    }
+
+    /// File name of the bundled template for this platform/kind inside
+    /// the studio's `templates/` folder, or `None` for a combination
+    /// the platform rules forbid (Server on Mac/Web/Android). The Web
+    /// template is a directory (`web-client/` holding the wasm-bindgen
+    /// glue `.js` + `_bg.wasm`); the others are single files.
+    pub fn template_file_name(self, kind: TemplateKind) -> Option<&'static str> {
+        match (self, kind) {
+            (TargetPlatform::Windows, TemplateKind::Client) => Some("windows-client.exe"),
+            (TargetPlatform::Windows, TemplateKind::Server) => Some("windows-server.exe"),
+            (TargetPlatform::Linux, TemplateKind::Client) => Some("linux-client"),
+            (TargetPlatform::Linux, TemplateKind::Server) => Some("linux-server"),
+            (TargetPlatform::Mac, TemplateKind::Client) => Some("mac-client"),
+            (TargetPlatform::Web, TemplateKind::Client) => Some("web-client"),
+            (TargetPlatform::Android, TemplateKind::Client) => Some("android-client.apk"),
+            (_, TemplateKind::Server) => None,
+        }
+    }
+
+    /// The platform-rule error for an export profile, if any. Export
+    /// refuses (rather than silently coercing the template kind) so a
+    /// hand-edited profile cannot produce a Server Mac/Web/Android
+    /// build; single-file is coerced instead (see
+    /// [`ExportProfile::enforce_platform_rules`]).
+    pub fn validate_template(self, kind: TemplateKind) -> Result<(), String> {
+        if kind == TemplateKind::Server && !self.allows_server() {
+            return Err(format!(
+                "{} standalones are Client-only; there is no Server template for {}",
+                self.label(),
+                self.label()
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Which prebuilt template an export packs into. `Server` is the same
@@ -157,6 +288,12 @@ pub struct ExportProfile {
     pub obfuscate: bool,
     pub teleport_mode: TeleportMode,
     pub icon_path: Option<PathBuf>,
+    /// Bundle identifier (Mac `CFBundleIdentifier`) / application id
+    /// (Android package) for the exported app. Empty derives one from
+    /// the game name (`org.rustudio.standalone.<slug>`). Ignored on
+    /// Windows/Linux/Web. Added after the first profiles shipped;
+    /// `#[serde(default)]` on the struct keeps old JSON loading.
+    pub bundle_id: String,
 }
 
 impl Default for ExportProfile {
@@ -180,6 +317,7 @@ impl Default for ExportProfile {
             obfuscate: true,
             teleport_mode: TeleportMode::MultiInstance,
             icon_path: None,
+            bundle_id: String::new(),
         }
     }
 }
@@ -197,6 +335,64 @@ impl ExportProfile {
         self.obfuscate = true;
         overridden
     }
+
+    /// Applies the platform rules that coerce instead of refusing:
+    /// Mac/Web/Android exports are always single-file, whatever a
+    /// stored profile says. Returns `true` when `single_file` had to
+    /// be forced on, so callers can warn. The Client-only rule is not
+    /// coerced; see [`TargetPlatform::validate_template`].
+    pub fn enforce_platform_rules(&mut self) -> bool {
+        let forced = self.platform.forces_single_file() && !self.single_file;
+        if self.platform.forces_single_file() {
+            self.single_file = true;
+        }
+        forced
+    }
+
+    /// The bundle/application id for a Mac/Android export: the
+    /// profile's `bundle_id` when set (validated loosely — dotted
+    /// segments of `[A-Za-z0-9_]`, no leading digit per segment for
+    /// Android), otherwise derived from the game name.
+    pub fn effective_bundle_id(&self) -> String {
+        let explicit = self.bundle_id.trim();
+        if !explicit.is_empty() && is_valid_bundle_id(explicit) {
+            return explicit.to_string();
+        }
+        format!("org.rustudio.standalone.{}", bundle_id_slug(&self.game_name))
+    }
+}
+
+/// Loose bundle/application id check shared by the Mac and Android
+/// exporters: at least two dotted segments, each `[A-Za-z][A-Za-z0-9_]*`
+/// (Android package segments may not start with a digit; Mac bundle
+/// ids allow hyphens, which Android does not, so the strict form wins).
+pub fn is_valid_bundle_id(id: &str) -> bool {
+    let mut segments = 0;
+    for segment in id.split('.') {
+        segments += 1;
+        let mut chars = segment.chars();
+        match chars.next() {
+            Some(c) if c.is_ascii_alphabetic() => {}
+            _ => return false,
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return false;
+        }
+    }
+    segments >= 2
+}
+
+/// Game name → one bundle-id segment (`"My Cool Game!"` → `mycoolgame`).
+fn bundle_id_slug(game_name: &str) -> String {
+    let mut slug: String = game_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if slug.is_empty() || slug.starts_with(|c: char| c.is_ascii_digit()) {
+        slug = format!("game{slug}");
+    }
+    slug
 }
 
 /// One place file in an offline project / standalone: its PlaceId and the
@@ -216,6 +412,35 @@ pub struct StandaloneManifest {
     pub profile: ExportProfile,
     pub places: Vec<PlaceEntry>,
     pub main_place_id: u64,
+    /// Hosting is disabled in this standalone: the menu's Play is
+    /// offline-only (no hosting a server for others). Set for Web
+    /// exports, where a browser tab cannot listen for connections.
+    /// `#[serde(default)]` so manifests written before the flag
+    /// existed still load (as `false`).
+    #[serde(default)]
+    pub play_offline_only: bool,
+    /// The menu's Connect button is shown greyed out (joining another
+    /// host is not offered). Set for Web exports together with
+    /// `play_offline_only`.
+    #[serde(default)]
+    pub connect_greyed: bool,
+}
+
+impl StandaloneManifest {
+    /// A manifest for `profile` with the hosting flags derived from
+    /// the platform (Web: play-offline-only + connect-greyed; every
+    /// other platform: both off).
+    pub fn new(profile: ExportProfile, places: Vec<PlaceEntry>, main_place_id: u64) -> Self {
+        let web = profile.platform == TargetPlatform::Web;
+        StandaloneManifest {
+            version: 1,
+            profile,
+            places,
+            main_place_id,
+            play_offline_only: web,
+            connect_greyed: web,
+        }
+    }
 }
 
 /// The full bundle appended to a template exe (or, for the parts a profile
@@ -274,6 +499,8 @@ mod tests {
                 profile,
                 places: vec![entry.clone()],
                 main_place_id: 123,
+                play_offline_only: false,
+                connect_greyed: false,
             },
             places: vec![(entry, b"fake rbxl bytes".to_vec())],
             assets: vec![("456".to_string(), vec![1, 2, 3, 4])],
@@ -322,6 +549,94 @@ mod tests {
         assert!(p.enforce_mandatory_protection());
         assert!(p.embed_places && p.bytecode_scripts && p.obfuscate);
         assert!(!p.enforce_mandatory_protection());
+    }
+
+    #[test]
+    fn platform_rules() {
+        for platform in [
+            TargetPlatform::Mac,
+            TargetPlatform::Web,
+            TargetPlatform::Android,
+        ] {
+            assert!(!platform.allows_server(), "{platform:?}");
+            assert!(platform.forces_single_file(), "{platform:?}");
+            assert!(platform
+                .validate_template(TemplateKind::Server)
+                .unwrap_err()
+                .contains("Client-only"));
+            assert!(platform.validate_template(TemplateKind::Client).is_ok());
+            assert!(platform.template_file_name(TemplateKind::Server).is_none());
+            // Single-file is forced on, and reported as forced once.
+            let mut profile = ExportProfile {
+                platform,
+                single_file: false,
+                ..ExportProfile::default()
+            };
+            assert!(profile.enforce_platform_rules());
+            assert!(profile.single_file);
+            assert!(!profile.enforce_platform_rules());
+        }
+        for platform in [TargetPlatform::Windows, TargetPlatform::Linux] {
+            assert!(platform.allows_server() && !platform.forces_single_file());
+            assert!(platform.validate_template(TemplateKind::Server).is_ok());
+        }
+        assert!(!TargetPlatform::Web.can_host());
+        assert_eq!(
+            TargetPlatform::from_label("macOS"),
+            Some(TargetPlatform::Mac)
+        );
+        assert_eq!(TargetPlatform::from_label("APK"), Some(TargetPlatform::Android));
+        assert_eq!(TargetPlatform::from_label("plan9"), None);
+        // Bundle id derivation + explicit override.
+        let mut profile = ExportProfile {
+            game_name: "My Cool Game!".into(),
+            ..ExportProfile::default()
+        };
+        assert_eq!(
+            profile.effective_bundle_id(),
+            "org.rustudio.standalone.mycoolgame"
+        );
+        profile.bundle_id = "com.example.mygame".into();
+        assert_eq!(profile.effective_bundle_id(), "com.example.mygame");
+        profile.bundle_id = "not a bundle id".into();
+        assert_eq!(
+            profile.effective_bundle_id(),
+            "org.rustudio.standalone.mycoolgame"
+        );
+    }
+
+    #[test]
+    fn old_profiles_and_manifests_still_load() {
+        // A profile JSON from before Mac/Web/Android + bundle_id.
+        let p: ExportProfile = serde_json::from_str(
+            r#"{"name":"Old","platform":"Linux","template":"Server","single_file":false}"#,
+        )
+        .unwrap();
+        assert_eq!(p.platform, TargetPlatform::Linux);
+        assert_eq!(p.template, TemplateKind::Server);
+        assert_eq!(p.bundle_id, "");
+        // A manifest JSON from before the hosting flags.
+        let m: StandaloneManifest = serde_json::from_str(
+            r#"{"version":1,"profile":{"platform":"Windows"},"places":[],"main_place_id":3}"#,
+        )
+        .unwrap();
+        assert!(!m.play_offline_only && !m.connect_greyed);
+        // New platforms round-trip, and Web manifests carry the flags.
+        for platform in TargetPlatform::ALL {
+            let profile = ExportProfile {
+                platform,
+                ..ExportProfile::default()
+            };
+            let text = serde_json::to_string(&profile).unwrap();
+            let back: ExportProfile = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.platform, platform);
+            let manifest = StandaloneManifest::new(profile, Vec::new(), 1);
+            assert_eq!(
+                manifest.play_offline_only,
+                platform == TargetPlatform::Web
+            );
+            assert_eq!(manifest.connect_greyed, platform == TargetPlatform::Web);
+        }
     }
 
     #[test]
@@ -531,6 +846,7 @@ mod tests {
             contents_dir: Some(contents.clone()),
             extra_asset_dirs: Vec::new(),
             session_key: Some(PayloadKey::from_bytes([3u8; 32])),
+            android_signing: None,
         })
         .unwrap();
         assert_eq!(report.exe_path, out_dir.join("My Game.exe"));
@@ -564,6 +880,7 @@ mod tests {
             contents_dir: Some(contents.clone()),
             extra_asset_dirs: Vec::new(),
             session_key: Some(PayloadKey::from_bytes([3u8; 32])),
+            android_signing: None,
         })
         .unwrap();
         assert_eq!(report.exe_path, out_single.join("My Game"));
@@ -597,6 +914,7 @@ mod tests {
             contents_dir: None,
             extra_asset_dirs: Vec::new(),
             session_key: None,
+            android_signing: None,
         })
         .unwrap();
         assert!(
@@ -620,6 +938,63 @@ mod tests {
         assert!(!exe_bytes
             .windows("SECRET_SOURCE_MARKER".len())
             .any(|w| w == b"SECRET_SOURCE_MARKER"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_enforces_platform_rules() {
+        let dir = temp_dir("platform-rules");
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("7.rbxl"), place_bytes("Main", "print('hi')")).unwrap();
+        save_offline_project(&project, 7).unwrap();
+        let template = dir.join("mac-client");
+        let mut template_bytes = b"\xca\xfe\xba\xbe".to_vec();
+        template_bytes.extend_from_slice(&unpatched_key_slot());
+        std::fs::write(&template, &template_bytes).unwrap();
+        let request = |profile: ExportProfile| ExportRequest {
+            profile,
+            project_root: Some(project.clone()),
+            current_place: None,
+            template_path: template.clone(),
+            output_dir: dir.join("out"),
+            contents_dir: None,
+            extra_asset_dirs: Vec::new(),
+            session_key: Some(PayloadKey::from_bytes([4u8; 32])),
+            android_signing: None,
+        };
+        // Server on Mac is refused outright.
+        let err = export_standalone(&request(ExportProfile {
+            platform: TargetPlatform::Mac,
+            template: TemplateKind::Server,
+            ..ExportProfile::default()
+        }))
+        .unwrap_err();
+        assert!(err.contains("Client-only"), "{err}");
+        // Folder setting on Mac is coerced to single-file .app.
+        let report = export_standalone(&request(ExportProfile {
+            game_name: "Rules Game".into(),
+            platform: TargetPlatform::Mac,
+            single_file: false,
+            ..ExportProfile::default()
+        }))
+        .unwrap();
+        assert!(report.single_file);
+        assert_eq!(report.exe_path, dir.join("out/Rules Game.app"));
+        assert!(
+            report.warnings.iter().any(|w| w.contains("always single-file")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(!dir.join("out/contents").exists());
+        // Missing template error names the build script.
+        let mut req = request(ExportProfile {
+            platform: TargetPlatform::Web,
+            ..ExportProfile::default()
+        });
+        req.template_path = dir.join("no-such-web-client");
+        let err = export_standalone(&req).unwrap_err();
+        assert!(err.contains("build-web.sh"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

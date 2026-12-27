@@ -31,11 +31,39 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 use rustudio_standalone::{
-    export_standalone, is_offline_project, load_asset_server_config, reset_asset_server_config,
-    save_asset_server_config, save_offline_project, scan_offline_project, AssetServerConfig,
-    ExportProfile, ExportRequest, OfflineProject, PayloadKey, TargetPlatform, TeleportMode,
-    TemplateKind, DISCLAIMER_BUTTON, DISCLAIMER_DELAY_SECS, DISCLAIMER_TEXT,
+    bundled_template_path, ensure_android_signing_key, export_standalone, is_offline_project,
+    load_asset_server_config, reset_asset_server_config, save_asset_server_config,
+    save_offline_project, scan_offline_project, standalone_signing_dir, AndroidSigning,
+    AssetServerConfig, ExportProfile, ExportRequest, OfflineProject, PayloadKey,
+    TargetPlatform, TeleportMode, TemplateKind, DISCLAIMER_BUTTON, DISCLAIMER_DELAY_SECS,
+    DISCLAIMER_TEXT,
 };
+
+/// Studio-start hook (called once from `RustudioApp::new`): make sure
+/// this computer's Android signing key exists and is outside its
+/// renewal window, generating/renewing it in the background so
+/// startup never waits on `keytool`. The key is per-computer and
+/// never shared; a missing JDK only surfaces when an Android export
+/// is attempted (the export re-checks and errors clearly there).
+pub fn ensure_signing_keys_on_startup() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::thread::Builder::new()
+            .name("standalone-signing-key".into())
+            .spawn(|| {
+                if let Some(dir) = standalone_signing_dir() {
+                    match ensure_android_signing_key(&dir) {
+                        Ok(info) => eprintln!(
+                            "standalone: Android signing key ready (expires {})",
+                            info.expires_unix
+                        ),
+                        Err(e) => eprintln!("standalone: Android signing key: {e}"),
+                    }
+                }
+            })
+            .ok();
+    });
+}
 
 /// The payload obfuscation key for this studio session: generated fresh
 /// on first use after each studio start, shared by every export in the
@@ -78,8 +106,12 @@ pub struct ProfileDraft {
     pub default_username: String,
     pub default_display_name: String,
     pub icon_path: String,
-    /// "Windows" | "Linux"
+    /// "Windows" | "Linux" | "Mac" | "Web" | "Android"
     pub platform: String,
+    /// Bundle/application id for Mac/Android; blank derives one from
+    /// the game name. Absent in old export-profiles.json (serde
+    /// default on the struct).
+    pub bundle_id: String,
     /// "Client" | "Server"
     pub template: String,
     pub allow_multiplayer: bool,
@@ -113,6 +145,7 @@ impl Default for ProfileDraft {
             default_display_name: String::new(),
             icon_path: String::new(),
             platform: "Windows".into(),
+            bundle_id: String::new(),
             template: "Client".into(),
             allow_multiplayer: true,
             single_file: false,
@@ -133,11 +166,27 @@ impl ProfileDraft {
     /// stored `false` (old `export-profiles.json`) had to be overridden,
     /// so the caller can rewrite/migrate the file.
     fn enforce_mandatory_protection(&mut self) -> bool {
-        let overridden = !(self.embed_places && self.bytecode_scripts && self.obfuscate);
+        let mut overridden = !(self.embed_places && self.bytecode_scripts && self.obfuscate);
         self.embed_places = true;
         self.bytecode_scripts = true;
         self.obfuscate = true;
+        // Platform rules: Mac/Web/Android are Client-only and always
+        // single-file, whatever a stored/hand-edited profile says.
+        let platform = TargetPlatform::from_label(&self.platform)
+            .unwrap_or(TargetPlatform::Windows);
+        if !platform.allows_server() && self.template == "Server" {
+            self.template = "Client".into();
+            overridden = true;
+        }
+        if platform.forces_single_file() && !self.single_file {
+            self.single_file = true;
+            overridden = true;
+        }
         overridden
+    }
+
+    fn platform(&self) -> TargetPlatform {
+        TargetPlatform::from_label(&self.platform).unwrap_or(TargetPlatform::Windows)
     }
 
     fn id(s: &str) -> u64 {
@@ -156,18 +205,16 @@ impl ProfileDraft {
             default_display_name: self.default_display_name.clone(),
             icon_path: (!self.icon_path.trim().is_empty())
                 .then(|| PathBuf::from(self.icon_path.trim())),
-            platform: if self.platform == "Linux" {
-                TargetPlatform::Linux
-            } else {
-                TargetPlatform::Windows
-            },
-            template: if self.template == "Server" {
+            platform: self.platform(),
+            template: if self.template == "Server" && self.platform().allows_server() {
                 TemplateKind::Server
             } else {
                 TemplateKind::Client
             },
             allow_multiplayer: self.allow_multiplayer,
-            single_file: self.single_file,
+            // Mac/Web/Android are always single-file.
+            single_file: self.single_file || self.platform().forces_single_file(),
+            bundle_id: self.bundle_id.clone(),
             // Mandatory, no opt-outs (the draft fields are forced true
             // on load; hardcode here too so export can never see false).
             embed_places: true,
@@ -1518,6 +1565,7 @@ impl Editor {
                                             }
                                             row(ui, "Profile name", &mut p.name, field_w, &mut changed);
                                             row(ui, "Game name", &mut p.game_name, field_w, &mut changed);
+                                            row(ui, "Bundle / package id (Mac/Android, blank = auto)", &mut p.bundle_id, field_w, &mut changed);
                                             row(ui, "Creator", &mut p.creator, field_w, &mut changed);
                                             row(ui, "GameId", &mut p.game_id, field_w, &mut changed);
                                             row(ui, "Main place id", &mut p.main_place_id, field_w, &mut changed);
@@ -1548,23 +1596,39 @@ impl Editor {
                                             egui::ComboBox::from_id_salt("export_platform")
                                                 .selected_text(p.platform.clone())
                                                 .show_ui(ui, |ui| {
-                                                    for v in ["Windows", "Linux"] {
+                                                    for platform in TargetPlatform::ALL {
+                                                        let v = platform.label();
                                                         changed |= ui
                                                             .selectable_value(&mut p.platform, v.into(), v)
                                                             .changed();
                                                     }
                                                 });
                                             ui.end_row();
+                                            // Mac/Web/Android are Client-only:
+                                            // no Server choice is offered.
+                                            let platform = p.platform();
+                                            if !platform.allows_server() && p.template == "Server" {
+                                                p.template = "Client".into();
+                                                changed = true;
+                                            }
+                                            if platform.forces_single_file() && !p.single_file {
+                                                p.single_file = true;
+                                                changed = true;
+                                            }
                                             ui.label("Template");
-                                            egui::ComboBox::from_id_salt("export_template")
-                                                .selected_text(p.template.clone())
-                                                .show_ui(ui, |ui| {
-                                                    for v in ["Client", "Server"] {
-                                                        changed |= ui
-                                                            .selectable_value(&mut p.template, v.into(), v)
-                                                            .changed();
-                                                    }
-                                                });
+                                            if platform.allows_server() {
+                                                egui::ComboBox::from_id_salt("export_template")
+                                                    .selected_text(p.template.clone())
+                                                    .show_ui(ui, |ui| {
+                                                        for v in ["Client", "Server"] {
+                                                            changed |= ui
+                                                                .selectable_value(&mut p.template, v.into(), v)
+                                                                .changed();
+                                                        }
+                                                    });
+                                            } else {
+                                                ui.label("Client (Server is Windows/Linux only)");
+                                            }
                                             ui.end_row();
                                             ui.label("Teleport mode");
                                             egui::ComboBox::from_id_salt("export_teleport")
@@ -1596,22 +1660,52 @@ impl Editor {
                                         .num_columns(2)
                                         .spacing([18.0, 6.0])
                                         .show(ui, |ui| {
-                                            for (i, (label, v)) in [
-                                                ("Allow multiplayer", &mut p.allow_multiplayer),
-                                                ("Single-file executable", &mut p.single_file),
-                                                (
-                                                    "Allow changing identity in Config",
-                                                    &mut p.allow_config_identity,
-                                                ),
-                                            ]
-                                            .into_iter()
-                                            .enumerate()
-                                            {
-                                                changed |= ui.checkbox(v, label).changed();
-                                                if i % 2 == 1 {
-                                                    ui.end_row();
+                                            changed |= ui
+                                                .checkbox(&mut p.allow_multiplayer, "Allow multiplayer")
+                                                .changed();
+                                            // Mac/Android: single-file toggle
+                                            // forced on and disabled. Web: no
+                                            // folder toggle at all (always one
+                                            // .html file).
+                                            match p.platform() {
+                                                TargetPlatform::Web => {
+                                                    ui.label("Single .html file (hosting disabled: Play offline only, Connect greyed)");
+                                                }
+                                                TargetPlatform::Mac => {
+                                                    ui.add_enabled(
+                                                        false,
+                                                        egui::Checkbox::new(
+                                                            &mut true,
+                                                            "Single-file .app bundle",
+                                                        ),
+                                                    );
+                                                }
+                                                TargetPlatform::Android => {
+                                                    ui.add_enabled(
+                                                        false,
+                                                        egui::Checkbox::new(
+                                                            &mut true,
+                                                            "Single signed .apk (all ABIs)",
+                                                        ),
+                                                    );
+                                                }
+                                                _ => {
+                                                    changed |= ui
+                                                        .checkbox(
+                                                            &mut p.single_file,
+                                                            "Single-file executable",
+                                                        )
+                                                        .changed();
                                                 }
                                             }
+                                            ui.end_row();
+                                            changed |= ui
+                                                .checkbox(
+                                                    &mut p.allow_config_identity,
+                                                    "Allow changing identity in Config",
+                                                )
+                                                .changed();
+                                            ui.end_row();
                                         });
                                     ui.add_space(6.0);
                                     ui.label(
@@ -1717,28 +1811,36 @@ impl Editor {
         }
         let draft = self.standalone.profiles[self.standalone.selected].clone();
         // Bundled templates live in templates/ beside the studio exe
-        // (windows-client.exe, windows-server.exe, linux-client,
-        // linux-server); an explicit template path overrides them.
+        // (windows-client.exe, linux-server, mac-client, web-client/,
+        // android-client.apk, catalogued in templates.json); an
+        // explicit template path overrides them. A template this
+        // package did not build reports its recorded reason plus the
+        // build script, not a bare file-not-found.
+        let profile = draft.to_export_profile();
         let template_path = if draft.template_path.trim().is_empty() {
-            let name = format!(
-                "{}-{}{}",
-                draft.platform.to_lowercase(),
-                draft.template.to_lowercase(),
-                if draft.platform == "Windows" { ".exe" } else { "" }
-            );
-            std::env::current_exe()
+            let templates_dir = std::env::current_exe()
                 .ok()
-                .and_then(|exe| exe.parent().map(|dir| dir.join("templates").join(name)))
-                .filter(|path| path.is_file())
+                .and_then(|exe| exe.parent().map(|dir| dir.join("templates")));
+            match templates_dir {
+                Some(dir) => {
+                    match bundled_template_path(&dir, profile.platform, profile.template) {
+                        Ok(path) => path,
+                        Err(e) => {
+                            self.standalone.notice = Some(e);
+                            return;
+                        }
+                    }
+                }
+                None => {
+                    self.standalone.notice = Some(
+                        "Choose an export template first (no bundled template found beside the studio)."
+                            .into(),
+                    );
+                    return;
+                }
+            }
         } else {
-            Some(PathBuf::from(draft.template_path.trim()))
-        };
-        let Some(template_path) = template_path else {
-            self.standalone.notice = Some(
-                "Choose an export template first (no bundled template found beside the studio)."
-                    .into(),
-            );
-            return;
+            PathBuf::from(draft.template_path.trim())
         };
         if draft.output_dir.trim().is_empty() {
             self.standalone.notice = Some("Choose an output folder first.".into());
@@ -1770,7 +1872,7 @@ impl Editor {
             (id, path)
         });
         let request = ExportRequest {
-            profile: draft.to_export_profile(),
+            profile,
             project_root: self.standalone.offline.as_ref().map(|p| p.root.clone()),
             current_place,
             template_path,
@@ -1790,6 +1892,9 @@ impl Editor {
                 .map(|p| vec![p.root.join("assets")])
                 .unwrap_or_default(),
             session_key: Some(session_payload_key()),
+            // Filled in on the export thread for Android (key
+            // generation may run keytool); None otherwise.
+            android_signing: None,
         };
         // Crawl referenced assets before packing, so the export packs
         // anything only held in memory/cache (StarterCharacter
@@ -1806,6 +1911,24 @@ impl Editor {
         let spawned = std::thread::Builder::new()
             .name("standalone-export".into())
             .spawn(move || {
+                let mut request = request;
+                if request.profile.platform == TargetPlatform::Android {
+                    let signing = standalone_signing_dir()
+                        .ok_or_else(|| {
+                            "no studio data directory for the Android signing key"
+                                .to_string()
+                        })
+                        .and_then(|dir| ensure_android_signing_key(&dir))
+                        .map(|info| AndroidSigning::from(&info));
+                    match signing {
+                        Ok(signing) => request.android_signing = Some(signing),
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            ctx.request_repaint();
+                            return;
+                        }
+                    }
+                }
                 let crawl = rustudio_core::assets::export_crawl_assets(&crawl_ids);
                 let result = export_standalone(&request).map(|report| {
                     let mut msg = format!(
@@ -2288,7 +2411,35 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::unique_duplicate_profile_name;
+    use super::{unique_duplicate_profile_name, ProfileDraft};
+    use rustudio_standalone::{TargetPlatform, TemplateKind};
+
+    #[test]
+    fn profile_draft_platform_rules_and_migration() {
+        // Old export-profiles.json (Windows/Linux era, no bundle_id).
+        let mut draft: ProfileDraft =
+            serde_json::from_str(r#"{"platform":"Linux","template":"Server"}"#).unwrap();
+        assert_eq!(draft.bundle_id, "");
+        assert!(!draft.enforce_mandatory_protection());
+        let profile = draft.to_export_profile();
+        assert_eq!(profile.platform, TargetPlatform::Linux);
+        assert_eq!(profile.template, TemplateKind::Server);
+
+        // Mac/Web/Android drafts: Server coerced to Client and
+        // single-file forced on load/migration and at conversion.
+        for platform in ["Mac", "Web", "Android"] {
+            let mut draft: ProfileDraft = serde_json::from_str(&format!(
+                r#"{{"platform":"{platform}","template":"Server","single_file":false}}"#
+            ))
+            .unwrap();
+            assert!(draft.enforce_mandatory_protection(), "{platform}");
+            assert_eq!(draft.template, "Client");
+            assert!(draft.single_file);
+            let profile = draft.to_export_profile();
+            assert_eq!(profile.template, TemplateKind::Client);
+            assert!(profile.single_file);
+        }
+    }
 
     #[test]
     fn duplicate_name_is_copy_when_free() {

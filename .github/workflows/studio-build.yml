@@ -1,0 +1,304 @@
+name: Studio Build (with templates)
+
+# Manual only: never runs on push, pull request, or schedule.
+# Actions tab -> "Studio Build (with templates)" -> Run workflow ->
+# choose the studio platform (or all) -> download the finished
+# studio package artifact, templates included.
+#
+# The studio builds natively on the matching runner (no local setup
+# needed). The Windows studio/template build uses the native MSVC
+# toolchain: the 0xC0000005 startup crash fixed in Dec 2026 was
+# specific to linking Rust with mingw GNU ld from Linux; native MSVC
+# linking does not have it, and the local Linux->Windows route keeps
+# using clang/ld.lld (tools/standalone/build-windows.sh).
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Studio platform to build
+        type: choice
+        required: true
+        default: windows
+        options:
+          - windows
+          - linux
+          - mac
+          - all
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  template-windows:
+    timeout-minutes: 60
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows player template (native MSVC)
+        shell: bash
+        run: |
+          cargo build --release --locked -p rustudio-player
+          mkdir -p dist/templates
+          cp target/release/rustudio-player.exe dist/templates/windows-client.exe
+          cp target/release/rustudio-player.exe dist/templates/windows-server.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-template-windows
+          path: |
+            dist/templates/windows-client.exe
+            dist/templates/windows-server.exe
+          retention-days: 14
+
+  template-linux:
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev
+      - name: Build Linux player template
+        run: |
+          cargo build --release --locked -p rustudio-player
+          mkdir -p dist/templates
+          cp target/release/rustudio-player dist/templates/linux-client
+          cp target/release/rustudio-player dist/templates/linux-server
+          chmod +x dist/templates/linux-client dist/templates/linux-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-template-linux
+          path: |
+            dist/templates/linux-client
+            dist/templates/linux-server
+          retention-days: 14
+
+  template-mac:
+    timeout-minutes: 60
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build universal Mac client template
+        run: tools/standalone/build-mac.sh dist/templates
+      - name: Verify universal Mach-O
+        run: |
+          file dist/templates/mac-client
+          lipo -info dist/templates/mac-client
+          codesign --verify --strict dist/templates/mac-client
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-template-mac
+          path: dist/templates/mac-client
+          retention-days: 14
+
+  template-web:
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install wasi-sdk 34.0 (for Luau wasm32 build)
+        run: |
+          mkdir -p ~/.local
+          curl -fsSL https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz \
+            | tar -xz -C ~/.local
+          mv ~/.local/wasi-sdk-34.0-x86_64-linux ~/.local/wasi-sdk
+      - name: Install wasm-bindgen-cli (version from Cargo.lock)
+        run: |
+          VERSION=$(python3 - <<'PY'
+          import re
+          lock = open("Cargo.lock").read()
+          m = re.search(r'name = "wasm-bindgen"\nversion = "([^"]+)"', lock)
+          print(m.group(1))
+          PY
+          )
+          echo "wasm-bindgen $VERSION"
+          cargo install wasm-bindgen-cli --version "$VERSION" --locked
+      - name: Build Web client template
+        run: WASI_SDK_PATH="$HOME/.local/wasi-sdk" tools/standalone/build-web.sh dist/templates/web-client
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-template-web
+          path: dist/templates/web-client
+          retention-days: 14
+
+  template-android:
+    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android NDK 27 & SDK 35
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+      - name: Build all-ABI Android client template APK (unsigned)
+        run: tools/standalone/build-android.sh dist/templates
+      - name: Verify template APK contents
+        run: |
+          APK=dist/templates/android-client.apk
+          test -f "$APK"
+          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            unzip -l "$APK" | grep -q "lib/$abi/librustudio_android.so"
+          done
+          unzip -l "$APK" | grep -q 'classes.dex'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-template-android
+          path: dist/templates/android-client.apk
+          retention-days: 14
+
+  studio-windows:
+    if: inputs.platform == 'windows' || inputs.platform == 'all'
+    needs: [template-windows, template-linux, template-mac, template-web, template-android]
+    timeout-minutes: 90
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: standalone-template-windows
+          path: dist/templates
+      - uses: actions/download-artifact@v4
+        with:
+          name: standalone-template-linux
+          path: dist/templates
+      - uses: actions/download-artifact@v4
+        with:
+          name: standalone-template-mac
+          path: dist/templates
+      - uses: actions/download-artifact@v4
+        with:
+          name: standalone-template-web
+          path: dist/templates/web-client
+      - uses: actions/download-artifact@v4
+        with:
+          name: standalone-template-android
+          path: dist/templates
+      - name: Build Windows studio (native MSVC)
+        shell: bash
+        run: cargo build --release --locked -p rustudio
+      - name: Package studio with templates
+        shell: bash
+        run: |
+          tools/standalone/package-studio.sh windows \
+            dist/rustudio-studio-windows target/release/rustudio.exe
+          cat dist/rustudio-studio-windows/templates/templates.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-studio-windows
+          path: dist/rustudio-studio-windows
+          retention-days: 14
+
+  studio-linux:
+    if: inputs.platform == 'linux' || inputs.platform == 'all'
+    needs: [template-windows, template-linux, template-mac, template-web, template-android]
+    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev
+      - uses: actions/download-artifact@v4
+        with:
+          name: standalone-template-windows
+          path: dist/templates
+      - uses: actions/download-artifact@v4
+        with:
+          name: standalone-template-linux
+          path: dist/templates
+      - uses: actions/download-artifact@v4
+        with:
+          name: standalone-template-mac
+          path: dist/templates
+      - uses: actions/download-artifact@v4
+        with:
+          name: standalone-template-web
+          path: dist/templates/web-client
+      - uses: actions/download-artifact@v4
+        with:
+          name: standalone-template-android
+          path: dist/templates
+      - name: Build Linux studio
+        run: cargo build --release --locked -p rustudio
+      - name: Package studio with templates
+        run: |
+          tools/standalone/package-studio.sh linux \
+            dist/rustudio-studio-linux target/release/rustudio
+          cat dist/rustudio-studio-linux/templates/templates.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-studio-linux
+          path: dist/rustudio-studio-linux
+          retention-days: 14
+
+  studio-mac:
+    if: inputs.platform == 'mac' || inputs.platform == 'all'
+    needs: [template-windows, template-linux, template-mac, template-web, template-android]
+    timeout-minutes: 120
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: standalone-template-windows
+          path: dist/templates
+      - uses: actions/download-artifact@v4
+        with:
+          name: standalone-template-linux
+          path: dist/templates
+      - uses: actions/download-artifact@v4
+        with:
+          name: standalone-template-mac
+          path: dist/templates
+      - uses: actions/download-artifact@v4
+        with:
+          name: standalone-template-web
+          path: dist/templates/web-client
+      - uses: actions/download-artifact@v4
+        with:
+          name: standalone-template-android
+          path: dist/templates
+      - name: Build universal Mac studio app
+        run: tools/macos/bundle.sh --universal
+      - name: Package studio with templates
+        run: |
+          tools/standalone/package-studio.sh mac \
+            dist/rustudio-studio-mac target/macos/rustudio.app
+          cat dist/rustudio-studio-mac/templates/templates.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-studio-mac
+          path: dist/rustudio-studio-mac
+          retention-days: 14

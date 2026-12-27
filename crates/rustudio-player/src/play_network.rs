@@ -39,6 +39,40 @@ const MAX_GUEST_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const JOIN_TICK_BUDGET: Duration = Duration::from_millis(4);
 /// Reliable queue slots a chunked join leaves free on its link.
 const JOIN_MIN_FREE_SLOTS: usize = 64;
+/// Guest receive budget per frame on a network (QUIC) link. Applies
+/// whether or not a fixed dt is set: a standalone guest teleporting to a
+/// large place must keep drawing its loading screen between snapshot
+/// chunks instead of draining the whole join in one frame.
+const GUEST_RECV_BUDGET: Duration = Duration::from_millis(4);
+/// Most join-snapshot chunks a network guest applies in one frame
+/// (each chunk is up to `wire::JOIN_CHUNK_INSTANCES` instances). Extra
+/// chunks stay queued (one may sit in `Guest::pending_host_msg`).
+const GUEST_JOIN_CHUNKS_PER_FRAME: usize = 4;
+
+/// Where guest phase diagnostics also go, beside the standalone exe
+/// (`standalone.log`), when the standalone runtime sets it.
+static PHASE_LOG_FILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+pub(crate) fn set_phase_log_file(path: std::path::PathBuf) {
+    let _ = PHASE_LOG_FILE.set(path);
+}
+
+/// Timestamped teleport/join phase diagnostic: stderr, plus
+/// `standalone.log` beside the exe when the standalone runtime set it.
+pub(crate) fn guest_phase_log(phase: &str) {
+    let now = rustudio_core::time::SystemTime::now()
+        .duration_since(rustudio_core::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let line = format!("[teleport {now}] {phase}");
+    eprintln!("{line}");
+    if let Some(path) = PHASE_LOG_FILE.get() {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
 /// Unread in-process `HostMsg::Update` messages at which the host pauses
 /// background `StreamingTargetRadius` arrivals (while still delivering live
 /// simulation updates, character motion, remotes, and urgent min-radius parts).
@@ -1071,6 +1105,13 @@ pub(crate) struct Guest {
     /// A standalone teleport instruction from the host, for the app
     /// (loading screen / local load / failure notice).
     teleport_notice: Option<wire::StandaloneTeleport>,
+    /// Join-snapshot chunks received for the current join (diagnostics).
+    join_chunks: usize,
+    /// When the current join's first snapshot chunk arrived.
+    join_started: Option<Instant>,
+    /// One host message taken off the link but deferred to the next
+    /// frame by the per-frame join-chunk cap.
+    pending_host_msg: Option<HostMsg>,
 }
 
 impl Guest {
@@ -1128,6 +1169,9 @@ impl Guest {
             last_host_msgs_drained: 0,
             last_call_host_wake: None,
             teleport_notice: None,
+            join_chunks: 0,
+            join_started: None,
+            pending_host_msg: None,
         }
     }
 
@@ -1169,6 +1213,10 @@ impl Guest {
         self.last_host_sim_time = 0.0;
         self.char_vel_overlay = None;
         self.last_call_host_wake = None;
+        self.join_chunks = 0;
+        self.join_started = None;
+        // pending_host_msg is kept: it can only hold a deferred
+        // destination join chunk, never stale old-place traffic.
     }
 
     /// Builds the mirror's collider world the first time it is needed (a
@@ -1239,6 +1287,7 @@ impl Network {
             },
             false,
         )?;
+        guest_phase_log("join hello sent");
         Ok(Self::Guest(guest))
     }
 
@@ -1273,14 +1322,18 @@ impl Network {
         match self {
             Network::Guest(guest) => {
                 guest.reset_for_rejoin();
-                guest.link.send(
+                let sent = guest.link.send(
                     ToHost::StandaloneHello {
                         username: identity.0,
                         display_name: identity.1,
                         user_id: identity.2,
                     },
                     false,
-                )
+                );
+                if sent.is_ok() {
+                    guest_phase_log("rejoin hello sent (returning from local place)");
+                }
+                sent
             }
             Network::Host(..) => Err("not a guest".into()),
         }
@@ -1295,10 +1348,13 @@ impl Network {
         reserved: bool,
     ) -> Result<(), String> {
         match self {
-            Network::Guest(guest) => guest.link.send(
-                ToHost::StandaloneTeleport { place_id, data_json, reserved },
-                false,
-            ),
+            Network::Guest(guest) => {
+                guest_phase_log(&format!("teleport request forwarded to host (place {place_id})"));
+                guest.link.send(
+                    ToHost::StandaloneTeleport { place_id, data_json, reserved },
+                    false,
+                )
+            }
             Network::Host(..) => Err("not a guest".into()),
         }
     }
@@ -2486,7 +2542,7 @@ impl Guest {
             }
         });
         game.info("Joined the server".to_string());
-        eprintln!("Joined the server (welcome received, in game)");
+        guest_phase_log("joined destination (welcome received, in game)");
         Ok(())
     }
 
@@ -2545,6 +2601,7 @@ impl Guest {
         // destination joins exactly like a normal join. For load_local
         // the app starts the local place; for failed the app notifies.
         if let Some(tp) = frame.teleport.take() {
+            // The standalone app logs the notice when it drains it.
             if tp.failed.is_none() && !tp.load_local {
                 rustudio_engine::play_teleport::set_arrival(Some(
                     rustudio_engine::play_teleport::Arrival {
@@ -2574,8 +2631,21 @@ impl Guest {
                 return Err("Invalid Play join data".into());
             }
             acc.push(std::mem::take(&mut frame.changes))?;
+            self.join_chunks += 1;
             if frame.welcome_more {
+                if !self.link.is_local() {
+                    guest_phase_log(&format!(
+                        "join snapshot chunk {} received (more follow)",
+                        self.join_chunks
+                    ));
+                }
                 return Ok(());
+            }
+            if !self.link.is_local() {
+                guest_phase_log(&format!(
+                    "join snapshot chunk {0}/{0} received (complete)",
+                    self.join_chunks
+                ));
             }
             let player = *player;
             let (_, acc) = self.bootstrap.take().expect("chunked join");
@@ -2603,7 +2673,17 @@ impl Guest {
                 let mut acc = wire::BootstrapAcc::new(title);
                 acc.push(std::mem::take(&mut frame.changes))?;
                 self.bootstrap = Some((player, acc));
+                self.join_chunks = 1;
+                self.join_started = Some(Instant::now());
+                if !self.link.is_local() {
+                    guest_phase_log("join snapshot chunk 1 received (more follow)");
+                }
                 return Ok(());
+            }
+            self.join_chunks = 1;
+            self.join_started = Some(Instant::now());
+            if !self.link.is_local() {
+                guest_phase_log("join snapshot chunk 1/1 received (complete)");
             }
             let mirror = wire::bootstrap(title, std::mem::take(&mut frame.changes))?;
             let local_host = self.link.is_local().then_some(host);
@@ -3114,7 +3194,27 @@ impl Guest {
     /// True when unread host updates remain queued in the local transport
     /// (for example after `recv_budget` deferred draining additional packets).
     pub(crate) fn has_pending_messages(&self) -> bool {
-        self.link.in_flight() > 0
+        self.link.in_flight() > 0 || self.pending_host_msg.is_some()
+    }
+
+    /// Next host message: a chunk deferred by the per-frame cap first,
+    /// else the link.
+    fn next_host_msg(&mut self) -> Result<Option<HostMsg>, String> {
+        if let Some(msg) = self.pending_host_msg.take() {
+            return Ok(Some(msg));
+        }
+        self.link.recv()
+    }
+
+    /// Whether this message is a join-snapshot chunk (welcome header or
+    /// a bootstrap continuation), for the per-frame chunk cap.
+    fn is_join_chunk(&self, msg: &HostMsg) -> bool {
+        match msg {
+            HostMsg::WelcomeDoc { .. } => false,
+            HostMsg::Update(frame) => {
+                frame.welcome.is_some() || frame.welcome_more || self.bootstrap.is_some()
+            }
+        }
     }
 
     /// Drains queued host updates within `budget` without running a full client
@@ -3161,8 +3261,14 @@ impl Guest {
         budget: Duration,
     ) -> Result<bool, String> {
         let recv_limit = if matches!(self.link, GuestLink::Local { .. }) { 64 } else { 32 };
+        let chunk_cap = if self.link.is_local() {
+            usize::MAX
+        } else {
+            GUEST_JOIN_CHUNKS_PER_FRAME
+        };
         let start = Instant::now();
         let mut live = false;
+        let mut chunks = 0usize;
         for delivered in 0..recv_limit {
             // Budget applies during a chunked join too (play is None
             // then): draining 32 snapshot chunks in one frame froze
@@ -3170,7 +3276,14 @@ impl Guest {
             if delivered > 0 && start.elapsed() >= budget {
                 break;
             }
-            let Some(msg) = self.link.recv()? else { break };
+            let Some(msg) = self.next_host_msg()? else { break };
+            if self.is_join_chunk(&msg) {
+                chunks += 1;
+                if chunks > chunk_cap {
+                    self.pending_host_msg = Some(msg);
+                    break;
+                }
+            }
             live |= Self::msg_has_live_gameplay(&msg);
             {
                 let _s = rustudio_core::bench::scope("guest_deliver_msg");
@@ -3213,9 +3326,21 @@ impl Guest {
         is_focused: bool,
     ) -> Result<bool, String> {
         let recv_limit = if matches!(self.link, GuestLink::Local { .. }) { 64 } else { 32 };
-        let recv_budget = game.fixed_dt.is_none().then(|| Duration::from_millis(4));
+        // The budget must apply on the QUIC guest path even when a fixed
+        // dt is set (harness/standalone), or a teleport join drains up to
+        // 32 snapshot chunks in one frame and the loading screen freezes.
+        // Local in-process guests with a fixed dt keep the old unbounded
+        // drain (deterministic tests step them by hand).
+        let recv_budget = (game.fixed_dt.is_none() || !self.link.is_local())
+            .then_some(GUEST_RECV_BUDGET);
+        let chunk_cap = if self.link.is_local() {
+            usize::MAX
+        } else {
+            GUEST_JOIN_CHUNKS_PER_FRAME
+        };
         let recv_start = Instant::now();
         let mut host_msgs_drained = 0u32;
+        let mut chunks = 0usize;
         for delivered in 0..recv_limit {
             if delivered > 0 {
                 if let Some(budget) = recv_budget {
@@ -3224,7 +3349,14 @@ impl Guest {
                     }
                 }
             }
-            let Some(msg) = self.link.recv()? else { break };
+            let Some(msg) = self.next_host_msg()? else { break };
+            if self.is_join_chunk(&msg) {
+                chunks += 1;
+                if chunks > chunk_cap {
+                    self.pending_host_msg = Some(msg);
+                    break;
+                }
+            }
             host_msgs_drained += 1;
             {
                 let _s = rustudio_core::bench::scope("guest_deliver_msg");

@@ -265,13 +265,25 @@ fn slot_key_candidates(bytes: &[u8]) -> Vec<PayloadKey> {
         .collect()
 }
 
-/// Patches `key` (split and masked) into the key slot inside a template
-/// copy. Prefers the one unpatched slot; a single already-patched slot
-/// is re-patched (re-exporting over a previous standalone). Anything
-/// else — no slot (a template built before session keys), or several
-/// candidates — is an error rather than a guess.
-pub(crate) fn patch_key_slot(exe: &mut [u8], key: &PayloadKey) -> Result<(), String> {
+/// Patches `key` (split and masked) into every key slot inside a
+/// template copy. Normally there is exactly one slot, but a universal
+/// Mac binary carries one per architecture slice and an Android
+/// template one per ABI `.so`; every slice must recover the same
+/// session key, so all unpatched slots are patched with the same key
+/// (fresh random shares each). When no unpatched slot remains, every
+/// already-patched slot is re-patched (re-exporting over a previous
+/// standalone). No slot at all (a template built before session keys)
+/// is an error rather than a plain export.
+pub fn patch_payload_key_slot(exe: &mut [u8], key: &PayloadKey) -> Result<(), String> {
     let offsets = slot_offsets(exe);
+    if offsets.is_empty() {
+        return Err(
+            "template has no payload key slot (built before per-session keys); \
+             rebuild the template (obfuscation is mandatory, there is no \
+             unobfuscated export)"
+                .to_string(),
+        );
+    }
     let unpatched: Vec<usize> = offsets
         .iter()
         .copied()
@@ -281,25 +293,16 @@ pub(crate) fn patch_key_slot(exe: &mut [u8], key: &PayloadKey) -> Result<(), Str
                 .all(|byte| *byte == 0)
         })
         .collect();
-    let offset = match (unpatched.as_slice(), offsets.as_slice()) {
-        ([only], _) => *only,
-        ([], [only]) => *only,
-        ([], []) => {
-            return Err(
-                "template executable has no payload key slot (built before per-session                  keys); rebuild the template (obfuscation is mandatory, there is no                  unobfuscated export)"
-                    .to_string(),
-            )
-        }
-        _ => {
-            return Err(format!(
-                "template executable has {} ambiguous payload key slots; refusing to guess",
-                offsets.len()
-            ))
-        }
+    let targets = if unpatched.is_empty() {
+        &offsets
+    } else {
+        &unpatched
     };
-    let (stored_a, stored_b) = encode_shares(key);
-    exe[offset + MARKER_LEN..offset + MARKER_LEN + 32].copy_from_slice(&stored_a);
-    exe[offset + MARKER_LEN + 32..offset + SLOT_LEN].copy_from_slice(&stored_b);
+    for &offset in targets {
+        let (stored_a, stored_b) = encode_shares(key);
+        exe[offset + MARKER_LEN..offset + MARKER_LEN + 32].copy_from_slice(&stored_a);
+        exe[offset + MARKER_LEN + 32..offset + SLOT_LEN].copy_from_slice(&stored_b);
+    }
     Ok(())
 }
 
@@ -612,6 +615,44 @@ pub fn unpack_payload(bytes: &[u8]) -> Result<Payload, String> {
     unpack_frame(&bytes[start..], &keys)
 }
 
+/// Opens a bare payload frame whose session key slot lives in separate
+/// `carrier` bytes. This is the Web/Android shape: a wasm module
+/// cannot carry an appended frame (trailing bytes fail validation)
+/// and an APK keeps the frame as an asset, so the frame travels
+/// beside the binary that carries the patched key slot (the `.wasm`
+/// bytes / the native `.so` bytes). The MAC still decides which slot
+/// candidate, if any, opens the frame.
+pub fn unpack_payload_frame_with_carrier(
+    carrier: &[u8],
+    frame: &[u8],
+) -> Result<Payload, String> {
+    let start = frame_start(frame).ok_or_else(|| "no standalone payload found".to_string())?;
+    if start != 0 {
+        return Err("payload frame has leading bytes".to_string());
+    }
+    let keys = slot_key_candidates(carrier);
+    unpack_frame(frame, &keys)
+}
+
+/// Bytes form of [`append_payload_to_exe`]: patches `key` into every
+/// key slot in a copy of `carrier` (stripping any frame already
+/// appended) and appends the packed payload frame. Used for the Mac
+/// `.app` executable (Mach-O overlay) and by tests; Web/Android patch
+/// the slot and ship the frame separately instead.
+pub fn embed_payload_in_carrier_bytes(
+    carrier: &[u8],
+    payload: &Payload,
+    key: &PayloadKey,
+) -> Result<Vec<u8>, String> {
+    let mut exe = carrier.to_vec();
+    if let Some(start) = frame_start(&exe) {
+        exe.truncate(start);
+    }
+    patch_payload_key_slot(&mut exe, key)?;
+    exe.extend_from_slice(&pack_payload(payload, Some(key))?);
+    Ok(exe)
+}
+
 /// Copies the template executable to `out` with the payload appended. A
 /// payload already appended to the template is stripped first, so
 /// re-exporting over a previous standalone replaces it. Obfuscation is
@@ -633,7 +674,7 @@ pub fn append_payload_to_exe(
     let key = key.ok_or_else(|| {
         "payload obfuscation is mandatory and needs a session key".to_string()
     })?;
-    patch_key_slot(&mut exe, key)?;
+    patch_payload_key_slot(&mut exe, key)?;
     exe.extend_from_slice(&pack_payload(payload, Some(key))?);
     if let Some(parent) = out.parent() {
         if !parent.as_os_str().is_empty() {
@@ -780,6 +821,8 @@ mod tests {
                 profile,
                 places: vec![entry.clone()],
                 main_place_id: 7,
+                play_offline_only: false,
+                connect_greyed: false,
             },
             places: vec![(entry, b"old rbxl".to_vec())],
             assets: Vec::new(),

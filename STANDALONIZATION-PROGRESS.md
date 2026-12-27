@@ -115,3 +115,72 @@ Evidence: new guest teleport there-and-back regression test passes
 pass; standalone crate tests pass. Real UDP client->server teleport
 not reproducible in this VM (UDP seccomp-blocked); in-process local
 link only, not client-verified.
+
+## Slice B: Mac/Web/Android export plumbing (2026-12-26)
+Platforms Mac/Web/Android added (serde-additive; old profiles load).
+Rules enforced in export + UI: Mac Client-only single-file .app, Web
+Client-only one .html (no folder toggle, manifest
+play_offline_only/connect_greyed), Android Client-only signed .apk
+(all ABIs). Mac: universal Mach-O template -> .app bundle, payload
+overlay append (all key slots patched, one per slice), Info.plist,
+icon.icns from profile icon, ad-hoc codesign/rcodesign AFTER append
+with payload re-read verification (unsigned + warning when no
+signer). Web: wasm+glue+payload frame embedded base64 in one .html,
+key slot patched in wasm, frame handed to runtime via JS globals;
+IndexedDB DataStore/config storage bridge in rustudio-web
+(preload cache + async flush; engine wiring is player-runtime side).
+Android: template APK payload-asset injection, key slot patched in
+every ABI .so, binary-manifest package/label rewrite, icon replace,
+old signature stripped, zipalign-on-write, apksigner with
+per-computer key (generated first studio start via keytool, 30y
+validity, auto-renew inside last year; renewed key = new signing
+identity, installed apps must reinstall; NO shared/default key,
+export fails clearly without keytool/apksigner).
+Templates: templates.json catalogs mac/web/android as built or
+not-built with reason; package script includes them from
+dist/templates/ when present; missing-template export error names
+the build script. Build scripts tools/standalone/build-{mac,web,
+android}.sh + CI workflow standalone-templates.yml (macos-latest /
+ubuntu web / ubuntu android jobs).
+Template build state in this VM: mac-client NOT BUILT (no Darwin SDK;
+cross-build needs user-supplied SDKROOT, Apple SDKs are not
+downloaded from unofficial sources — CI macos job builds it);
+web-client: see wasm attempt note below; android-client.apk NOT
+BUILT (no JDK/NDK/Android SDK in VM — CI android job builds it).
+Web toolchain attempt in VM: wasm32 target added, wasi-sdk 34.0 +
+wasm-bindgen-cli 0.2.130 (prebuilt) installed; cargo check and cargo
+build -p rustudio-web --target wasm32-unknown-unknown both pass
+(dev profile build 23m40s; release template build via build-web.sh
+not run in VM). wasm-bindgen glue generated from the built module:
+player.js + player_bg.wasm, no snippets/relative imports, so the
+single-file .html Blob-import boot works structurally. Exported
+.html not browser-run; web standalone boot wiring (payload ->
+player) is player-runtime side, storage/payload accessor provided
+in rustudio-web::standalone_storage. Android template NOT BUILT in
+VM (no JDK/NDK/SDK; not downloaded), Mac template NOT BUILT (no
+Darwin SDK); both have CI jobs. Standalone crate: 27 tests pass.
+
+## Edit round 5 (2026-12-26/27)
+1 client teleport freeze: QUIC Link::recv dropped co-queued second
+message (reliable teleport/snapshot chunks lost on real connections);
+recv drops nothing now, regression test; guest phase logging to
+stderr + standalone.log; join chunk budget always on QUIC, max 4
+chunks/frame; loading clears only after destination joined + gate.
+2 loading screens: shared tilted-squares logo (menu = loading),
+TeleportService minimum 300ms + 2 frames "Teleporting" all modes
+(parked requests/min-display, no frame sleep).
+3 generated UserId: empty profile default -> OS-random 10-digit,
+persisted config/IndexedDB, profile/Config override.
+4 Mac .app single-file Client-only export plumbing + build-mac.sh +
+CI; template not built in VM (no Darwin SDK; unofficial SDKs refused).
+5 Web single .html only, Play Offline only, Play+Connect greyed,
+IndexedDB storage bridge; wasm dev build proven, release template
+build attempted in VM; browser boot not verified.
+6 Android signed APK Client-only export plumbing, per-computer
+signing key generated first studio start, renewal check every start
+(30y validity, renew last year), build-android.sh all ABIs + CI;
+template not built in VM (no JDK/NDK/SDK).
+Evidence: standalone 27 tests, recv regression, guest teleport
+there-and-back, UserId tests, Linux release, Windows clang/lld
+release no mingw DLL imports. Maintainer-name grep zero.
+Not client-verified.

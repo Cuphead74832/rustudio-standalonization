@@ -417,26 +417,26 @@ impl Link {
     pub fn recv(&self) -> Result<Option<Vec<u8>>, String> {
         // Alternate polling priority between reliable and unreliable inbound queues so
         // heavy traffic on one cannot starve the other, while preserving FIFO order
-        // within each queue.
+        // within each queue. The second queue is polled only when the first yields
+        // no message: polling both unconditionally and returning the first dropped
+        // the second message whenever both were ready in the same call (a reliable
+        // teleport/join frame racing an unreliable datagram froze the guest).
         let reliable_first = self.channels.poll_toggle.fetch_xor(true, Ordering::Relaxed);
-
-        let (first, second) = if reliable_first {
-            (self.try_recv_reliable(), self.try_recv_unreliable())
+        let polled = if reliable_first {
+            poll_two_queues(
+                || self.try_recv_reliable(),
+                || self.try_recv_unreliable(),
+            )
         } else {
-            (self.try_recv_unreliable(), self.try_recv_reliable())
+            poll_two_queues(
+                || self.try_recv_unreliable(),
+                || self.try_recv_reliable(),
+            )
         };
-
-        match first {
+        match polled {
             QueuePoll::Message(data) => Ok(Some(data)),
-            QueuePoll::Empty => match second {
-                QueuePoll::Message(data) => Ok(Some(data)),
-                QueuePoll::Empty | QueuePoll::Disconnected => Ok(None),
-            },
-            QueuePoll::Disconnected => match second {
-                QueuePoll::Message(data) => Ok(Some(data)),
-                QueuePoll::Empty => Ok(None),
-                QueuePoll::Disconnected => Err(self.channels.disconnect_reason()),
-            },
+            QueuePoll::Empty => Ok(None),
+            QueuePoll::Disconnected => Err(self.channels.disconnect_reason()),
         }
     }
 
@@ -463,6 +463,29 @@ enum QueuePoll {
     Message(Vec<u8>),
     Empty,
     Disconnected,
+}
+
+/// Polls `first`, and `second` only when the first queue has no message
+/// ready, so a message is never taken from a queue and then discarded.
+/// Disconnect is reported only once both queues are disconnected and
+/// drained; one disconnected queue with the other merely empty (or still
+/// holding a message) is not yet a disconnect.
+fn poll_two_queues(
+    first: impl FnOnce() -> QueuePoll,
+    second: impl FnOnce() -> QueuePoll,
+) -> QueuePoll {
+    match first() {
+        QueuePoll::Message(data) => QueuePoll::Message(data),
+        QueuePoll::Empty => match second() {
+            QueuePoll::Message(data) => QueuePoll::Message(data),
+            QueuePoll::Empty | QueuePoll::Disconnected => QueuePoll::Empty,
+        },
+        QueuePoll::Disconnected => match second() {
+            QueuePoll::Message(data) => QueuePoll::Message(data),
+            QueuePoll::Empty => QueuePoll::Empty,
+            QueuePoll::Disconnected => QueuePoll::Disconnected,
+        },
+    }
 }
 
 /// Wrapper preventing invite strings from leaking via `Debug`.
@@ -2021,6 +2044,53 @@ mod tests {
             "unexpected disconnect reason: {err}"
         );
         rogue.join().unwrap();
+    }
+
+    #[test]
+    fn recv_both_queues_ready_drops_neither_message() {
+        // Regression: recv used to poll both queues and return the first
+        // message, discarding the second whenever both were ready.
+        let (rel_tx, mut rel_rx) = mpsc::channel::<Vec<u8>>(4);
+        let (unrel_tx, mut unrel_rx) = mpsc::channel::<Vec<u8>>(4);
+        rel_tx.try_send(b"reliable".to_vec()).unwrap();
+        unrel_tx.try_send(b"unreliable".to_vec()).unwrap();
+        fn poll(rx: &mut mpsc::Receiver<Vec<u8>>) -> QueuePoll {
+            match rx.try_recv() {
+                Ok(data) => QueuePoll::Message(data),
+                Err(mpsc::error::TryRecvError::Empty) => QueuePoll::Empty,
+                Err(mpsc::error::TryRecvError::Disconnected) => QueuePoll::Disconnected,
+            }
+        }
+        // Reliable first: the unreliable message stays queued for the
+        // next call (alternating priority), not dropped.
+        let toggle = AtomicBool::new(true);
+        let mut recv = |rel_rx: &mut mpsc::Receiver<Vec<u8>>,
+                        unrel_rx: &mut mpsc::Receiver<Vec<u8>>| {
+            if toggle.fetch_xor(true, Ordering::Relaxed) {
+                poll_two_queues(|| poll(rel_rx), || poll(unrel_rx))
+            } else {
+                poll_two_queues(|| poll(unrel_rx), || poll(rel_rx))
+            }
+        };
+        match recv(&mut rel_rx, &mut unrel_rx) {
+            QueuePoll::Message(data) => assert_eq!(data, b"reliable"),
+            _ => panic!("first recv must yield the reliable message"),
+        }
+        match recv(&mut rel_rx, &mut unrel_rx) {
+            QueuePoll::Message(data) => assert_eq!(data, b"unreliable"),
+            _ => panic!("second recv must yield the queued unreliable message"),
+        }
+        // Both empty but connected: no message, no disconnect.
+        assert!(matches!(recv(&mut rel_rx, &mut unrel_rx), QueuePoll::Empty));
+        // One queue disconnected, the other empty: still not a disconnect.
+        drop(rel_tx);
+        assert!(matches!(recv(&mut rel_rx, &mut unrel_rx), QueuePoll::Empty));
+        // Both disconnected and drained: disconnect.
+        drop(unrel_tx);
+        assert!(matches!(
+            recv(&mut rel_rx, &mut unrel_rx),
+            QueuePoll::Disconnected
+        ));
     }
 
     #[test]

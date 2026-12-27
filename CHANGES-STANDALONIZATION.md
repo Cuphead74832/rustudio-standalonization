@@ -22,6 +22,17 @@ Modifications in this fork, for personal game preservation:
   tolerant), `IsStudio()` false, no internet fetching.
 - Local Team Create: host/join a session from the home page over TCP
   (whole-place sync).
+- Mac/Web/Android export targets (Client-only, always single-file):
+  Mac `.app` bundle (universal template, payload overlay, ad-hoc
+  signing after append), Web single self-contained `.html` (wasm +
+  glue + payload embedded, hosting disabled in the manifest,
+  IndexedDB DataStore/config persistence), Android signed `.apk`
+  (all ABIs, payload asset injection, per-computer signing key
+  generated on first studio start and auto-renewed; no shared key).
+  Template build scripts in `tools/standalone/build-{mac,web,
+  android}.sh`, CI in `.github/workflows/standalone-templates.yml`;
+  `templates/templates.json` catalogs templates a package did not
+  build, with the reason.
 
 Windows build fix (2026-12-25): Windows exes must be linked with
 clang + ld.lld and a static mingw runtime
@@ -102,3 +113,22 @@ Edit round 2 (2026-12-26, the test report):
   purchase prompts say "This purchase is emulated, you will not be
   charged. Enjoy :)" (regular, bulk, and subscription prompts;
   Studio text unchanged).
+- Edit round 5: client teleport freeze root-caused deeper — the QUIC
+  link's recv polled both reliable and unreliable queues and dropped
+  the second message whenever both were ready, losing teleport
+  notices/snapshot chunks on real connections (invisible to the
+  local-link test); recv now drops nothing (regression test). Guest
+  teleport phase logging added; loading no longer clears before the
+  destination join completes. Loading screens show the same
+  tilted-squares logo as the main menu, and TeleportService holds at
+  least 300 ms on the "Teleporting" screen (parked requests, minimum
+  display gate) so it is always seen. Empty profile UserId now
+  generates a persistent OS-random 10-digit UserId on standalone
+  startup (config/IndexedDB), unless Config or the profile sets one.
+  Mac (single-file .app, Client only), Web (single-file .html only,
+  Play Offline only with Connect greyed, IndexedDB saves, no Server)
+  and Android (signed APK, no Server, per-computer signing key
+  generated on first studio start with automatic renewal checks)
+  export platforms added with build scripts and a CI template
+  workflow; templates not built for a package are catalogued absent
+  in templates.json with the export UI explaining how to build them.

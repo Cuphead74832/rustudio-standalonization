@@ -18,7 +18,8 @@
 //!
 //! Client template: joinscript-style menu (Play / Play Offline / Connect /
 //! Config, in that order; Play and Connect vanish when the profile
-//! disallows multiplayer). Play hosts a server on the default port and
+//! disallows multiplayer, and are greyed out on the web platform, where
+//! only Play Offline and Config work). Play hosts a server on the default port and
 //! joins it locally; Play Offline opens no sockets at all; Connect joins
 //! a standalone server by ip:port; Config edits username/display/UserId
 //! when the profile allows it, persisted beside the exe (read-only
@@ -40,7 +41,13 @@
 //! connection stays open for the return (other players who teleport to
 //! the same place do NOT meet there — each loads their own copy; that is
 //! the known limit of this mode). A missing place file fires
-//! TeleportInitFailed and the player stays.
+//! TeleportInitFailed and the player stays. Every teleport shows the
+//! loading screen (same logo as the menu) for at least 300 ms and at
+//! least two drawn frames before it proceeds or completes visually;
+//! offline teleports keep their existing 500 ms. When the profile sets
+//! no default UserId, a random 10-digit one is generated once and
+//! persisted in the standalone config, so the player keeps the same
+//! identity across launches (a Config edit overrides it).
 
 #[cfg(target_arch = "wasm32")]
 mod stub {
@@ -71,7 +78,7 @@ mod imp {
     use rustudio_engine::play_teleport::{Arrival, Request};
     use rustudio_engine::runtime::RunMode;
     use rustudio_engine::standalone::TeleportMode as EngineTeleportMode;
-    use rustudio_standalone::{Payload, TemplateKind, TeleportMode};
+    use rustudio_standalone::{Payload, TargetPlatform, TemplateKind, TeleportMode};
 
     use crate::game::{Game, GameHost};
     use crate::play::network::{tick_host, Network, Peer, PeerLink};
@@ -89,9 +96,129 @@ mod imp {
         username: String,
         display_name: String,
         user_id: i64,
+        /// Generated 10-digit UserId, minted on first startup when the
+        /// profile sets no default and persisted here so the identity
+        /// is stable across launches. This config load/save pair
+        /// (`detect` / `save_config`, `standalone-config.json` beside
+        /// the exe) is the persistence point; a web build backs the
+        /// same `Config` with IndexedDB instead of the file.
+        generated_user_id: i64,
         port: u16,
         connect_host: String,
         connect_port: u16,
+    }
+
+    /// Generated UserIds are 10-digit (fits the i64 identity type).
+    const GENERATED_USER_ID_MIN: i64 = 1_000_000_000;
+    const GENERATED_USER_ID_MAX: i64 = 9_999_999_999;
+
+    fn is_generated_user_id(id: i64) -> bool {
+        (GENERATED_USER_ID_MIN..=GENERATED_USER_ID_MAX).contains(&id)
+    }
+
+    /// OS-random 10-digit UserId.
+    fn random_user_id(rng: &mut impl rand::Rng) -> i64 {
+        rng.gen_range(GENERATED_USER_ID_MIN..=GENERATED_USER_ID_MAX)
+    }
+
+    /// Where the default identity's UserId comes from at startup.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum UserIdSource {
+        /// The profile sets a default: it wins, nothing is generated.
+        Profile(i64),
+        /// A previously generated id persisted in the config.
+        Stored(i64),
+        /// No profile default and no usable stored id: generate one
+        /// and persist it in the config.
+        GenerateAndPersist,
+    }
+
+    fn user_id_source(profile_default: i64, stored_generated: i64) -> UserIdSource {
+        if profile_default != 0 {
+            UserIdSource::Profile(profile_default)
+        } else if is_generated_user_id(stored_generated) {
+            UserIdSource::Stored(stored_generated)
+        } else {
+            UserIdSource::GenerateAndPersist
+        }
+    }
+
+    /// Minimum time the teleport loading screen stays up (and at least
+    /// two drawn frames) before a teleport proceeds or completes
+    /// visually, in every mode. Never slept through in a frame: the
+    /// request/notice/completion is parked until the gate opens.
+    const TELEPORT_MIN_LOADING: Duration = Duration::from_millis(300);
+
+    /// Loading-screen display gate: when it started, how many frames
+    /// the overlay has actually drawn, and the minimum display time.
+    #[derive(Clone, Copy)]
+    struct LoadingGate {
+        since: Option<Instant>,
+        frames_drawn: u32,
+        min: Duration,
+    }
+
+    impl LoadingGate {
+        fn new() -> Self {
+            Self { since: None, frames_drawn: 0, min: Duration::ZERO }
+        }
+
+        /// Starts (or continues) a loading display. Re-showing while
+        /// already up (teleport phases: parked, forwarded, notice,
+        /// joined) keeps the original start and frame count, so the
+        /// minimum is measured from when the player first saw it.
+        fn show(&mut self, min: Duration, now: Instant) {
+            if self.since.is_none() {
+                self.since = Some(now);
+                self.frames_drawn = 0;
+                self.min = min;
+            } else if min > self.min {
+                self.min = min;
+            }
+        }
+
+        fn note_frame(&mut self) {
+            self.frames_drawn = self.frames_drawn.saturating_add(1);
+        }
+
+        /// The minimum display has been satisfied: enough time AND at
+        /// least two frames actually drawn. A zero minimum (joining,
+        /// leaving) is always satisfied.
+        fn met(&self, now: Instant) -> bool {
+            if self.min.is_zero() {
+                return true;
+            }
+            self.frames_drawn >= 2
+                && self.since.is_some_and(|since| now.duration_since(since) >= self.min)
+        }
+
+        fn elapsed(&self, now: Instant) -> Duration {
+            self.since.map_or(Duration::ZERO, |since| now.duration_since(since))
+        }
+
+        fn clear(&mut self) {
+            *self = Self::new();
+        }
+    }
+
+    /// Timestamped teleport phase diagnostic: stderr plus
+    /// `standalone.log` beside the exe (best effort, read-only
+    /// tolerant like the config).
+    fn teleport_log(rt: &Runtime, phase: &str) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let line = format!("[teleport {now}] {phase}");
+        eprintln!("{line}");
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(rt.exe_dir.join("standalone.log"))
+        {
+            let _ = writeln!(file, "{line}");
+        }
     }
 
     struct Runtime {
@@ -111,6 +238,12 @@ mod imp {
         config: Mutex<Config>,
         icon_bytes: Option<Vec<u8>>,
         cli_port: Option<u16>,
+        /// Web platform: Play/Connect are greyed out in the menu (no
+        /// sockets in the browser), Play Offline and Config stay.
+        /// Set in `detect` from the profile's platform (web export)
+        /// or the wasm cfg; the web shell can also set it through
+        /// `StandaloneApp::set_web_platform`.
+        web_platform: bool,
     }
 
     static RUNTIME: OnceLock<RwLock<Option<Arc<Runtime>>>> = OnceLock::new();
@@ -454,10 +587,24 @@ mod imp {
             },
             server_template: profile.template == TemplateKind::Server,
         });
-        let config = std::fs::read_to_string(exe_dir.join("standalone-config.json"))
+        let mut config = std::fs::read_to_string(exe_dir.join("standalone-config.json"))
             .ok()
             .and_then(|text| serde_json::from_str::<Config>(&text).ok())
             .unwrap_or_default();
+        // No profile default UserId: a generated 10-digit id, persisted
+        // in the config so it is the same across launches. A Config
+        // edit still overrides it (config_identity), and a profile
+        // default, when set, wins and nothing is generated.
+        let (default_user_id, generated_now) =
+            match user_id_source(profile.default_user_id, config.generated_user_id) {
+                UserIdSource::Profile(id) => (id, false),
+                UserIdSource::Stored(id) => (id, false),
+                UserIdSource::GenerateAndPersist => {
+                    let id = random_user_id(&mut rand::rngs::OsRng);
+                    config.generated_user_id = id;
+                    (id, true)
+                }
+            };
         let username = if profile.default_username.trim().is_empty() {
             "Player".to_string()
         } else {
@@ -477,15 +624,7 @@ mod imp {
             creator: profile.creator.clone(),
             game_id: profile.game_id,
             main_place_id,
-            default_identity: (
-                username,
-                display,
-                if profile.default_user_id != 0 {
-                    profile.default_user_id as i64
-                } else {
-                    1
-                },
-            ),
+            default_identity: (username, display, default_user_id),
             allow_config_identity: profile.allow_config_identity,
             allow_multiplayer: profile.allow_multiplayer,
             single_file: profile.single_file,
@@ -496,7 +635,15 @@ mod imp {
             config: Mutex::new(config),
             icon_bytes,
             cli_port,
+            web_platform: profile.platform == TargetPlatform::Web
+                || payload.manifest.play_offline_only
+                || payload.manifest.connect_greyed
+                || cfg!(target_arch = "wasm32"),
         });
+        if generated_now {
+            save_config(&rt);
+        }
+        crate::play::network::set_phase_log_file(rt.exe_dir.join("standalone.log"));
         *RUNTIME
             .get_or_init(|| RwLock::new(None))
             .write()
@@ -572,6 +719,12 @@ mod imp {
         rendered_id: u64,
         has_local: bool,
         port: u16,
+        /// Teleports that move the local player, parked until the
+        /// loading screen has been up for the minimum display time.
+        /// Instances keep ticking while these wait; guest-only
+        /// teleports are never parked here (the guest gates its own
+        /// loading screen). (source instance, request, parked at)
+        pending_teleports: Vec<(u64, Request, Instant)>,
     }
 
     fn live_ids(rt: &Runtime, place_id: u64) -> Option<(u64, u64)> {
@@ -774,6 +927,32 @@ mod imp {
             }
         }
 
+        /// Whether a parked local-moving teleport is waiting for the
+        /// loading-screen gate.
+        fn has_pending_local_teleport(&self) -> bool {
+            !self.pending_teleports.is_empty()
+        }
+
+        /// Drops parked teleports (leaving): they must not fire while
+        /// the session closes.
+        fn cancel_pending_teleports(&mut self) {
+            if !self.pending_teleports.is_empty() {
+                self.pending_teleports.clear();
+                rustudio_engine::play_teleport::set_in_flight(false);
+            }
+        }
+
+        fn is_local_moving(&self, rt: &Runtime, src_id: u64, req: &Request) -> bool {
+            self.has_local
+                && src_id == self.rendered_id
+                && req.user_ids.contains(&(config_identity(rt).2 as u64))
+        }
+
+        /// `release_parked`: the app's loading gate is satisfied, so
+        /// teleports parked on earlier ticks may proceed now. A
+        /// local-moving teleport that arrives this tick is always
+        /// parked first, so it gets its own minimum display.
+        #[allow(clippy::too_many_arguments)]
         fn tick(
             &mut self,
             rt: &Runtime,
@@ -782,6 +961,7 @@ mod imp {
             ctx: &egui::Context,
             dt: f32,
             shift: bool,
+            release_parked: bool,
         ) {
             self.accept_new(rt, rendered, host);
             self.poll_limbo(rt, rendered, host);
@@ -827,15 +1007,48 @@ mod imp {
                     self.instances[idx2].peers = peers;
                 }
                 // A server script's TeleportAsync in this instance.
-                if let Some(req) = rustudio_engine::play_teleport::take_request() {
-                    rustudio_engine::play_teleport::set_in_flight(true);
-                    requests.push((id, req));
+                // While a local teleport is parked, leave further
+                // requests queued in the engine: they park behind
+                // their own loading display once this one proceeds.
+                if self.pending_teleports.is_empty() {
+                    if let Some(req) = rustudio_engine::play_teleport::take_request() {
+                        rustudio_engine::play_teleport::set_in_flight(true);
+                        requests.push((id, req));
+                    }
+                }
+            }
+            let mut to_process: Vec<(u64, Request)> = Vec::new();
+            if release_parked {
+                for (src_id, req, parked_at) in self.pending_teleports.drain(..) {
+                    teleport_log(
+                        rt,
+                        &format!(
+                            "host local teleport released after {} ms loading (place {})",
+                            parked_at.elapsed().as_millis(),
+                            req.place_id
+                        ),
+                    );
+                    to_process.push((src_id, req));
                 }
             }
             for (src_id, req) in requests {
+                if self.is_local_moving(rt, src_id, &req) {
+                    teleport_log(
+                        rt,
+                        &format!(
+                            "host local teleport parked for loading screen (place {})",
+                            req.place_id
+                        ),
+                    );
+                    self.pending_teleports.push((src_id, req, Instant::now()));
+                } else {
+                    to_process.push((src_id, req));
+                }
+            }
+            for (src_id, req) in to_process {
                 self.process_teleport(rt, rendered, host, src_id, req);
             }
-            rustudio_engine::play_teleport::set_in_flight(false);
+            rustudio_engine::play_teleport::set_in_flight(!self.pending_teleports.is_empty());
             self.unload_empty(rt, host);
         }
 
@@ -1260,7 +1473,31 @@ mod imp {
         icon: Option<egui::TextureHandle>,
         icon_tried: bool,
         guest_local_return: u64,
-        started: Instant,
+        /// Loading-screen minimum-display gate (teleports).
+        loading_gate: LoadingGate,
+        /// A join/teleport is in progress: loading must not clear
+        /// until the destination has actually joined.
+        join_pending: bool,
+        /// The destination join is armed (notice received and old
+        /// session dropped, rejoin hello sent, or initial connect):
+        /// `game.is_playing()` now means the destination joined, not
+        /// the old place still running. This is what the old
+        /// clear-if-is_playing check got wrong when it ran before the
+        /// teleport notice was drained.
+        join_armed: bool,
+        /// Guest client-initiated teleport parked until the loading
+        /// gate opens, then forwarded to the host.
+        parked_guest_request: Option<(u64, Option<String>, bool)>,
+        /// Guest LocalTeleport notice parked until the gate opens,
+        /// then the place loads locally.
+        parked_notice: Option<crate::play::network::StandaloneTeleport>,
+        /// GuestLocal return teleport parked until the gate opens,
+        /// then the rejoin hello is sent.
+        parked_return: Option<Request>,
+        /// Host local-moving teleport parked in the manager.
+        host_teleport_pending: bool,
+        /// Web platform: Play/Connect greyed out (see Runtime).
+        web_platform: bool,
         /// Leave was chosen in a locally-hosted/offline session: keep
         /// ticking while the session closes gracefully (BindToClose),
         /// then unload to the menu. Guests leave at once (disconnect).
@@ -1271,6 +1508,7 @@ mod imp {
         fn new(rt: Arc<Runtime>) -> Self {
             let cfg = rt.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let identity = config_identity(&rt);
+            let web_platform = rt.web_platform;
             Self {
                 connect_host: if cfg.connect_host.is_empty() {
                     "127.0.0.1".into()
@@ -1295,9 +1533,63 @@ mod imp {
                 icon: None,
                 icon_tried: false,
                 guest_local_return: 0,
-                started: Instant::now(),
+                loading_gate: LoadingGate::new(),
+                join_pending: false,
+                join_armed: false,
+                parked_guest_request: None,
+                parked_notice: None,
+                parked_return: None,
+                host_teleport_pending: false,
+                web_platform,
                 leaving: false,
             }
+        }
+
+        /// Integration point for the web shell / a future web export
+        /// profile: grey out Play and Connect in the menu.
+        pub fn set_web_platform(&mut self, web: bool) {
+            self.web_platform = web;
+        }
+
+        fn phase_log(&self, phase: &str) {
+            teleport_log(&self.rt, phase);
+        }
+
+        /// Shows (or continues) the loading screen. Teleports pass
+        /// `TELEPORT_MIN_LOADING`; joining/leaving pass zero.
+        fn show_loading(&mut self, text: &str, min: Duration) {
+            self.loading_gate.show(min, Instant::now());
+            self.loading = Some(text.to_string());
+        }
+
+        fn loading_gate_met(&self) -> bool {
+            self.loading_gate.met(Instant::now())
+        }
+
+        fn clear_loading(&mut self, why: &str) {
+            if self.loading.is_some() {
+                self.phase_log(&format!(
+                    "loading cleared ({why}, shown {} ms, {} frames)",
+                    self.loading_gate.elapsed(Instant::now()).as_millis(),
+                    self.loading_gate.frames_drawn
+                ));
+            }
+            self.loading = None;
+            self.loading_gate.clear();
+            self.join_pending = false;
+            self.join_armed = false;
+        }
+
+        /// Failure/leave: every parked teleport is dropped.
+        fn clear_teleport_pending(&mut self) {
+            self.parked_guest_request = None;
+            self.parked_notice = None;
+            self.parked_return = None;
+            self.host_teleport_pending = false;
+            if let Some(manager) = self.manager.as_mut() {
+                manager.cancel_pending_teleports();
+            }
+            rustudio_engine::play_teleport::set_in_flight(false);
         }
 
         pub fn is_server_template(&self) -> bool {
@@ -1339,6 +1631,7 @@ mod imp {
         }
 
         fn to_menu(&mut self, game: &mut Game, host: &mut dyn GameHost) {
+            self.clear_teleport_pending();
             if let Some(mut manager) = self.manager.take() {
                 manager.shutdown(game, host);
             }
@@ -1350,7 +1643,7 @@ mod imp {
             rustudio_engine::play_teleport::set_in_flight(false);
             rustudio_engine::play_teleport::set_arrival(None);
             self.kind = Kind::None;
-            self.loading = None;
+            self.clear_loading("back to menu");
             self.leaving = false;
             self.screen = Screen::Menu;
             self.reset_doc(game, self.rt.main_place_id);
@@ -1373,6 +1666,10 @@ mod imp {
         }
 
         fn start_host(&mut self, game: &mut Game, host: &mut dyn GameHost) {
+            if self.web_platform {
+                self.notice = Some("Multiplayer is not available in the web version.".into());
+                return;
+            }
             let want_port = self
                 .rt
                 .cli_port
@@ -1420,6 +1717,7 @@ mod imp {
                 rendered_id: 1,
                 has_local: true,
                 port,
+                pending_teleports: Vec::new(),
             });
             self.kind = Kind::Host;
             self.screen = Screen::InGame;
@@ -1430,6 +1728,10 @@ mod imp {
         }
 
         fn start_connect(&mut self, game: &mut Game, host: &mut dyn GameHost) {
+            if self.web_platform {
+                self.notice = Some("Multiplayer is not available in the web version.".into());
+                return;
+            }
             let host_text = self.connect_host.trim().to_string();
             let port: u16 = self.connect_port.trim().parse().unwrap_or(DEFAULT_PORT);
             let addr: SocketAddr = match format!("{host_text}:{port}").parse() {
@@ -1461,7 +1763,9 @@ mod imp {
                     self.guest = Some(network);
                     self.kind = Kind::Guest;
                     self.screen = Screen::InGame;
-                    self.loading = Some(format!("Joining {addr}"));
+                    self.show_loading(&format!("Joining {addr}"), Duration::ZERO);
+                    self.join_pending = true;
+                    self.join_armed = true;
                     self.notice = None;
                     let _ = host;
                 }
@@ -1499,6 +1803,14 @@ mod imp {
                     if self.screen != Screen::InGame {
                         self.menu_frame(game, host, ui);
                         return;
+                    }
+                    if self.loading.is_none()
+                        && rustudio_engine::play_teleport::in_flight()
+                    {
+                        // Offline/local teleport waiting out its
+                        // 500 ms in poll_teleport: same loading
+                        // screen, gate starts now.
+                        self.show_loading("Teleporting", TELEPORT_MIN_LOADING);
                     }
                     if self.loading.is_some()
                         || rustudio_engine::play_teleport::in_flight()
@@ -1549,8 +1861,11 @@ mod imp {
                         return;
                     }
                     Kind::Offline | Kind::Host => {
+                        // Leaving clears any parked teleport: it must
+                        // not fire while the session closes.
+                        self.clear_teleport_pending();
                         self.leaving = true;
-                        self.loading = Some("Leaving".into());
+                        self.show_loading("Leaving", Duration::ZERO);
                     }
                     Kind::None => {}
                 }
@@ -1571,30 +1886,85 @@ mod imp {
                     game.pre_capture_focused_client_input(ctx);
                     game.play_tick(ctx, step, host, true, shift);
                     if !self.leaving && game.poll_teleport() {
-                        self.loading = Some("Teleporting".into());
+                        // poll_teleport already waited 500 ms with the
+                        // loading screen up (in_flight), past the 300 ms
+                        // minimum; the destination starts now.
+                        self.show_loading("Teleporting", TELEPORT_MIN_LOADING);
                         game.stop_play(host);
                         game.start_play(RunMode::Play, host, false, None);
-                        self.loading = None;
+                        rustudio_engine::play_teleport::set_in_flight(false);
+                        self.clear_loading("offline teleport destination started");
+                    } else {
+                        self.clear_stale_teleport_loading();
                     }
                 }
                 Kind::Host => {
+                    let release = self.host_teleport_pending && self.loading_gate_met();
                     if let Some(manager) = self.manager.as_mut() {
-                        manager.tick(&self.rt, game, host, ctx, dt, shift);
+                        manager.tick(&self.rt, game, host, ctx, dt, shift, release);
+                    }
+                    let parked = self
+                        .manager
+                        .as_ref()
+                        .is_some_and(|m| m.has_pending_local_teleport());
+                    if parked {
+                        if !self.host_teleport_pending {
+                            self.phase_log("host local teleport loading screen up");
+                        }
+                        self.host_teleport_pending = true;
+                        self.show_loading("Teleporting", TELEPORT_MIN_LOADING);
+                    } else if self.host_teleport_pending && release {
+                        // Released and processed this tick (moved, or
+                        // failed in place): the minimum display was
+                        // already satisfied before it proceeded.
+                        self.host_teleport_pending = false;
+                        rustudio_engine::play_teleport::set_in_flight(false);
+                        self.clear_loading("host local teleport processed");
                     }
                     game.drain_play_clients_for_render(None);
                 }
                 Kind::Guest => {
-                    // Forward client-side teleports to the host.
-                    if let Some(req) = rustudio_engine::play_teleport::peek_request() {
-                        rustudio_engine::play_teleport::take_request();
-                        rustudio_engine::play_teleport::set_in_flight(true);
-                        self.loading = Some("Teleporting".into());
-                        if let Some(guest) = self.guest.as_mut() {
-                            let _ = guest.standalone_teleport_request(
-                                req.place_id,
-                                req.data_json.clone(),
-                                req.reserved,
-                            );
+                    // A parked LocalTeleport notice loads once the
+                    // loading gate opens.
+                    if self.parked_notice.is_some() && self.loading_gate_met() {
+                        let tp = self.parked_notice.take().expect("parked notice");
+                        self.execute_local_teleport(game, host, tp);
+                        // Now GuestLocal (or back at the menu): the
+                        // network guest must not tick against the
+                        // local session this frame.
+                        return;
+                    }
+                    // Client-side teleports: park the request behind
+                    // the loading screen first, forward it to the host
+                    // only once the minimum display has passed.
+                    if self.parked_guest_request.is_some() {
+                        if self.loading_gate_met() {
+                            let (place_id, data_json, reserved) =
+                                self.parked_guest_request.take().expect("parked request");
+                            self.phase_log(&format!(
+                                "guest teleport request released after loading (place {place_id})"
+                            ));
+                            if let Some(guest) = self.guest.as_mut() {
+                                let _ = guest.standalone_teleport_request(
+                                    place_id,
+                                    data_json,
+                                    reserved,
+                                );
+                            }
+                        }
+                    } else if !self.join_pending {
+                        if let Some(req) = rustudio_engine::play_teleport::peek_request() {
+                            rustudio_engine::play_teleport::take_request();
+                            rustudio_engine::play_teleport::set_in_flight(true);
+                            self.show_loading("Teleporting", TELEPORT_MIN_LOADING);
+                            self.join_pending = true;
+                            self.join_armed = false;
+                            self.phase_log(&format!(
+                                "guest teleport request parked for loading screen (place {})",
+                                req.place_id
+                            ));
+                            self.parked_guest_request =
+                                Some((req.place_id, req.data_json.clone(), req.reserved));
                         }
                     }
                     let step = game.play_step(dt);
@@ -1610,52 +1980,87 @@ mod imp {
                         }
                         _ => {}
                     }
-                    if game.is_playing() && self.loading.is_some() {
-                        // Joined (or rejoined) the destination instance.
-                        self.loading = None;
-                        rustudio_engine::play_teleport::set_in_flight(false);
-                    }
+                    // Drain the teleport notice BEFORE any loading-clear
+                    // check: the old order cleared loading because the
+                    // old place was still playing, in the same frame the
+                    // notice arrived.
                     if let Some(tp) = self.guest.as_mut().and_then(|g| g.take_teleport_notice()) {
                         self.on_guest_teleport(game, host, tp);
+                        if self.screen != Screen::InGame {
+                            return;
+                        }
+                    }
+                    if self.loading.is_some()
+                        && self.join_pending
+                        && self.join_armed
+                        && game.is_playing()
+                        && self.loading_gate_met()
+                    {
+                        // Destination joined and the minimum display
+                        // has passed: only now may loading clear.
+                        rustudio_engine::play_teleport::set_in_flight(false);
+                        self.clear_loading("destination joined");
                     }
                     game.drain_play_clients_for_render(None);
                 }
                 Kind::GuestLocal => {
-                    // Teleport back to the hosted place: rejoin over the
+                    // Teleport back to the hosted place: park behind
+                    // the loading screen, then rejoin over the
                     // still-open connection instead of loading locally.
-                    if let Some(req) = rustudio_engine::play_teleport::peek_request() {
-                        if req.place_id == self.guest_local_return
-                            || req.place_id == self.rt.main_place_id
-                        {
-                            rustudio_engine::play_teleport::take_request();
-                            rustudio_engine::play_teleport::set_in_flight(false);
-                            rustudio_engine::play_teleport::set_arrival(Some(Arrival::of(&req)));
-                            game.stop_play(host);
-                            self.reset_doc(game, req.place_id);
-                            let identity = config_identity(&self.rt);
-                            let rejoined = self
-                                .guest
-                                .as_mut()
-                                .map(|g| g.standalone_rejoin(identity));
-                            match rejoined {
-                                Some(Ok(())) => {
-                                    self.kind = Kind::Guest;
-                                    self.loading = Some("Returning".into());
-                                }
-                                _ => {
-                                    self.notice = Some("Connection to the server was lost.".into());
-                                    self.to_menu(game, host);
-                                }
+                    if self.parked_return.is_some() && self.loading_gate_met() {
+                        let req = self.parked_return.take().expect("parked return");
+                        rustudio_engine::play_teleport::set_arrival(Some(Arrival::of(&req)));
+                        game.stop_play(host);
+                        self.reset_doc(game, req.place_id);
+                        let identity = config_identity(&self.rt);
+                        let rejoined = self
+                            .guest
+                            .as_mut()
+                            .map(|g| g.standalone_rejoin(identity));
+                        match rejoined {
+                            Some(Ok(())) => {
+                                self.kind = Kind::Guest;
+                                self.show_loading("Teleporting", TELEPORT_MIN_LOADING);
+                                self.join_pending = true;
+                                self.join_armed = true;
+                                // standalone_rejoin logs the hello.
                             }
-                            return;
+                            _ => {
+                                self.notice = Some("Connection to the server was lost.".into());
+                                self.to_menu(game, host);
+                            }
+                        }
+                        return;
+                    }
+                    if self.parked_return.is_none() {
+                        if let Some(req) = rustudio_engine::play_teleport::peek_request() {
+                            if req.place_id == self.guest_local_return
+                                || req.place_id == self.rt.main_place_id
+                            {
+                                rustudio_engine::play_teleport::take_request();
+                                rustudio_engine::play_teleport::set_in_flight(true);
+                                self.show_loading("Teleporting", TELEPORT_MIN_LOADING);
+                                self.join_pending = true;
+                                self.join_armed = false;
+                                self.phase_log(&format!(
+                                    "guest local return parked for loading screen (place {})",
+                                    req.place_id
+                                ));
+                                self.parked_return = Some(req);
+                            }
                         }
                     }
                     let step = game.play_step(dt);
                     game.pre_capture_focused_client_input(ctx);
                     game.play_tick(ctx, step, host, true, shift);
-                    if game.poll_teleport() {
+                    if self.parked_return.is_none() && game.poll_teleport() {
+                        self.show_loading("Teleporting", TELEPORT_MIN_LOADING);
                         game.stop_play(host);
                         game.start_play(RunMode::Play, host, false, None);
+                        rustudio_engine::play_teleport::set_in_flight(false);
+                        self.clear_loading("local teleport destination started");
+                    } else {
+                        self.clear_stale_teleport_loading();
                     }
                 }
                 Kind::None => {
@@ -1668,43 +2073,96 @@ mod imp {
             }
         }
 
+        /// Offline/local teleport failed inside `poll_teleport`
+        /// (in_flight dropped, no destination): the loading screen
+        /// that `frame` raised for it comes down.
+        fn clear_stale_teleport_loading(&mut self) {
+            if self.loading.as_deref() == Some("Teleporting")
+                && !self.join_pending
+                && !rustudio_engine::play_teleport::in_flight()
+            {
+                self.clear_loading("teleport failed or finished");
+            }
+        }
+
         fn on_guest_teleport(
             &mut self,
             game: &mut Game,
-            host: &mut dyn GameHost,
+            _host: &mut dyn GameHost,
             tp: crate::play::network::StandaloneTeleport,
         ) {
-            rustudio_engine::play_teleport::set_in_flight(false);
+            self.phase_log(&format!(
+                "teleport notice received (place {}, load_local {}, failed {})",
+                tp.place_id,
+                tp.load_local,
+                tp.failed.is_some()
+            ));
+            // A notice supersedes any client request still parked
+            // behind the loading screen: forwarding it now would
+            // teleport again out of the destination.
+            self.parked_guest_request = None;
             if let Some(msg) = &tp.failed {
-                self.loading = None;
+                // Failure clears every parked/pending teleport.
+                self.clear_teleport_pending();
+                self.clear_loading("teleport failed");
                 self.notice = Some(format!("Teleport failed: {msg}"));
                 game.error(format!("TeleportInitFailed: {msg}"));
                 return;
             }
             if tp.load_local {
-                // LocalTeleport: load the place locally; the connection
-                // stays open in limbo for the return.
-                self.guest_local_return = tp.source_place_id;
-                if game.is_playing() {
-                    game.stop_play(host);
-                }
-                rustudio_engine::play_teleport::set_arrival(Some(Arrival {
-                    source_place_id: tp.source_place_id,
-                    source_universe_id: self.rt.game_id,
-                    data_json: tp.data_json.clone(),
-                    members: None,
-                }));
-                if self.reset_doc(game, tp.place_id) {
-                    game.start_play(RunMode::Play, host, false, self.live_ids(tp.place_id));
-                    self.kind = Kind::GuestLocal;
-                    self.loading = None;
-                } else {
-                    self.notice = Some(format!("Place {} is missing from the standalone.", tp.place_id));
-                    self.to_menu(game, host);
-                }
+                // Park the notice behind the loading screen; the
+                // local place loads once the gate opens (the old
+                // session keeps ticking meanwhile, connection in
+                // limbo on the host).
+                self.show_loading("Teleporting", TELEPORT_MIN_LOADING);
+                self.join_pending = true;
+                self.join_armed = false;
+                self.parked_notice = Some(tp);
             } else {
-                eprintln!("Teleporting to place {} (waiting for destination join)", tp.place_id);
-                self.loading = Some("Teleporting".into());
+                // Server-initiated (or our forwarded request): the
+                // destination snapshot is on its way over the same
+                // connection and the old session is already dropped.
+                // Loading clears only when the destination has joined
+                // AND the minimum display has passed.
+                rustudio_engine::play_teleport::set_in_flight(true);
+                self.show_loading("Teleporting", TELEPORT_MIN_LOADING);
+                self.join_pending = true;
+                self.join_armed = true;
+                self.phase_log(&format!(
+                    "waiting for destination join (place {})",
+                    tp.place_id
+                ));
+            }
+        }
+
+        /// LocalTeleport: load the place locally; the connection
+        /// stays open in limbo for the return. Runs only after the
+        /// loading gate opened.
+        fn execute_local_teleport(
+            &mut self,
+            game: &mut Game,
+            host: &mut dyn GameHost,
+            tp: crate::play::network::StandaloneTeleport,
+        ) {
+            self.guest_local_return = tp.source_place_id;
+            if game.is_playing() {
+                game.stop_play(host);
+            }
+            rustudio_engine::play_teleport::set_arrival(Some(Arrival {
+                source_place_id: tp.source_place_id,
+                source_universe_id: self.rt.game_id,
+                data_json: tp.data_json.clone(),
+                members: None,
+            }));
+            if self.reset_doc(game, tp.place_id) {
+                game.start_play(RunMode::Play, host, false, self.live_ids(tp.place_id));
+                self.kind = Kind::GuestLocal;
+                rustudio_engine::play_teleport::set_in_flight(false);
+                self.clear_loading("local teleport place loaded");
+                self.phase_log(&format!("local teleport place {} loaded", tp.place_id));
+            } else {
+                self.notice = Some(format!("Place {} is missing from the standalone.", tp.place_id));
+                self.to_menu(game, host);
             }
         }
 
@@ -1723,14 +2181,13 @@ mod imp {
             self.icon.clone()
         }
 
-        /// Joinscript-style menu: black background, icon in tilted frames,
-        /// game name large, creator under it. Buttons in exact order: Play, Play Offline,
-        /// Connect, Config (Play/Connect absent without multiplayer).
-        fn menu_frame(&mut self, game: &mut Game, host: &mut dyn GameHost, ui: &mut egui::Ui) {
+        /// The shared game logo: icon (or the game's initial) in
+        /// tilted overlapping square frames, game name large, creator
+        /// under it. Menu and loading screen draw exactly this.
+        /// Returns the y of the game name.
+        fn draw_logo(&mut self, ui: &egui::Ui, rect: egui::Rect) -> f32 {
             let ctx = ui.ctx().clone();
-            let rect = ui.available_rect_before_wrap();
             let painter = ui.painter().clone();
-            painter.rect_filled(rect, 0.0, egui::Color32::BLACK);
             let cx = rect.center().x;
             let icon_size = 150.0_f32.min(rect.height() * 0.24);
             let icon_center = egui::pos2(cx, rect.top() + rect.height() * 0.20);
@@ -1788,10 +2245,45 @@ mod imp {
                     egui::Color32::from_gray(190),
                 );
             }
+            name_y
+        }
+
+        /// Joinscript-style menu: black background, shared logo.
+        /// Buttons in exact order: Play, Play Offline, Connect, Config
+        /// (Play/Connect absent without multiplayer, greyed out and
+        /// disabled on the web platform).
+        fn menu_frame(&mut self, game: &mut Game, host: &mut dyn GameHost, ui: &mut egui::Ui) {
+            let ctx = ui.ctx().clone();
+            let rect = ui.available_rect_before_wrap();
+            let painter = ui.painter().clone();
+            painter.rect_filled(rect, 0.0, egui::Color32::BLACK);
+            let cx = rect.center().x;
+            let name_y = self.draw_logo(ui, rect);
             let mut y = name_y + 92.0;
             let button_w = 320.0_f32.min(rect.width() - 80.0);
-            let mut button = |ui: &mut egui::Ui, label: &str, y: f32| -> bool {
+            let web = self.web_platform;
+            let button = |ui: &mut egui::Ui, label: &str, y: f32, enabled: bool| -> bool {
                 let r = egui::Rect::from_center_size(egui::pos2(cx, y), egui::vec2(button_w, 46.0));
+                if !enabled {
+                    // Greyed out and not clickable (web Play/Connect).
+                    let painter = ui.painter().clone();
+                    painter.rect_filled(r, 8.0, egui::Color32::from_gray(24));
+                    painter.rect_stroke(
+                        r,
+                        8.0,
+                        egui::Stroke::new(1.0, egui::Color32::from_gray(55)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        egui::FontId::proportional(20.0),
+                        egui::Color32::from_gray(110),
+                    );
+                    ui.allocate_rect(r, egui::Sense::hover());
+                    return false;
+                }
                 ui.put(
                     r,
                     egui::Button::new(egui::RichText::new(label).size(20.0).color(egui::Color32::WHITE))
@@ -1804,22 +2296,22 @@ mod imp {
             match self.screen {
                 Screen::Menu => {
                     if self.rt.allow_multiplayer {
-                        if button(ui, "Play", y) {
+                        if button(ui, "Play", y, !web) {
                             self.start_host(game, host);
                         }
                         y += 60.0;
                     }
-                    if button(ui, "Play Offline", y) {
+                    if button(ui, "Play Offline", y, true) {
                         self.start_offline(game, host);
                     }
                     y += 60.0;
                     if self.rt.allow_multiplayer {
-                        if button(ui, "Connect", y) {
+                        if button(ui, "Connect", y, !web) {
                             self.screen = Screen::Connect;
                         }
                         y += 60.0;
                     }
-                    if button(ui, "Config", y) {
+                    if button(ui, "Config", y, true) {
                         self.screen = Screen::Config;
                     }
                 }
@@ -1842,11 +2334,11 @@ mod imp {
                     );
                     ui.put(port_rect, egui::TextEdit::singleline(&mut self.connect_port).font(egui::FontId::proportional(18.0)));
                     y += 78.0;
-                    if button(ui, "Connect", y) {
+                    if button(ui, "Connect", y, !web) {
                         self.start_connect(game, host);
                     }
                     y += 60.0;
-                    if button(ui, "Back", y) {
+                    if button(ui, "Back", y, true) {
                         self.screen = Screen::Menu;
                     }
                 }
@@ -1884,7 +2376,7 @@ mod imp {
                         );
                         y += 34.0;
                     }
-                    if button(ui, "Save", y) {
+                    if button(ui, "Save", y, true) {
                         if editable {
                             {
                                 let mut cfg = self.rt.config.lock().unwrap_or_else(|e| e.into_inner());
@@ -1898,7 +2390,7 @@ mod imp {
                         self.screen = Screen::Menu;
                     }
                     y += 60.0;
-                    if button(ui, "Back", y) {
+                    if button(ui, "Back", y, true) {
                         self.screen = Screen::Menu;
                     }
                 }
@@ -1917,19 +2409,15 @@ mod imp {
         }
 
         fn loading_overlay(&mut self, ui: &mut egui::Ui) {
+            self.loading_gate.note_frame();
             let rect = ui.available_rect_before_wrap();
             let painter = ui.painter().clone();
             painter.rect_filled(rect, 0.0, egui::Color32::BLACK);
             let cx = rect.center().x;
+            // Same logo as the menu.
+            let name_y = self.draw_logo(ui, rect);
             painter.text(
-                egui::pos2(cx, rect.center().y - 40.0),
-                egui::Align2::CENTER_CENTER,
-                &self.rt.game_name,
-                egui::FontId::proportional(40.0),
-                egui::Color32::WHITE,
-            );
-            painter.text(
-                egui::pos2(cx, rect.center().y + 8.0),
+                egui::pos2(cx, name_y + 92.0),
                 egui::Align2::CENTER_CENTER,
                 self.loading.as_deref().unwrap_or("Teleporting"),
                 egui::FontId::proportional(18.0),
@@ -1941,7 +2429,9 @@ mod imp {
                 1.5,
                 egui::Color32::from_gray(55),
             );
-            let t = (self.started.elapsed().as_secs_f32() * 0.4) % 1.0;
+            // Bar phase runs from when this loading screen started,
+            // not from app start.
+            let t = (self.loading_gate.elapsed(Instant::now()).as_secs_f32() * 0.4) % 1.0;
             painter.rect_filled(
                 egui::Rect::from_min_max(
                     egui::pos2(rect.left() + 40.0, bar_y),
@@ -2000,6 +2490,7 @@ mod imp {
                 rendered_id: 1,
                 has_local: false,
                 port,
+                pending_teleports: Vec::new(),
             };
             let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
             std::thread::spawn(move || {
@@ -2027,7 +2518,8 @@ mod imp {
                 let frame_start = Instant::now();
                 let dt = frame_start.duration_since(last).as_secs_f32().clamp(0.001, 0.1);
                 last = frame_start;
-                manager.tick(&rt, &mut dummy, &mut host, &ctx, dt, false);
+                // Server template: no local player, nothing ever parks.
+                manager.tick(&rt, &mut dummy, &mut host, &ctx, dt, false, true);
                 for inst in &manager.instances {
                     if let Some(game) = &inst.game {
                         let seen = log_seen.entry(inst.id).or_insert(0);
@@ -2109,6 +2601,7 @@ mod imp {
                 config: Mutex::new(cfg),
                 icon_bytes: None,
                 cli_port: None,
+                web_platform: false,
             }
         }
 
@@ -2140,6 +2633,88 @@ mod imp {
             let mut c = runtime(true, Config::default());
             c.game_id = 43;
             assert_ne!(bearer_key(&a), bearer_key(&c));
+        }
+
+        #[test]
+        fn generated_user_id_range_and_source_decision() {
+            use rand::SeedableRng as _;
+            let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+            for _ in 0..10_000 {
+                let id = random_user_id(&mut rng);
+                assert!(is_generated_user_id(id), "{id} not 10-digit");
+                assert_eq!(id.to_string().len(), 10);
+            }
+            // Profile default set: it wins, even over a stored id.
+            assert_eq!(user_id_source(42, 1_234_567_890), UserIdSource::Profile(42));
+            assert_eq!(user_id_source(42, 0), UserIdSource::Profile(42));
+            // No profile default: the persisted generated id is reused
+            // across launches.
+            assert_eq!(
+                user_id_source(0, 1_234_567_890),
+                UserIdSource::Stored(1_234_567_890)
+            );
+            // Nothing stored (or an unusable value): generate + persist.
+            assert_eq!(user_id_source(0, 0), UserIdSource::GenerateAndPersist);
+            assert_eq!(user_id_source(0, 999), UserIdSource::GenerateAndPersist);
+            assert_eq!(user_id_source(0, -5), UserIdSource::GenerateAndPersist);
+        }
+
+        #[test]
+        fn generated_user_id_persists_in_config_and_config_overrides() {
+            // The config file is the persistence point: the generated
+            // id round-trips through it.
+            let cfg = Config { generated_user_id: 9_876_543_210, ..Default::default() };
+            let text = serde_json::to_string(&cfg).unwrap();
+            let back: Config = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.generated_user_id, 9_876_543_210);
+            // An old config without the field still loads (default 0,
+            // so one is generated on that startup).
+            let old: Config = serde_json::from_str("{}").unwrap();
+            assert_eq!(old.generated_user_id, 0);
+            // Generated id as the default identity: used offline/host/
+            // guest, and a Config edit overrides it.
+            let mut rt = runtime(true, Config::default());
+            rt.default_identity.2 = 9_876_543_210;
+            assert_eq!(config_identity(&rt).2, 9_876_543_210);
+            let cfg = Config {
+                username: "Custom".into(),
+                user_id: 555,
+                generated_user_id: 9_876_543_210,
+                ..Default::default()
+            };
+            rt.config = Mutex::new(cfg);
+            assert_eq!(config_identity(&rt).2, 555);
+            // Config identity disallowed: generated default stands.
+            let mut rt = runtime(false, Config {
+                username: "Custom".into(),
+                user_id: 555,
+                ..Default::default()
+            });
+            rt.default_identity.2 = 9_876_543_210;
+            assert_eq!(config_identity(&rt).2, 9_876_543_210);
+        }
+
+        #[test]
+        fn loading_gate_needs_300ms_and_two_frames() {
+            let t0 = Instant::now();
+            let mut gate = LoadingGate::new();
+            gate.show(TELEPORT_MIN_LOADING, t0);
+            assert!(!gate.met(t0 + Duration::from_millis(299)));
+            // Time alone is not enough: no frames drawn yet.
+            assert!(!gate.met(t0 + Duration::from_millis(300)));
+            gate.note_frame();
+            assert!(!gate.met(t0 + Duration::from_millis(300)));
+            gate.note_frame();
+            assert!(gate.met(t0 + Duration::from_millis(300)));
+            // Re-showing for the next teleport phase keeps the
+            // original start and frame count.
+            gate.show(TELEPORT_MIN_LOADING, t0 + Duration::from_millis(250));
+            assert!(gate.met(t0 + Duration::from_millis(300)));
+            gate.clear();
+            assert!(gate.met(t0));
+            // Zero minimum (joining/leaving) never blocks.
+            gate.show(Duration::ZERO, t0);
+            assert!(gate.met(t0));
         }
 
         #[test]

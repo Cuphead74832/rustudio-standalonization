@@ -35,17 +35,56 @@ cp api-dump.json LICENSE README.md CREDITS.md \
 cp tools/windows/install.ps1 tools/windows/install.cmd \
    tools/windows/uninstall.cmd "$OUT/" 2>/dev/null || true
 [ -d plugins ] && cp -r plugins "$OUT/plugins"
-cat > "$OUT/templates/templates.json" <<'JSON'
-{
-  "version": 1,
-  "templates": [
-    {"platform": "windows", "kind": "client", "file": "windows-client.exe"},
-    {"platform": "windows", "kind": "server", "file": "windows-server.exe"},
-    {"platform": "linux", "kind": "client", "file": "linux-client"},
-    {"platform": "linux", "kind": "server", "file": "linux-server"}
-  ],
-  "note": "Client and Server templates are the same player binary; the exported payload profile decides menu vs headless server."
+# Mac/Web/Android templates are built separately (build-mac.sh /
+# build-web.sh / build-android.sh, or the standalone-templates CI
+# workflow) into dist/templates/. Include each when present; absent
+# ones are catalogued as not built with the reason, so the export UI
+# can say exactly what is missing and how to build it.
+EXTRA_TEMPLATES="${EXTRA_TEMPLATES:-dist/templates}"
+for name in mac-client android-client.apk; do
+  if [ -f "$EXTRA_TEMPLATES/$name" ]; then
+    cp "$EXTRA_TEMPLATES/$name" "$OUT/templates/$name"
+    chmod +x "$OUT/templates/$name" 2>/dev/null || true
+    echo "included template: $name"
+  else
+    echo "template not built, catalogued as absent: $name"
+  fi
+done
+if [ -d "$EXTRA_TEMPLATES/web-client" ]; then
+  cp -r "$EXTRA_TEMPLATES/web-client" "$OUT/templates/web-client"
+  echo "included template: web-client/"
+else
+  echo "template not built, catalogued as absent: web-client/"
+fi
+python3 - "$OUT/templates" <<'PY'
+import json, os, sys
+templates_dir = sys.argv[1]
+rows = []
+for platform, kind, file in [
+    ("windows", "client", "windows-client.exe"),
+    ("windows", "server", "windows-server.exe"),
+    ("linux", "client", "linux-client"),
+    ("linux", "server", "linux-server"),
+    ("mac", "client", "mac-client"),
+    ("web", "client", "web-client"),
+    ("android", "client", "android-client.apk"),
+]:
+    built = os.path.exists(os.path.join(templates_dir, file))
+    row = {"platform": platform, "kind": kind,
+           "file": file if built else "", "built": built}
+    if not built:
+        row["reason"] = "template not built for this package"
+    rows.append(row)
+catalog = {
+    "version": 1,
+    "templates": rows,
+    "note": "Client and Server templates are the same player binary where both "
+            "exist; the exported payload profile decides menu vs headless "
+            "server. Mac/Web/Android are Client-only.",
 }
-JSON
+with open(os.path.join(templates_dir, "templates.json"), "w") as f:
+    json.dump(catalog, f, indent=2)
+    f.write("\n")
+PY
 echo "packaged: $OUT"
 find "$OUT" -maxdepth 2 -type f | sort

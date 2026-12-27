@@ -6,6 +6,11 @@
 
 pub mod viewer;
 
+/// Web standalone payload + IndexedDB DataStore/config persistence
+/// (wasm only; the native build has a real filesystem).
+#[cfg(target_arch = "wasm32")]
+pub mod standalone_storage;
+
 use egui::{Color32, RichText};
 use rustudio_core::time::Instant;
 

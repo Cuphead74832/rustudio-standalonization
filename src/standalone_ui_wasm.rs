@@ -6,6 +6,9 @@ use std::path::PathBuf;
 
 use crate::app::Editor;
 
+/// Web stub: no filesystem/keytool in the browser, nothing to do.
+pub fn ensure_signing_keys_on_startup() {}
+
 pub struct OfflineProjectStub {
     pub root: PathBuf,
     pub places: Vec<PathBuf>,

@@ -791,6 +791,10 @@ impl RustudioApp {
         if open.is_some() {
             rustudio_player::play::prefetch_for_play();
         }
+        // Per-computer Android signing key: generate/renew in the
+        // background on studio start (see standalone_ui).
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::standalone_ui::ensure_signing_keys_on_startup();
         let mut app = Self::new_in(&cc.egui_ctx, cc.wgpu_render_state.clone(), wayland, open, harness, demo);
         app.ed.plugins.set_repaint_context(cc.egui_ctx.clone());
         app.ed.plugin_store.set_repaint_context(cc.egui_ctx.clone());

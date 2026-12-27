@@ -4,6 +4,14 @@
 //!   [--contents <dir>] [--game-name <name>] [--creator <name>]
 //!   [--game-id <n>] [--main-place-id <n>] [--platform windows|linux]
 //!   [--kind client|server] [--single-file] [--no-multiplayer] [--icon <png>]
+//!   [--platform windows|linux|mac|web|android] [--bundle-id <id>]
+//!
+//! Mac/Web/Android are Client-only and always single-file (.app /
+//! one .html / signed .apk); the Web template is a directory holding
+//! the wasm player + glue. Android signing uses this computer's
+//! per-installation key (generated on first use, renewed inside its
+//! last year; a JDK with keytool plus Android SDK apksigner are
+//! required — there is no shared/default key).
 //!
 //! Places are always embedded, scripts always compiled to bytecode and
 //! the payload always obfuscated. The old `--no-embed` / `--no-bytecode`
@@ -12,7 +20,8 @@
 
 use std::path::PathBuf;
 use rustudio_standalone::{
-    export_standalone, ExportProfile, ExportRequest, PayloadKey, TargetPlatform, TemplateKind,
+    ensure_android_signing_key, export_standalone, standalone_signing_dir, AndroidSigning,
+    ExportProfile, ExportRequest, PayloadKey, TargetPlatform, TemplateKind,
 };
 
 fn main() {
@@ -47,12 +56,18 @@ fn main() {
                 profile.main_place_id = next(&args, &mut i).parse().unwrap_or(0)
             }
             "--platform" => {
-                profile.platform = if next(&args, &mut i) == "linux" {
-                    TargetPlatform::Linux
-                } else {
-                    TargetPlatform::Windows
+                let value = next(&args, &mut i);
+                match TargetPlatform::from_label(&value) {
+                    Some(platform) => profile.platform = platform,
+                    None => {
+                        eprintln!(
+                            "unknown platform {value} (windows|linux|mac|web|android)"
+                        );
+                        std::process::exit(2);
+                    }
                 }
             }
+            "--bundle-id" => profile.bundle_id = next(&args, &mut i),
             "--kind" => {
                 profile.template = if next(&args, &mut i) == "server" {
                     TemplateKind::Server
@@ -90,6 +105,23 @@ fn main() {
     if places.len() > 1 && project.is_none() {
         eprintln!("warning: multiple --place without --project packs only the first");
     }
+    // Android: ensure this computer's signing key (generates/renews
+    // as needed) before exporting; failure is fatal and clear.
+    let android_signing = if profile.platform == TargetPlatform::Android {
+        let Some(dir) = standalone_signing_dir() else {
+            eprintln!("export failed: no studio data directory for the signing key");
+            std::process::exit(1);
+        };
+        match ensure_android_signing_key(&dir) {
+            Ok(info) => Some(AndroidSigning::from(&info)),
+            Err(e) => {
+                eprintln!("export failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
     let req = ExportRequest {
         profile,
         project_root: project,
@@ -100,6 +132,7 @@ fn main() {
         extra_asset_dirs: Vec::new(),
         // One fresh random payload key per CLI invocation.
         session_key: Some(PayloadKey::generate()),
+        android_signing,
     };
     match export_standalone(&req) {
         Ok(report) => {

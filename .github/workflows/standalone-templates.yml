@@ -1,0 +1,111 @@
+name: Standalone Templates
+
+# Builds the Mac / Web / Android standalone export templates that a
+# Linux/Windows studio package cannot build for itself, and uploads
+# each as an artifact for packaging (dist/templates/ layout, see
+# tools/standalone/package-windows.sh). Manual trigger only, like the
+# Android workflow, so normal pushes never burn Actions minutes.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  mac-template:
+    timeout-minutes: 45
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build universal Mac client template
+        run: tools/standalone/build-mac.sh dist/templates
+      - name: Verify universal Mach-O
+        run: |
+          file dist/templates/mac-client
+          lipo -info dist/templates/mac-client
+          codesign --verify --strict dist/templates/mac-client
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-template-mac
+          path: dist/templates/mac-client
+          retention-days: 14
+
+  web-template:
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install wasi-sdk 34.0 (for Luau wasm32 build)
+        run: |
+          mkdir -p ~/.local
+          curl -fsSL https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz \
+            | tar -xz -C ~/.local
+          mv ~/.local/wasi-sdk-34.0-x86_64-linux ~/.local/wasi-sdk
+      - name: Install wasm-bindgen-cli (version from Cargo.lock)
+        run: |
+          VERSION=$(python3 - <<'PY'
+          import re
+          lock = open("Cargo.lock").read()
+          m = re.search(r'name = "wasm-bindgen"\nversion = "([^"]+)"', lock)
+          print(m.group(1))
+          PY
+          )
+          echo "wasm-bindgen $VERSION"
+          cargo install wasm-bindgen-cli --version "$VERSION" --locked
+      - name: Build Web client template
+        run: WASI_SDK_PATH="$HOME/.local/wasi-sdk" tools/standalone/build-web.sh dist/templates/web-client
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-template-web
+          path: dist/templates/web-client
+          retention-days: 14
+
+  android-template:
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android NDK 27 & SDK 35
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+      - name: Build all-ABI Android client template APK (unsigned)
+        run: tools/standalone/build-android.sh dist/templates
+      - name: Verify template APK contents
+        run: |
+          APK=dist/templates/android-client.apk
+          test -f "$APK"
+          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            unzip -l "$APK" | grep -q "lib/$abi/librustudio_android.so"
+          done
+          unzip -l "$APK" | grep -q 'classes.dex'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-template-android
+          path: dist/templates/android-client.apk
+          retention-days: 14
