@@ -218,19 +218,21 @@ mod imp {
         }
     }
 
-    /// Timestamped teleport phase diagnostic: always stderr, plus
-    /// `standalone.log` beside the exe only when the export profile
-    /// enabled Debug logs (best effort, read-only tolerant).
+    /// Timestamped teleport phase diagnostic, only when Debug logs
+    /// are on (export profile or `--debug-logs`): stderr plus
+    /// `standalone.log` beside the exe / in app-private storage
+    /// (best effort, read-only tolerant). Off: nothing printed,
+    /// nothing written, anywhere.
     fn teleport_log(rt: &Runtime, phase: &str) {
+        if !rt.debug_logs {
+            return;
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let line = format!("[teleport {now}] {phase}");
         eprintln!("{line}");
-        if !rt.debug_logs {
-            return;
-        }
         use std::io::Write as _;
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
@@ -248,7 +250,9 @@ mod imp {
     /// logged with its phase so a Debug-logs run names where it
     /// died; the host keeps ticking for everyone else.
     fn contain_host_panic<T>(rt: &Runtime, phase: &str, step: impl FnOnce() -> T) -> Option<T> {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)) {
+        // `recoverable`: a contained panic is handled, not a crash —
+        // it must not write a crash report (or print) either.
+        match rustudio_core::crash::recoverable(step) {
             Ok(value) => Some(value),
             Err(payload) => {
                 let msg = payload
@@ -491,7 +495,7 @@ mod imp {
     /// mode (engine flags, offline assets, DataStore dir, memory bundle).
     /// `args` is the full argv; `--standalone-payload <file>` and
     /// `--port <n>` are consumed by the caller.
-    pub fn detect(payload_file: Option<PathBuf>, cli_port: Option<u16>) -> Result<Option<StandaloneApp>, String> {
+    pub fn detect(payload_file: Option<PathBuf>, cli_port: Option<u16>, cli_debug_logs: bool) -> Result<Option<StandaloneApp>, String> {
         let payload: Option<Payload> = match &payload_file {
             Some(path) => Some(
                 rustudio_standalone::read_payload_from_exe(path)?
@@ -506,7 +510,7 @@ mod imp {
             .ok()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .unwrap_or_else(|| PathBuf::from("."));
-        detect_payload(payload, storage_dir, cli_port, true).map(Some)
+        detect_payload(payload, storage_dir, cli_port, true, cli_debug_logs).map(Some)
     }
 
     /// Android entry: the payload was read from the APK asset
@@ -524,7 +528,7 @@ mod imp {
         }
         std::fs::create_dir_all(&storage_dir)
             .map_err(|e| format!("creating standalone storage {}: {e}", storage_dir.display()))?;
-        detect_payload(payload, storage_dir, None, false)
+        detect_payload(payload, storage_dir, None, false, false)
     }
 
     fn detect_payload(
@@ -532,6 +536,7 @@ mod imp {
         storage_dir: PathBuf,
         cli_port: Option<u16>,
         beside_exe: bool,
+        cli_debug_logs: bool,
     ) -> Result<StandaloneApp, String> {
         // A standalone never fetches anything: no Studio-content
         // download, no asset delivery (bundled gameasseting only).
@@ -600,14 +605,16 @@ mod imp {
                 std::mem::take(&mut payload.contents),
                 std::mem::take(&mut payload.assets),
             );
-            if skipped > 0 {
+            if profile.debug_logs || cli_debug_logs {
+                if skipped > 0 {
+                    eprintln!(
+                        "standalone: {skipped} bundled asset file(s) are not id-addressable and were skipped"
+                    );
+                }
                 eprintln!(
-                    "standalone: {skipped} bundled asset file(s) are not id-addressable and were skipped"
+                    "standalone: serving {contents} contents file(s) and {assets} asset(s) from memory"
                 );
             }
-            eprintln!(
-                "standalone: serving {contents} contents file(s) and {assets} asset(s) from memory"
-            );
             rustudio_core::assets::set_standalone_offline(Some(
                 storage_dir.join(".standalone-memory-only"),
             ));
@@ -692,7 +699,7 @@ mod imp {
             default_identity: (username, display, default_user_id),
             allow_config_identity: profile.allow_config_identity,
             allow_multiplayer: profile.allow_multiplayer,
-            debug_logs: profile.debug_logs,
+            debug_logs: profile.debug_logs || cli_debug_logs,
             single_file: profile.single_file,
             template: profile.template,
             teleport_mode: profile.teleport_mode,
@@ -706,6 +713,15 @@ mod imp {
             save_config(&rt);
         }
         crate::play::network::set_phase_log_file(rt.debug_logs.then(|| rt.storage_dir.join("standalone.log")));
+        if rt.debug_logs {
+            // First line of standalone.log: proves Debug logs are
+            // on (profile or --debug-logs) and where the file lives,
+            // even if nothing else is logged this run.
+            crate::play::network::guest_phase_log(&format!(
+                "standalone started: {} (place {}, template {:?}, debug logs on)",
+                rt.game_name, rt.main_place_id, rt.template
+            ));
+        }
         *RUNTIME
             .get_or_init(|| RwLock::new(None))
             .write()
@@ -720,12 +736,19 @@ mod imp {
     /// normally gets an 8 MiB worker thread (play_worker.rs), a
     /// standalone server ticked on main. The app is constructed on
     /// the thread that runs it because Game is !Send.
-    pub fn run_server_on_large_stack(payload_file: Option<PathBuf>, cli_port: Option<u16>) -> i32 {
+    pub fn run_server_on_large_stack(
+        payload_file: Option<PathBuf>,
+        cli_port: Option<u16>,
+        cli_debug_logs: bool,
+    ) -> i32 {
         let spawned = std::thread::Builder::new()
             .name("standalone-server".into())
             .stack_size(INSTANCE_STACK)
-            .spawn(move || match detect(payload_file, cli_port) {
-                Ok(Some(mut app)) => app.run_server(),
+            .spawn(move || match detect(payload_file, cli_port, cli_debug_logs) {
+                Ok(Some(mut app)) => {
+                    app.install_crash_handler();
+                    app.run_server()
+                }
                 Ok(None) => {
                     eprintln!("Standalone server: no payload found");
                     1
@@ -795,7 +818,24 @@ mod imp {
         /// Accepted links waiting for their hello handshake, which
         /// declares the target place instance to route the join to.
         pending_joins: Vec<(Peer, Instant)>,
+        /// Guests told to teleport away whose link is kept open a
+        /// grace period so the teleport instruction actually flushes
+        /// through the QUIC writer before the connection closes.
+        /// Dropping the peer in the same tick only queued the memo
+        /// in memory; a host crash/freeze in the destination load
+        /// that followed lost it, and the guest saw a bare
+        /// disconnect with no Teleporting screen. (peer, queued at)
+        closing: Vec<(Peer, Instant)>,
     }
+
+    /// How long a teleported guest's link stays open after its
+    /// instruction was accepted by the reliable queue: long enough
+    /// for the writer task to flush and the guest to read it and
+    /// disconnect itself, short enough that a guest that never
+    /// reacts is still dropped promptly.
+    const TELEPORT_FLUSH_GRACE: Duration = Duration::from_millis(1500);
+    /// Hard cap for a closing link whose instruction never queues.
+    const TELEPORT_FLUSH_DEADLINE: Duration = Duration::from_secs(10);
 
     fn live_ids(rt: &Runtime, place_id: u64) -> Option<(u64, u64)> {
         Some((rt.game_id, place_id))
@@ -809,18 +849,82 @@ mod imp {
     /// thread ("thread overflow" on every TeleportService attempt).
     const INSTANCE_STACK: usize = 64 * 1024 * 1024;
 
-    fn new_instance_game(rt: &Runtime, place_id: u64, host: &mut dyn GameHost, solo: bool) -> Option<Game> {
-        let doc = place_document(place_id)?;
-        let mut game = Game::new(None);
-        game.doc = doc;
-        game.show_core_gui = true;
-        game.allow_multi_window = false;
-        if solo {
-            game.start_play(RunMode::Play, host, false, live_ids(rt, place_id));
-        } else {
-            game.start_play_multi(0, host, false, live_ids(rt, place_id));
+    /// Runs `f` on a fresh 64 MiB-stack thread and returns its
+    /// result (None when the thread panicked or could not spawn).
+    /// Destination place parse + session start recurses far deeper
+    /// than a frame thread's stack (1 MiB PE default on Windows);
+    /// nesting it in the host/guest frame tick overflowed and
+    /// closed the host mid-teleport. The caller blocks meanwhile —
+    /// the same stall as creating inline — but on a stack that
+    /// cannot overflow, and a panic is contained to the thread.
+    fn on_big_stack<T: Send + 'static>(
+        name: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name(name.to_string())
+            .stack_size(INSTANCE_STACK)
+            .spawn(move || {
+                let _ = tx.send(f());
+            });
+        match spawned {
+            Ok(handle) => {
+                let out = rx.recv().ok();
+                // Join before the result is used anywhere: the
+                // creating thread must be fully finished (see
+                // `SendGame`).
+                let _ = handle.join();
+                out
+            }
+            Err(_) => None,
         }
-        game.is_playing().then_some(game)
+    }
+
+    /// A `Game` created on the big-stack thread, moved back to the
+    /// ticking thread. `Game` is `!Send` (its Luau VM holds `Rc`s),
+    /// so this is an ownership transfer, not sharing: the creating
+    /// thread is joined before the Game is touched again, no other
+    /// thread holds a reference into it (pending physics is joined
+    /// first), and from then on only the ticking thread uses it —
+    /// the same sequential hand-off a Lua state allows. The
+    /// alternative (creating nested on the frame thread) overflowed
+    /// the Windows main thread and closed the host mid-teleport.
+    struct SendGame(Game);
+    // SAFETY: see above — exclusive ownership, creating thread
+    // joined before first use on the receiving thread.
+    unsafe impl Send for SendGame {}
+
+    /// Parses a payload place on a big-stack thread (guest
+    /// reconnect / menu / start paths run on the frame thread).
+    fn place_document_big_stack(place_id: u64) -> Option<Document> {
+        on_big_stack("standalone-place-load", move || place_document(place_id))?
+    }
+
+    fn new_instance_game(rt: &Runtime, place_id: u64, host: &mut dyn GameHost, solo: bool) -> Option<Game> {
+        // The standalone host is a no-op service host (no plugins);
+        // creation uses `()` on the big-stack thread and the Game
+        // moves back to the ticking thread, exactly like Play's
+        // gameplay worker owns its Game on its own thread.
+        let _ = host;
+        let ids = live_ids(rt, place_id);
+        let created = on_big_stack("standalone-instance", move || {
+            let doc = place_document(place_id)?;
+            let mut game = Game::new(None);
+            game.doc = doc;
+            game.show_core_gui = true;
+            game.allow_multi_window = false;
+            if solo {
+                game.start_play(RunMode::Play, &mut (), false, ids);
+            } else {
+                game.start_play_multi(0, &mut (), false, ids);
+            }
+            if game.has_pending_play_physics() {
+                game.wait_for_play_physics();
+            }
+            game.is_playing().then_some(SendGame(game))
+        })??;
+        Some(created.0)
     }
 
     /// Moves the rendering/input apparatus from the old rendered Game to
@@ -1013,6 +1117,7 @@ mod imp {
         fn poll_limbo(&mut self, rt: &Runtime, rendered: &mut Game, host: &mut dyn GameHost) {
             let mut i = 0;
             while i < self.limbo.len() {
+                self.limbo[i].peer.flush_teleport_memo();
                 match self.limbo[i].peer.poll_hello() {
                     Ok(Some(identity)) => {
                         let limbo = self.limbo.remove(i);
@@ -1098,6 +1203,26 @@ mod imp {
             // Join routing creates destination instances for client
             // teleport reconnects nested in this tick; contain any
             // panic there so the host/server stays up.
+            // Teleported guests: retry/flush their instruction, then
+            // drop the link once the grace period has passed (the
+            // guest normally disconnects itself long before).
+            self.closing.retain_mut(|(peer, queued_at)| {
+                let queued = peer.flush_teleport_memo() && peer.teleport_memo_queued();
+                let elapsed = queued_at.elapsed();
+                let keep = elapsed < TELEPORT_FLUSH_DEADLINE
+                    && !(queued && elapsed >= TELEPORT_FLUSH_GRACE);
+                if !keep {
+                    teleport_log(
+                        rt,
+                        &format!(
+                            "teleport link for peer {} closed after {} ms (instruction queued: {queued})",
+                            peer.id(),
+                            elapsed.as_millis()
+                        ),
+                    );
+                }
+                keep
+            });
             contain_host_panic(rt, "join routing (client teleport reconnect)", || {
                 self.accept_new(rt, rendered, host);
             });
@@ -1148,9 +1273,45 @@ mod imp {
                 // requests queued in the engine: they park behind
                 // their own loading display once this one proceeds.
                 if self.pending_teleports.is_empty() {
-                    if let Some(req) = rustudio_engine::play_teleport::take_request() {
-                        rustudio_engine::play_teleport::set_in_flight(true);
-                        requests.push((id, req));
+                    // The request slot is process-wide, but several
+                    // place instances tick here: only the instance
+                    // the request came from (source place, with a
+                    // moving peer or the local player in it) may
+                    // take it. The first instance ticked used to
+                    // consume another instance's teleport and drop
+                    // it (no movers there), stranding the guest.
+                    if let Some(req) = rustudio_engine::play_teleport::peek_request() {
+                        let place_id = self.instances[self.instance(id).unwrap_or(0)].place_id;
+                        let mover_here = self.instances[self.instance(id).unwrap_or(0)]
+                            .peers
+                            .iter()
+                            .any(|peer| {
+                            peer.standalone_identity
+                                .as_ref()
+                                .is_some_and(|i| req.user_ids.contains(&(i.2 as u64)))
+                            })
+                            || self.is_local_moving(rt, id, &req);
+                        let belongs = (req.source_place_id == 0
+                            || req.source_place_id == place_id)
+                            && mover_here;
+                        let stale = rustudio_engine::play_teleport::request_age()
+                            .is_some_and(|age| age > Duration::from_secs(10));
+                        if belongs {
+                            if let Some(req) = rustudio_engine::play_teleport::take_request() {
+                                rustudio_engine::play_teleport::set_in_flight(true);
+                                requests.push((id, req));
+                            }
+                        } else if stale {
+                            rustudio_engine::play_teleport::clear_request();
+                            rustudio_engine::play_teleport::set_in_flight(false);
+                            teleport_log(
+                                rt,
+                                &format!(
+                                    "dropped stale teleport request to place {} (no owning instance)",
+                                    req.place_id
+                                ),
+                            );
+                        }
                     }
                 }
             }
@@ -1225,10 +1386,10 @@ mod imp {
 
         fn fail_teleport(&mut self, rendered: &mut Game, src_id: u64, req: &Request, msg: &str) {
             let Some(idx) = self.instance(src_id) else { return };
-            for peer in &self.instances[idx].peers {
+            for peer in &mut self.instances[idx].peers {
                 let uid = peer.standalone_identity.as_ref().map(|i| i.2 as u64);
                 if uid.is_some_and(|u| req.user_ids.contains(&u)) {
-                    let _ = peer.send_teleport(crate::play::network::StandaloneTeleport {
+                    peer.queue_teleport(crate::play::network::StandaloneTeleport {
                         place_id: req.place_id,
                         source_place_id: req.source_place_id,
                         data_json: None,
@@ -1341,9 +1502,9 @@ mod imp {
             let Some(pos) = self.instances[src_idx].peers.iter().position(|p| p.id() == peer_id) else {
                 return;
             };
-            let peer = self.instances[src_idx].peers.remove(pos);
+            let mut peer = self.instances[src_idx].peers.remove(pos);
             let identity = peer.standalone_identity.clone();
-            let _ = peer.send_teleport(crate::play::network::StandaloneTeleport {
+            let queued = peer.queue_teleport(crate::play::network::StandaloneTeleport {
                 place_id: req.place_id,
                 source_place_id: req.source_place_id,
                 data_json: req.data_json.clone(),
@@ -1383,10 +1544,13 @@ mod imp {
                 // disconnects (guaranteeing full unload), shows the
                 // Teleporting screen, and reconnects declaring that
                 // place in its hello, which routes the fresh join to
-                // dest_id's instance. The old peer/link is dropped
-                // here; dest_id is kept alive for the reconnect.
-                let _ = (dest_id, identity);
-                drop(peer);
+                // dest_id's instance. The link is NOT dropped here:
+                // queueing only put the memo in the writer task's
+                // queue, so the peer is parked in `closing` until
+                // the memo has had time to flush and be read (the
+                // guest disconnects itself on receipt).
+                let _ = (dest_id, identity, queued);
+                self.closing.push((peer, Instant::now()));
             }
         }
 
@@ -1498,72 +1662,83 @@ mod imp {
             } else {
                 self.hosted_place(req.place_id, src_id)
             };
-            // Guest-only teleport: notify the guests FIRST, before
-            // creating the destination instance. Creating it nests a
-            // whole place load + session start in this tick; doing
-            // that before sending the instruction meant a crash
-            // there closed the host with the client never told to
-            // disconnect/reconnect — it just lost the connection
-            // with no Teleporting screen. The instruction is queued
-            // reliably and flushed on peer drop, so the client gets
-            // the memo, disconnects, shows Teleporting, and
-            // reconnects declaring the target place; the destination
-            // instance is then created below (kept alive for the
-            // reconnect) or, failing that, by join routing when the
-            // hello arrives.
-            if !local_moving && !peer_movers.is_empty() {
-                for peer_id in peer_movers {
-                    self.move_peer(rendered, host, src_id, peer_id, src_id, req, false);
+            // Notify every moving guest FIRST, in every case (guest-
+            // only, host+party, HostTeleportsAll): the instruction
+            // is queued reliably, retried until accepted, and the
+            // link is parked open in `closing` so the writer task
+            // flushes it before any destination work happens. The
+            // guest disconnects itself on receipt, shows
+            // Teleporting, and reconnects declaring the target
+            // place. Creating the destination before notifying (or
+            // dropping the peer in the same tick as queueing) meant
+            // a crash/freeze in the nested place load closed the
+            // host with the memo still only in memory — the client
+            // saw a bare disconnect, no Teleporting screen.
+            let guest_movers = !peer_movers.is_empty();
+            for peer_id in peer_movers {
+                self.move_peer(rendered, host, src_id, peer_id, src_id, req, false);
+            }
+            if !local_moving {
+                // Guest-only: do NOT create the destination here at
+                // all. Join routing creates it (on a big-stack
+                // thread) when the guest's reconnect hello arrives,
+                // so nothing heavy runs between queueing the memo
+                // and the guest reading it. An already-hosted
+                // destination is kept alive for the reconnect.
+                if let Some(id) = existing {
+                    if let Some(idx) = self.instance(id) {
+                        self.instances[idx].keep_until =
+                            Some(Instant::now() + Duration::from_secs(60));
+                    }
                 }
-                if existing.is_none() {
-                    let _ = self.create_instance(rt, req.place_id, host, false);
-                }
+                teleport_log(
+                    rt,
+                    &format!(
+                        "guest teleport to place {} notified ({} guest(s)); destination {}",
+                        req.place_id,
+                        if guest_movers { "moving" } else { "none" },
+                        if existing.is_some() { "already hosted" } else { "created on reconnect" }
+                    ),
+                );
                 return;
             }
+            // The local player moves too: guests are already told;
+            // now create/join the destination (creation runs on a
+            // 64 MiB thread, never nested on this frame thread).
             let dest_id = match existing {
                 Some(id) => id,
                 None => {
-                    // A fresh instance; when the host is moving it starts
-                    // as the rendered solo session, else background.
-                    if local_moving {
-                        let Some(game) = new_instance_game(rt, req.place_id, host, true) else {
-                            self.fail_teleport(rendered, src_id, req, "could not start the destination place");
-                            return;
-                        };
-                        let id = self.next_id;
-                        self.next_id += 1;
-                        self.instances.push(Instance {
-                            id,
-                            place_id: req.place_id,
-                            game: Some(game),
-                            peers: Vec::new(),
-                            local: false,
-                            solo_local: false,
-                            keep_until: Some(Instant::now() + Duration::from_secs(60)),
-                        });
-                        id
-                    } else {
-                        match self.create_instance(rt, req.place_id, host, false) {
-                            Some(id) => id,
-                            None => {
-                                self.fail_teleport(rendered, src_id, req, "could not start the destination place");
-                                return;
-                            }
-                        }
-                    }
+                    let Some(game) = new_instance_game(rt, req.place_id, host, true) else {
+                        teleport_log(
+                            rt,
+                            &format!(
+                                "host teleport to place {} could not start the destination; guests already notified",
+                                req.place_id
+                            ),
+                        );
+                        self.fail_teleport(rendered, src_id, req, "could not start the destination place");
+                        return;
+                    };
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    self.instances.push(Instance {
+                        id,
+                        place_id: req.place_id,
+                        game: Some(game),
+                        peers: Vec::new(),
+                        local: false,
+                        solo_local: false,
+                        keep_until: Some(Instant::now() + Duration::from_secs(60)),
+                    });
+                    id
                 }
             };
-            for peer_id in peer_movers {
-                self.move_peer(rendered, host, src_id, peer_id, dest_id, req, false);
-            }
-            if local_moving {
-                if existing.is_some() {
-                    self.move_local(rt, rendered, host, req, Some(dest_id), None);
-                } else {
-                    // Fresh solo instance already holds the local player;
-                    // swap it into the rendered seat.
-                    self.swap_rendered_to(rendered, host, dest_id, req);
-                }
+            if existing.is_some() {
+                self.move_local(rt, rendered, host, req, Some(dest_id), None);
+            } else {
+                // Fresh solo instance already holds the local player;
+                // swap it into the rendered seat.
+                self.swap_rendered_to(rendered, host, dest_id, req);
             }
         }
 
@@ -1611,6 +1786,7 @@ mod imp {
                 }
             }
             self.limbo.clear();
+            self.closing.clear();
         }
     }
 
@@ -1770,6 +1946,25 @@ mod imp {
             self.rt.template == TemplateKind::Server
         }
 
+        pub fn debug_logs(&self) -> bool {
+            self.rt.debug_logs
+        }
+
+        /// Installs the crash handler for a standalone: gated by
+        /// Debug logs, writing only beside the exe / in app-private
+        /// storage — never the shared studio crash directory, so a
+        /// standalone crash can never make the studio report
+        /// "crashed in the previous session".
+        pub fn install_crash_handler(&self) {
+            if self.rt.debug_logs {
+                rustudio_core::crash::install_to(Some(
+                    self.rt.storage_dir.join("standalone.log"),
+                ));
+            } else {
+                rustudio_core::crash::install_to(None);
+            }
+        }
+
         pub fn window_title(&self) -> String {
             self.rt.game_name.clone()
         }
@@ -1792,7 +1987,7 @@ mod imp {
         }
 
         fn reset_doc(&self, game: &mut Game, place_id: u64) -> bool {
-            match place_document(place_id) {
+            match place_document_big_stack(place_id) {
                 Some(doc) => {
                     game.doc = doc;
                     game.reset_place_caches();
@@ -1892,6 +2087,7 @@ mod imp {
                 port,
                 pending_teleports: Vec::new(),
                 pending_joins: Vec::new(),
+                closing: Vec::new(),
             });
             self.kind = Kind::Host;
             self.screen = Screen::InGame;
@@ -2028,7 +2224,9 @@ mod imp {
             } else if Self::leave_requested(game) {
                 match self.kind {
                     Kind::Guest | Kind::GuestLocal => {
-                        eprintln!("Leaving the server");
+                        if self.rt.debug_logs {
+                            eprintln!("Leaving the server");
+                        }
                         self.to_menu(game, host);
                         return;
                     }
@@ -2161,9 +2359,21 @@ mod imp {
                         .map(|guest| guest.tick(game, host, ctx, step, shift));
                     match result {
                         Some(Err(e)) => {
-                            self.notice = Some(format!("Disconnected: {e}"));
-                            self.to_menu(game, host);
-                            return;
+                            // A teleport notice delivered in the same
+                            // tick the link dropped supersedes the
+                            // disconnect: it IS the teleport.
+                            if let Some(tp) =
+                                self.guest.as_mut().and_then(|g| g.take_teleport_notice())
+                            {
+                                self.on_guest_teleport(game, host, tp);
+                                if self.screen != Screen::InGame {
+                                    return;
+                                }
+                            } else {
+                                self.notice = Some(format!("Disconnected: {e}"));
+                                self.to_menu(game, host);
+                                return;
+                            }
                         }
                         _ => {}
                     }
@@ -2743,6 +2953,7 @@ mod imp {
                 port,
                 pending_teleports: Vec::new(),
                 pending_joins: Vec::new(),
+                closing: Vec::new(),
             };
             let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
             std::thread::spawn(move || {
@@ -2868,6 +3079,288 @@ mod imp {
             assert!(contained.is_none());
             // And normal steps still run and return their value.
             assert_eq!(contain_host_panic(&rt, "teleport processing", || 7), Some(7));
+        }
+
+        #[test]
+        fn big_stack_creation_thread_and_panic_containment() {
+            // Deep recursion that would overflow a 1 MiB frame
+            // thread completes on the 64 MiB creation thread.
+            fn deep(n: u32) -> u32 {
+                let frame = [0u8; 4096];
+                if n == 0 {
+                    frame[0] as u32
+                } else {
+                    deep(n - 1) + frame[1] as u32 + 1
+                }
+            }
+            assert_eq!(on_big_stack("test-big-stack", || deep(2000)), Some(2000));
+            // A panic in creation is contained: None, host survives.
+            assert_eq!(
+                on_big_stack::<u32>("test-big-stack-panic", || panic!("simulated creation crash")),
+                None
+            );
+        }
+
+        /// Synthetic place bytes with a marker part (the guest doc
+        /// proves which place it is in by the marker's presence).
+        fn synthetic_place(marker: &str) -> Vec<u8> {
+            use rbx_dom_weak::types::{CFrame, Vector3};
+            let mut doc = Document::new_place();
+            doc.ensure_services();
+            let ws = doc.workspace().unwrap();
+            for (name, y) in [("Baseplate", -1.0f32), (marker, 2.0)] {
+                doc.dom.insert(
+                    ws,
+                    rbx_dom_weak::InstanceBuilder::new("Part")
+                        .with_name(name)
+                        .with_property("Anchored", true)
+                        .with_property("Size", Vector3::new(256.0, 2.0, 256.0))
+                        .with_property(
+                            "CFrame",
+                            CFrame::new(Vector3::new(0.0, y, 0.0), CFrame::identity().orientation),
+                        ),
+                );
+            }
+            doc.encode_all(false).unwrap()
+        }
+
+        fn guest_has_marker(game: &Game, marker: &str) -> bool {
+            let in_doc = |doc: &Document| {
+                doc.workspace()
+                    .is_some_and(|ws| doc.find_named(ws, marker).is_some())
+            };
+            in_doc(&game.doc)
+                || game
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.other_doc.as_ref())
+                    .is_some_and(in_doc)
+        }
+
+        /// The maintainer protocol over the in-process transport
+        /// (UDP is seccomp-blocked in this VM, so the QUIC link is
+        /// replaced by the local link; every other code path —
+        /// HostManager tick, memo queue/grace, join routing,
+        /// big-stack destination creation, guest notice/rejoin — is
+        /// the shipped one): a guest joins place 1 as CLIENT (never
+        /// host), a server TeleportAsync sends only the guest to
+        /// place 22, then back to 1, three cycles, for both a
+        /// Client-hosting Play host and a dedicated Server manager.
+        /// The host must survive every leg and the guest must land
+        /// in the destination with the old place unloaded.
+        // Ignored by default: it sets process-wide standalone
+        // globals (runtime + engine config) that break parallel
+        // tests in this binary. Run explicitly:
+        //   cargo test -p rustudio-player --lib -- --ignored guest_teleport_there_and_back
+        #[test]
+        #[ignore = "sets process-wide standalone globals; run explicitly"]
+        fn guest_teleport_there_and_back_hosting_and_server() {
+            struct Restore;
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    *RUNTIME
+                        .get_or_init(|| RwLock::new(None))
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    rustudio_engine::standalone::clear_standalone();
+                    rustudio_engine::play_teleport::clear_request();
+                    rustudio_engine::play_teleport::set_in_flight(false);
+                    rustudio_engine::play_teleport::set_arrival(None);
+                }
+            }
+            let _restore = Restore;
+            for has_local in [true, false] {
+                let mut rt = runtime(true, Config::default());
+                rt.game_id = 123;
+                rt.main_place_id = 1;
+                rt.default_identity = ("Host".into(), "Host".into(), 1);
+                rt.places = vec![
+                    (1, "1.rbxl".into(), synthetic_place("OriginMarker")),
+                    (22, "22.rbxl".into(), synthetic_place("DestMarker")),
+                ];
+                rt.template = if has_local {
+                    TemplateKind::Client
+                } else {
+                    TemplateKind::Server
+                };
+                let rt = Arc::new(rt);
+                *RUNTIME
+                    .get_or_init(|| RwLock::new(None))
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(rt.clone());
+                rustudio_engine::standalone::set_standalone(
+                    rustudio_engine::standalone::StandaloneConfig {
+                        game_id: 123,
+                        place_ids: vec![1, 22],
+                        teleport_mode: EngineTeleportMode::MultiInstance,
+                        server_template: !has_local,
+                    },
+                );
+                let listener = Listener::bind_standalone(
+                    "127.0.0.1:0".parse().unwrap(),
+                    bearer_key(&rt),
+                )
+                .expect("bind listener");
+                let port = listener.addr().port();
+                let mut rendered = Game::new(None);
+                rendered.fixed_dt = Some(1.0 / 60.0);
+                rendered.keep_game_settings = false;
+                let main_game = if has_local {
+                    rendered.doc = place_document(1).expect("main place");
+                    rendered.start_play(RunMode::Play, &mut (), false, live_ids(&rt, 1));
+                    assert!(rendered.is_playing(), "host session started");
+                    None
+                } else {
+                    Some(new_instance_game(&rt, 1, &mut (), false).expect("server main instance"))
+                };
+                let mut manager = HostManager {
+                    listener,
+                    instances: vec![Instance {
+                        id: 1,
+                        place_id: 1,
+                        game: main_game,
+                        peers: Vec::new(),
+                        local: has_local,
+                        solo_local: false,
+                        keep_until: None,
+                    }],
+                    limbo: Vec::new(),
+                    next_id: 2,
+                    rendered_id: 1,
+                    has_local,
+                    port,
+                    pending_teleports: Vec::new(),
+                    pending_joins: Vec::new(),
+                    closing: Vec::new(),
+                };
+                // Guest joins place 1 as a client over the local link.
+                let guest_identity = ("Guest".to_string(), "Guest".to_string(), 999i64);
+                let mut guest_game = Game::new(None);
+                guest_game.fixed_dt = Some(1.0 / 60.0);
+                guest_game.keep_game_settings = false;
+                let mut guest_net: Option<Network> = None;
+                let ctx = egui::Context::default();
+                let join_guest = |manager: &mut HostManager,
+                                      rendered: &mut Game,
+                                      guest_game: &mut Game,
+                                      guest_net: &mut Option<Network>,
+                                      target: u64,
+                                      source: u64| {
+                    let (peer_link, guest_link) = crate::play::network::local_pair();
+                    manager.pending_joins.push((
+                        Peer::rejoin(0, peer_link, None, false),
+                        Instant::now(),
+                    ));
+                    let mut net = Network::Guest(crate::play::network::Guest::new_local(
+                        guest_link,
+                        "Guest".into(),
+                        None,
+                    ));
+                    net.send_hello_v2(guest_identity.clone(), target, source, None, false)
+                        .expect("hello");
+                    *guest_net = Some(net);
+                    let marker = if target == 22 { "DestMarker" } else { "OriginMarker" };
+                    let gone = if target == 22 { "OriginMarker" } else { "DestMarker" };
+                    let mut joined = false;
+                    for _ in 0..1200 {
+                        manager.tick(&rt, rendered, &mut (), &ctx, 1.0 / 60.0, false, true);
+                        if let Some(net) = guest_net.as_mut() {
+                            let _ = net.tick(guest_game, &mut (), &ctx, 1.0 / 60.0, false);
+                        }
+                        if guest_game.play.is_some() && guest_has_marker(guest_game, marker) {
+                            joined = true;
+                            break;
+                        }
+                    }
+                    assert!(
+                        joined,
+                        "guest joined place {target} (has_local={has_local}); playing={}",
+                        guest_game.play.is_some()
+                    );
+                    assert!(
+                        !guest_has_marker(guest_game, gone),
+                        "old place unloaded after joining {target} (has_local={has_local})"
+                    );
+                };
+                join_guest(&mut manager, &mut rendered, &mut guest_game, &mut guest_net, 1, 0);
+                // Wait, like a player standing in the place, then
+                // teleport the guest only, there and back, x3.
+                for cycle in 0..3 {
+                    for (from, to) in [(1u64, 22u64), (22, 1)] {
+                        for _ in 0..120 {
+                            manager.tick(&rt, &mut rendered, &mut (), &ctx, 1.0 / 60.0, false, true);
+                            if let Some(net) = guest_net.as_mut() {
+                                let _ = net.tick(&mut guest_game, &mut (), &ctx, 1.0 / 60.0, false);
+                            }
+                        }
+                        // Server script in the source instance
+                        // teleports only the guest (the touch brick).
+                        let code = format!(
+                            "local ps=game:GetService('Players'):GetPlayers() \
+                             local g=nil for _,p in ipairs(ps) do if p.UserId==999 then g=p end end \
+                             assert(g,'guest player present') \
+                             game:GetService('TeleportService'):TeleportAsync({to},{{g}})"
+                        );
+                        let err = if manager.is_rendered(
+                            manager
+                                .instances
+                                .iter()
+                                .position(|i| i.place_id == from && !i.solo_local)
+                                .expect("source instance"),
+                        ) {
+                            rendered.run_luau(rustudio_engine::runtime::Side::Server, &code)
+                        } else {
+                            let idx = manager
+                                .instances
+                                .iter()
+                                .position(|i| i.place_id == from && !i.solo_local)
+                                .expect("source instance");
+                            manager.instances[idx]
+                                .game
+                                .as_mut()
+                                .expect("source game")
+                                .run_luau(rustudio_engine::runtime::Side::Server, &code)
+                        };
+                        assert_eq!(err, None, "teleport script cycle {cycle} {from}->{to}");
+                        // Guest must receive the memo (notice), with
+                        // the host still alive afterwards.
+                        let mut notice = None;
+                        for _ in 0..600 {
+                            manager.tick(&rt, &mut rendered, &mut (), &ctx, 1.0 / 60.0, false, true);
+                            if let Some(net) = guest_net.as_mut() {
+                                let _ = net.tick(&mut guest_game, &mut (), &ctx, 1.0 / 60.0, false);
+                                if let Some(tp) = net.take_teleport_notice() {
+                                    notice = Some(tp);
+                                    break;
+                                }
+                            }
+                        }
+                        let notice = notice.unwrap_or_else(|| {
+                            panic!(
+                                "guest got teleport memo cycle {cycle} {from}->{to} (has_local={has_local})"
+                            )
+                        });
+                        assert_eq!(notice.place_id, to);
+                        assert!(notice.failed.is_none());
+                        // Client teleport: disconnect, reconnect
+                        // declaring the destination (fresh local
+                        // link here; QUIC in the shipped path).
+                        guest_net = None;
+                        if guest_game.is_playing() {
+                            guest_game.stop_play(&mut ());
+                        }
+                        join_guest(
+                            &mut manager,
+                            &mut rendered,
+                            &mut guest_game,
+                            &mut guest_net,
+                            to,
+                            from,
+                        );
+                    }
+                }
+                manager.shutdown(&mut rendered, &mut ());
+            }
         }
 
         #[test]

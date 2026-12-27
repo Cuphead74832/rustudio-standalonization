@@ -70,6 +70,7 @@ impl Arrival {
 }
 
 static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
+static REQUEST_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 static ARRIVAL: Mutex<Option<Arrival>> = Mutex::new(None);
 
 /// Queues a teleport. False when one is already under way (Studio: "All
@@ -80,12 +81,25 @@ pub fn request(r: Request) -> bool {
         return false;
     }
     *g = Some(r);
+    *REQUEST_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     true
 }
 
 /// The queued teleport, for the Play loop.
 pub fn take_request() -> Option<Request> {
+    REQUEST_AT.lock().unwrap_or_else(|e| e.into_inner()).take();
     REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// How long the queued request has been waiting, if any. A host
+/// running several place instances uses this to drop a request no
+/// instance owns (its players already left) instead of letting it
+/// block every later teleport forever.
+pub fn request_age() -> Option<std::time::Duration> {
+    REQUEST_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|at| at.elapsed())
 }
 
 /// The queued teleport without taking it (standalone routing decides
@@ -96,6 +110,7 @@ pub fn peek_request() -> Option<Request> {
 
 /// Drops a queued teleport (Play stopped, or a new Play begins).
 pub fn clear_request() {
+    REQUEST_AT.lock().unwrap_or_else(|e| e.into_inner()).take();
     REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 

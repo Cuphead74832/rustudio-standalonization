@@ -87,13 +87,27 @@ impl Game {
     fn load_destination(&mut self, req: &Request) -> Receiver<Result<Document, String>> {
         let (tx, rx) = mpsc::channel();
         if rustudio_engine::standalone::is_standalone() {
-            let result = crate::standalone::place_document(req.place_id).ok_or_else(|| {
-                format!(
-                    "place {} is not part of this game (no {}.rbxl in the standalone)",
-                    req.place_id, req.place_id
-                )
-            });
-            let _ = tx.send(result);
+            // Parse on a big-stack thread, never nested on the
+            // frame thread (a large destination overflowed the
+            // Windows main thread's stack mid-teleport).
+            let place_id = req.place_id;
+            let spawned = std::thread::Builder::new()
+                .name("teleport-load".into())
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || {
+                    let result = crate::standalone::place_document(place_id).ok_or_else(|| {
+                        format!(
+                            "place {place_id} is not part of this game (no {place_id}.rbxl in the standalone)"
+                        )
+                    });
+                    let _ = tx.send(result);
+                });
+            if spawned.is_err() {
+                // Thread spawn failed: report through a fresh channel
+                // is impossible (tx moved), so the receiver sees a
+                // disconnect and poll_teleport fails the teleport
+                // cleanly instead of crashing.
+            }
             return rx;
         }
         let open = self.play_saved_doc();

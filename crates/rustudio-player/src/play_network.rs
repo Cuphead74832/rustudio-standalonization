@@ -49,29 +49,39 @@ const GUEST_RECV_BUDGET: Duration = Duration::from_millis(4);
 /// chunks stay queued (one may sit in `Guest::pending_host_msg`).
 const GUEST_JOIN_CHUNKS_PER_FRAME: usize = 4;
 
-/// Where guest phase diagnostics also go, beside the standalone exe
-/// (`standalone.log`), when the standalone runtime sets it.
-static PHASE_LOG_FILE: std::sync::RwLock<Option<std::path::PathBuf>> =
+/// Standalone phase diagnostics are opt-in (export profile Debug
+/// logs, or `--debug-logs`): off means nothing is printed and no
+/// `standalone.log` is written anywhere; on means stderr plus
+/// `standalone.log` beside the exe / in app-private storage.
+static PHASE_LOG: std::sync::RwLock<Option<std::path::PathBuf>> =
     std::sync::RwLock::new(None);
+static PHASE_LOG_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-/// Sets (or clears, when `None`) the phase-log file. The standalone
-/// runtime passes a path only when the export profile enabled Debug
-/// logs; default exports create no `standalone.log`. Stderr lines
-/// are unaffected.
+/// Sets phase logging from the standalone runtime: `Some(path)` (Debug
+/// logs on) enables stderr + that file; `None` silences both.
 pub(crate) fn set_phase_log_file(path: Option<std::path::PathBuf>) {
-    *PHASE_LOG_FILE.write().unwrap_or_else(|e| e.into_inner()) = path;
+    PHASE_LOG_ENABLED.store(path.is_some(), std::sync::atomic::Ordering::Relaxed);
+    *PHASE_LOG.write().unwrap_or_else(|e| e.into_inner()) = path;
 }
 
-/// Timestamped teleport/join phase diagnostic: stderr, plus
-/// `standalone.log` beside the exe when the standalone runtime set it.
+pub(crate) fn phase_log_enabled() -> bool {
+    PHASE_LOG_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Timestamped teleport/join phase diagnostic, only when Debug logs
+/// are on (see `set_phase_log_file`).
 pub(crate) fn guest_phase_log(phase: &str) {
+    if !phase_log_enabled() {
+        return;
+    }
     let now = rustudio_core::time::SystemTime::now()
         .duration_since(rustudio_core::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let line = format!("[teleport {now}] {phase}");
     eprintln!("{line}");
-    let log_path = PHASE_LOG_FILE.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let log_path = PHASE_LOG.read().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(path) = log_path {
         use std::io::Write as _;
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -416,6 +426,16 @@ pub(crate) struct Peer {
     /// place, teleport data JSON, reserved). Consumed by the host
     /// manager routing a pending join; 0 target = main place.
     pub(crate) standalone_join_target: Option<(u64, u64, Option<String>, bool)>,
+    /// A teleport instruction not yet accepted by the link's reliable
+    /// queue (queue full / transient error). Retried every tick until
+    /// it is queued: silently dropping it left the guest connected to
+    /// a place its player had already been removed from, with no
+    /// Teleporting screen and no reconnect.
+    teleport_memo: Option<wire::StandaloneTeleport>,
+    /// The memo above was accepted by the reliable queue at least
+    /// once (the host manager keeps the link open a grace period
+    /// after this so the writer task can flush it to the guest).
+    teleport_memo_queued: bool,
 }
 
 /// A standalone guest's hello, normalized across wire versions.
@@ -528,6 +548,8 @@ impl Peer {
             standalone_identity: None,
             standalone_teleport: None,
             standalone_join_target: None,
+            teleport_memo: None,
+            teleport_memo_queued: false,
         }
     }
 
@@ -574,6 +596,42 @@ impl Peer {
         let mut update = Update::empty();
         update.teleport = Some(teleport);
         self.link.send_update(update)
+    }
+
+    /// Queues a teleport instruction, keeping it for retry when the
+    /// reliable queue refuses it right now. True once the link has
+    /// accepted it (still only queued in the writer task at that
+    /// point — the caller keeps the link alive briefly to flush).
+    pub(crate) fn queue_teleport(&mut self, teleport: wire::StandaloneTeleport) -> bool {
+        self.teleport_memo = Some(teleport);
+        self.teleport_memo_queued = false;
+        self.flush_teleport_memo()
+    }
+
+    /// Retries a pending teleport instruction. True when nothing is
+    /// left pending (accepted by the link, or never queued).
+    pub(crate) fn flush_teleport_memo(&mut self) -> bool {
+        let Some(memo) = self.teleport_memo.clone() else {
+            return true;
+        };
+        match self.send_teleport(memo) {
+            Ok(()) => {
+                self.teleport_memo = None;
+                self.teleport_memo_queued = true;
+                true
+            }
+            Err(e) => {
+                guest_phase_log(&format!(
+                    "teleport instruction not yet queued for peer {} ({e}); will retry",
+                    self.id
+                ));
+                false
+            }
+        }
+    }
+
+    pub(crate) fn teleport_memo_queued(&self) -> bool {
+        self.teleport_memo_queued && self.teleport_memo.is_none()
     }
 
     /// Polls a limbo peer (LocalTeleport: guest is in a local place, the
@@ -1341,13 +1399,19 @@ impl Network {
         data_json: Option<String>,
         reserved: bool,
     ) -> Result<Self, String> {
-        eprintln!("Connecting to standalone server at {addr} (UDP) as {} (UserId {})", identity.0, identity.2);
+        if phase_log_enabled() {
+            eprintln!("Connecting to standalone server at {addr} (UDP) as {} (UserId {})", identity.0, identity.2);
+        }
         let link = Link::connect_standalone(addr, bearer_key)
             .map_err(|e| {
-                eprintln!("Could not connect to standalone server at {addr}: {e}");
+                if phase_log_enabled() {
+                    eprintln!("Could not connect to standalone server at {addr}: {e}");
+                }
                 e
             })?;
-        eprintln!("Connected to standalone server at {addr}; joining");
+        if phase_log_enabled() {
+            eprintln!("Connected to standalone server at {addr}; joining");
+        }
         let guest = Guest::new(GuestLink::Quic(link), None);
         guest.link.send(
             ToHost::StandaloneHelloV2 {
@@ -1411,6 +1475,35 @@ impl Network {
                 }
                 sent
             }
+            Network::Host(..) => Err("not a guest".into()),
+        }
+    }
+
+    /// Standalone guest: send the join hello declaring a target
+    /// place (the reconnect half of a client teleport). The QUIC
+    /// connect path sends this right after connecting; the
+    /// in-process transport sends it over the local link.
+    pub(crate) fn send_hello_v2(
+        &mut self,
+        identity: (String, String, i64),
+        target_place_id: u64,
+        source_place_id: u64,
+        data_json: Option<String>,
+        reserved: bool,
+    ) -> Result<(), String> {
+        match self {
+            Network::Guest(guest) => guest.link.send(
+                ToHost::StandaloneHelloV2 {
+                    username: identity.0,
+                    display_name: identity.1,
+                    user_id: identity.2,
+                    target_place_id,
+                    source_place_id,
+                    data_json,
+                    reserved,
+                },
+                false,
+            ),
             Network::Host(..) => Err("not a guest".into()),
         }
     }
@@ -1484,6 +1577,10 @@ pub(crate) fn tick_host(
             game.wait_for_play_physics();
         }
         peers.retain_mut(|peer| {
+            // A teleport instruction the reliable queue refused
+            // earlier (e.g. a TeleportInitFailed notice) retries
+            // until the link accepts it.
+            peer.flush_teleport_memo();
             let Some(slot) = game
                 .play
                 .as_ref()
@@ -3369,7 +3466,12 @@ impl Guest {
             if delivered > 0 && start.elapsed() >= budget {
                 break;
             }
-            let Some(msg) = self.next_host_msg()? else { break };
+            let msg = match self.next_host_msg() {
+                Ok(Some(msg)) => msg,
+                Ok(None) => break,
+                Err(_) if self.teleport_notice.is_some() => break,
+                Err(e) => return Err(e),
+            };
             if self.is_join_chunk(&msg) {
                 chunks += 1;
                 if chunks > chunk_cap {
@@ -3442,7 +3544,18 @@ impl Guest {
                     }
                 }
             }
-            let Some(msg) = self.next_host_msg()? else { break };
+            let msg = match self.next_host_msg() {
+                Ok(Some(msg)) => msg,
+                Ok(None) => break,
+                // The host drops the link right after the teleport
+                // instruction (that drop IS the disconnect half of a
+                // client teleport). The memo was already delivered
+                // above; reporting this as a disconnect error made
+                // the app return to the menu before draining the
+                // notice — no Teleporting screen, no reconnect.
+                Err(_) if self.teleport_notice.is_some() => break,
+                Err(e) => return Err(e),
+            };
             if self.is_join_chunk(&msg) {
                 chunks += 1;
                 if chunks > chunk_cap {
@@ -9441,6 +9554,57 @@ mod parallel_solo_parity_tests {
             "guest teleport there and back took {:?}",
             started.elapsed()
         );
+    }
+
+    /// Real QUIC path, modelled on the local link: the host queues
+    /// the teleport instruction and drops the peer/link immediately
+    /// (move_peer before the closing-grace fix; a host crash after
+    /// queueing does the same). The guest must still surface the
+    /// notice — not a disconnect error that sends it to the menu.
+    /// The there-and-back test above keeps the link alive, which is
+    /// exactly what the real path did not do.
+    #[test]
+    fn guest_teleport_notice_survives_host_dropping_link() {
+        let mut pair = LocalSoloPair::without_idle();
+        pair.wait_character();
+        let mut peer = pair.peers.pop().expect("peer");
+        assert!(peer.queue_teleport(wire::StandaloneTeleport {
+            place_id: 222,
+            source_place_id: 111,
+            data_json: None,
+            reserved: false,
+            load_local: false,
+            failed: None,
+        }));
+        assert!(peer.teleport_memo_queued());
+        drop(peer);
+        let kb = PlayKeyboard::unfocused();
+        pair.guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, 1.0 / 60.0, true)
+            .expect("disconnect after the memo is the teleport, not an error");
+        let notice = pair.guest.teleport_notice.take().expect("teleport notice delivered");
+        assert_eq!(notice.place_id, 222);
+        assert!(pair.guest_game.play.is_none(), "old session unloaded on teleport");
+    }
+
+    /// A teleport instruction the link refuses (guest already gone)
+    /// stays pending for retry instead of being silently dropped,
+    /// and is never reported as queued.
+    #[test]
+    fn teleport_memo_retries_until_link_accepts() {
+        let (peer_link, guest_link) = local_pair();
+        drop(guest_link);
+        let mut peer = Peer::new_local(7, peer_link);
+        assert!(!peer.queue_teleport(wire::StandaloneTeleport {
+            place_id: 222,
+            source_place_id: 111,
+            data_json: None,
+            reserved: false,
+            load_local: false,
+            failed: None,
+        }));
+        assert!(!peer.teleport_memo_queued());
+        assert!(!peer.flush_teleport_memo(), "still pending, still retrying");
     }
 
     #[test]

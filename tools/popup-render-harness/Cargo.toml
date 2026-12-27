@@ -1,0 +1,19 @@
+# Headless visual test for the Export Profiles popup: draws the exact
+# popup code from src/standalone_ui.rs (extracted by build.rs) with a
+# software rasterizer and saves PNGs at several screen sizes.
+# Detached from the main workspace so it builds in seconds without
+# linking the whole studio.
+[workspace]
+
+[package]
+name = "popup-render-harness"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[dependencies]
+egui = "0.36"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.dev]
+opt-level = 2

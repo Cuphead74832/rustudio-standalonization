@@ -264,25 +264,6 @@ impl ProfileDraft {
     }
 }
 
-/// Unique name for a duplicated export profile: `"<name> copy"`, then
-/// `"<name> copy 2"`, `"<name> copy 3"`, … — the first candidate not
-/// already taken by an existing profile.
-fn unique_duplicate_profile_name(name: &str, existing: &[&str]) -> String {
-    let base = if name.trim().is_empty() {
-        "Profile"
-    } else {
-        name
-    };
-    let first = format!("{base} copy");
-    if !existing.contains(&first.as_str()) {
-        return first;
-    }
-    (2..)
-        .map(|n| format!("{base} copy {n}"))
-        .find(|candidate| !existing.contains(&candidate.as_str()))
-        .expect("an unused duplicate name always exists")
-}
-
 /// Export profiles as stored in the offline project folder.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -665,28 +646,480 @@ fn read_frames(
     }
 }
 
-/// Export Profiles window sizes for a screen of `screen_w`x`screen_h`:
-/// (default, min, max). Compact — the content (16 field rows, the
-/// pinned Options block, footer) is about 610px tall, so the max
-/// height stays near it: egui persists window size across sessions,
-/// and an oversized persisted window is exactly what left a giant
-/// blank area under Options. Everything clamps inside the screen
-/// (with a margin) so the window always fits, small displays
-/// included; the fields area scrolls when height is short.
-fn export_profiles_sizes(screen_w: f32, screen_h: f32) -> ([f32; 2], [f32; 2], [f32; 2]) {
-    let fit_w = (screen_w - 24.0).max(320.0);
-    let fit_h = (screen_h - 24.0).max(320.0);
-    let default_size = [840.0_f32.min(fit_w), 650.0_f32.min(fit_h)];
-    let min_size = [
-        640.0_f32.min(default_size[0]),
-        460.0_f32.min(default_size[1]),
-    ];
-    let max_size = [
-        900.0_f32.min(fit_w).max(min_size[0]),
-        680.0_f32.min(fit_h).max(min_size[1]),
-    ];
-    (default_size, min_size, max_size)
+// POPUP-RENDER-HARNESS:BEGIN
+// Everything between these markers is extracted verbatim by
+// tools/popup-render-harness/build.rs and drawn headlessly at
+// several screen sizes, so the screenshots exercise this exact
+// code. Keep it dependent only on egui, ProfileDraft,
+// TargetPlatform, unique_duplicate_profile_name and
+// crate::file_dialog::Purpose.
+/// Export Profiles window size for a screen of `screen_w`x`screen_h`
+/// (egui points, so already DPI/zoom scaled). The window is a fixed
+/// size, never resizable: egui sizes a resizable window to
+/// `max(desired, content_min)` without clamping that result to
+/// `max_size`, so any content whose minimum height grows with the
+/// window (the old vertical `ui.separator()` between the columns
+/// took the full available height) makes the window grow past its
+/// max, past the screen, with a blank sea under Options and the
+/// footer offscreen. A fixed size plus a height budget computed
+/// from that size (never from `available_size`) cannot feed back.
+fn export_profiles_size(screen_w: f32, screen_h: f32) -> [f32; 2] {
+    [
+        840.0_f32.min((screen_w - 40.0).max(320.0)),
+        646.0_f32.min((screen_h - 40.0).max(320.0)),
+    ]
 }
+
+/// Height reserved inside the window for everything except the
+/// scrolling fields: title bar + frame margins, the pinned Options
+/// block (more when its note wraps), and the footer (separator +
+/// offline-project label + Export row, plus any extra wrapped
+/// lines and the notice area). Measured against the headless
+/// renders in tools/popup-render-harness; keep the reserve a few
+/// points over the measured pinned height so the content minimum
+/// never exceeds the fixed window size.
+fn export_profiles_fields_height(window_h: f32, footer_extra_h: f32, notice_h: f32) -> f32 {
+    // The 16 field rows are ~385px; never reserve more than that,
+    // and keep at least a few rows visible on short screens (the
+    // rest scrolls, scrollbar always visible).
+    (window_h - 268.0 - footer_extra_h - notice_h).clamp(56.0, 385.0)
+}
+
+/// Unique name for a duplicated export profile: `"<name> copy"`, then
+/// `"<name> copy 2"`, `"<name> copy 3"`, … — the first candidate not
+/// already taken by an existing profile.
+fn unique_duplicate_profile_name(name: &str, existing: &[&str]) -> String {
+    let base = if name.trim().is_empty() {
+        "Profile"
+    } else {
+        name
+    };
+    let first = format!("{base} copy");
+    if !existing.contains(&first.as_str()) {
+        return first;
+    }
+    (2..)
+        .map(|n| format!("{base} copy {n}"))
+        .find(|candidate| !existing.contains(&candidate.as_str()))
+        .expect("an unused duplicate name always exists")
+}
+
+/// What one frame of the Export Profiles window asks the caller to do.
+/// The window itself performs no I/O: the caller persists profiles
+/// when `changed`, starts the export when `export`, opens the file
+/// picker for `pick`, and closes the window when `closed`.
+#[derive(Default)]
+pub struct ExportProfilesOutcome {
+    pub closed: bool,
+    pub changed: bool,
+    pub export: bool,
+    pub pick: Option<crate::file_dialog::Purpose>,
+}
+
+/// The offline-project facts the Export Profiles window displays.
+pub struct ExportProfilesOffline {
+    /// Project root path, as displayed.
+    pub root: String,
+    /// Number of places in the project (all packed).
+    pub places: usize,
+}
+
+/// Draw the Export Profiles window for one frame. Kept free of
+/// editor state (and of I/O) so the headless render harness in
+/// `tools/popup-render-harness` can draw this exact code at several
+/// screen sizes and screenshot it; keep its dependencies limited to
+/// egui, `ProfileDraft`, `TargetPlatform` and
+/// `crate::file_dialog::Purpose`.
+pub fn show_export_profiles_window(
+    ctx: &egui::Context,
+    profiles: &mut Vec<ProfileDraft>,
+    selected: &mut usize,
+    offline: Option<&ExportProfilesOffline>,
+    notice: Option<&str>,
+    busy: bool,
+) -> ExportProfilesOutcome {
+    let mut open = true;
+    let mut do_export = false;
+    let mut pick: Option<crate::file_dialog::Purpose> = None;
+    let mut changed_any = false;
+    // Fixed size, centered, clamped inside the screen with a
+    // margin. See `export_profiles_size` for why resizable +
+    // max_size cannot be trusted to keep this window on screen:
+    // a persisted oversized rect, a large UI zoom, or content
+    // whose minimum grows with the window all pushed it offscreen
+    // with the footer unreachable. Fixed size ignores any
+    // persisted rect size, and the layout budget below is derived
+    // from this size alone, so the content minimum always fits.
+    let screen = ctx.content_rect().size();
+    let window_size = export_profiles_size(screen.x, screen.y);
+    egui::Window::new("Export Profiles")
+        .collapsible(false)
+        .resizable(false)
+        .open(&mut open)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .fixed_size(window_size)
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+            // Deterministic budget from the fixed window size. The
+            // fields scroll; Options and the footer are pinned
+            // below them and always visible. Nothing here reads
+            // `available_size`: sizing content from the space the
+            // window happens to offer is what let the window grow
+            // frame by frame past the screen.
+            let content_w = window_size[0] - 16.0;
+            let notice_h = notice
+                .map(|notice| {
+                    let chars_per_line = (content_w / 7.5).max(40.0);
+                    let lines = (notice.chars().count() as f32 / chars_per_line)
+                        .ceil()
+                        .max(1.0);
+                    (lines * 15.0 + 8.0).min(52.0)
+                })
+                .unwrap_or(0.0);
+            let offline_chars = offline.map(|proj| 40 + proj.root.len()).unwrap_or(110);
+            let offline_lines =
+                (offline_chars as f32 / (content_w / 7.5).max(40.0)).ceil().max(1.0);
+            // Footer reserve covers one offline-label line; extra
+            // wrapped lines shrink the fields instead of the footer.
+            let footer_extra_h = ((offline_lines - 1.0) * 15.0).min(30.0);
+            let right_w = ((window_size[0] - 16.0) - 188.0).max(300.0);
+            // The Options note wraps in a narrow window; its extra
+            // lines shrink the fields too (~111 chars at ~5.7px).
+            let options_lines = (111.0 / (right_w / 5.7)).ceil().max(1.0);
+            let options_extra_h = (options_lines - 1.0) * 15.0;
+            let fields_h = export_profiles_fields_height(
+                window_size[1],
+                footer_extra_h + options_extra_h,
+                notice_h,
+            );
+            // Right column: fields + Options block. The divider and
+            // the profile list are budgeted against this height so
+            // neither column can stretch the window.
+            let body_h = fields_h + 140.0 + options_extra_h;
+            // Narrower label column on small screens so the fields
+            // keep a usable width instead of overflowing sideways.
+            let label_w = if right_w < 460.0 { 112.0 } else { 155.0 };
+            ui.horizontal_top(|ui| {
+                // Profile list
+                ui.vertical(|ui| {
+                    ui.set_width(150.0);
+                    ui.strong("Profiles");
+                    let names: Vec<String> =
+                        profiles.iter().map(|p| p.name.clone()).collect();
+                    egui::ScrollArea::vertical()
+                        .id_salt("export_profile_list")
+                        .max_height((body_h - 150.0).clamp(60.0, 420.0))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (i, name) in names.iter().enumerate() {
+                                if ui
+                                    .selectable_label((*selected) == i, name)
+                                    .clicked()
+                                {
+                                    (*selected) = i;
+                                    changed_any = true;
+                                }
+                            }
+                        });
+                    // Wrapped: Add + Remove + Duplicate do not fit
+                    // the 150px profile column on one row.
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Add").clicked() {
+                            let mut p = ProfileDraft::default();
+                            p.name = format!("Profile {}", profiles.len() + 1);
+                            profiles.push(p);
+                            (*selected) = profiles.len() - 1;
+                            changed_any = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                profiles.len() > 1,
+                                egui::Button::new("Remove"),
+                            )
+                            .clicked()
+                        {
+                            profiles.remove(*selected);
+                            (*selected) = (*selected).min(profiles.len() - 1);
+                            changed_any = true;
+                        }
+                        if ui.button("Duplicate").clicked() {
+                            if let Some(mut copy) = profiles.get(*selected)
+                                .cloned()
+                            {
+                                let existing: Vec<&str> = profiles
+                                    .iter()
+                                    .map(|p| p.name.as_str())
+                                    .collect();
+                                copy.name =
+                                    unique_duplicate_profile_name(&copy.name, &existing);
+                                drop(existing);
+                                let insert_at = ((*selected) + 1)
+                                    .min(profiles.len());
+                                profiles.insert(insert_at, copy);
+                                (*selected) = insert_at;
+                                changed_any = true;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.label("Profiles are saved in the offline project (export-profiles.json).");
+                });
+                // Divider with an exact budgeted height. A plain
+                // vertical `ui.separator()` here takes the full
+                // available height, which made the content minimum
+                // taller than the window and grew it offscreen.
+                let (divider, _) = ui.allocate_exact_size(
+                    egui::vec2(9.0, body_h),
+                    egui::Sense::hover(),
+                );
+                ui.painter().vline(
+                    divider.center().x,
+                    divider.y_range(),
+                    ui.visuals().widgets.noninteractive.bg_stroke,
+                );
+                // Selected profile fields. Explicit vertical layout:
+                // inheriting horizontal_top here is what stretched the
+                // checkbox row off the right edge of the window.
+                ui.vertical(|ui| {
+                    ui.set_width(right_w);
+                    let sel = *selected;
+                    let p = &mut profiles[sel];
+                    let mut changed = false;
+                    egui::ScrollArea::vertical()
+                        .id_salt("export_profile_fields_scroll")
+                        .max_height(fields_h)
+                        .auto_shrink([false, true])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                        )
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                // Label column + spacing + scrollbar.
+                                let field_w =
+                                    (right_w - label_w - 30.0).clamp(130.0, 560.0);
+                                egui::Grid::new("export_profile_fields")
+                                    .num_columns(2)
+                                    .spacing([10.0, 3.0])
+                                    .show(ui, |ui| {
+                                        fn row(
+                                            ui: &mut egui::Ui,
+                                            label: &str,
+                                            hint: Option<&str>,
+                                            v: &mut String,
+                                            w: f32,
+                                            label_w: f32,
+                                            changed: &mut bool,
+                                        ) {
+                                            let label_resp = ui.add_sized(
+                                                [label_w, 20.0],
+                                                egui::Label::new(label).wrap(),
+                                            );
+                                            if let Some(hint) = hint {
+                                                let _ = label_resp.on_hover_text(hint);
+                                            }
+                                            let edit = ui.add(
+                                                egui::TextEdit::singleline(v).desired_width(w),
+                                            );
+                                            *changed |= edit.changed();
+                                            if let Some(hint) = hint {
+                                                let _ = edit.on_hover_text(hint);
+                                            }
+                                            ui.end_row();
+                                        }
+                                        row(ui, "Profile name", None, &mut p.name, field_w, label_w, &mut changed);
+                                        row(ui, "Game name", None, &mut p.game_name, field_w, label_w, &mut changed);
+                                        row(ui, "Bundle / package id", Some("Mac/Android; blank = auto"), &mut p.bundle_id, field_w, label_w, &mut changed);
+                                        row(ui, "Creator", None, &mut p.creator, field_w, label_w, &mut changed);
+                                        row(ui, "GameId", None, &mut p.game_id, field_w, label_w, &mut changed);
+                                        row(ui, "Main place id", None, &mut p.main_place_id, field_w, label_w, &mut changed);
+                                        row(ui, "Default UserId", None, &mut p.default_user_id, field_w, label_w, &mut changed);
+                                        row(ui, "Default username", None, &mut p.default_username, field_w, label_w, &mut changed);
+                                        row(ui, "Default display name", None, &mut p.default_display_name, field_w, label_w, &mut changed);
+                                        for (label, value, purpose) in [
+                                            ("Icon", &mut p.icon_path, crate::file_dialog::Purpose::ExportIcon),
+                                            ("Template path", &mut p.template_path, crate::file_dialog::Purpose::ExportTemplate),
+                                            ("Output folder", &mut p.output_dir, crate::file_dialog::Purpose::ExportOutputDir),
+                                            ("Contents folder", &mut p.contents_dir, crate::file_dialog::Purpose::ExportContentsDir),
+                                        ] {
+                                            ui.add_sized(
+                                                [label_w, 20.0],
+                                                egui::Label::new(label).wrap(),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                changed |= ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(value)
+                                                            .desired_width((field_w - 76.0).max(120.0)),
+                                                    )
+                                                    .changed();
+                                                if ui.button("Browse…").clicked() {
+                                                    pick = Some(purpose);
+                                                }
+                                            });
+                                            ui.end_row();
+                                        }
+                                        ui.add_sized([label_w, 20.0], egui::Label::new("Platform").wrap());
+                                        egui::ComboBox::from_id_salt("export_platform").width(field_w)
+                                            .selected_text(p.platform.clone())
+                                            .show_ui(ui, |ui| {
+                                                for platform in TargetPlatform::ALL {
+                                                    let v = platform.label();
+                                                    changed |= ui
+                                                        .selectable_value(&mut p.platform, v.into(), v)
+                                                        .changed();
+                                                }
+                                            });
+                                        ui.end_row();
+                                        // Mac/Android are Client-only:
+                                        // no Server choice is offered.
+                                        let platform = p.platform();
+                                        if !platform.allows_server() && p.template == "Server" {
+                                            p.template = "Client".into();
+                                            changed = true;
+                                        }
+                                        if platform.forces_single_file() && !p.single_file {
+                                            p.single_file = true;
+                                            changed = true;
+                                        }
+                                        ui.add_sized([label_w, 20.0], egui::Label::new("Template").wrap());
+                                        if platform.allows_server() {
+                                            egui::ComboBox::from_id_salt("export_template").width(field_w)
+                                                .selected_text(p.template.clone())
+                                                .show_ui(ui, |ui| {
+                                                    for v in ["Client", "Server"] {
+                                                        changed |= ui
+                                                            .selectable_value(&mut p.template, v.into(), v)
+                                                            .changed();
+                                                    }
+                                                });
+                                        } else {
+                                            ui.add_sized([field_w, 20.0], egui::Label::new("Client (Server is Windows/Linux only)").wrap());
+                                        }
+                                        ui.end_row();
+                                        ui.add_sized([label_w, 20.0], egui::Label::new("Teleport mode").wrap());
+                                        egui::ComboBox::from_id_salt("export_teleport").width(field_w)
+                                            .selected_text(match p.teleport_mode.as_str() {
+                                                "HostTeleportsAll" => "Host teleports all",
+                                                "LocalTeleport" => "Local teleport",
+                                                _ => "Multi-instance (default)",
+                                            })
+                                            .show_ui(ui, |ui| {
+                                                for (v, label) in [
+                                                    ("MultiInstance", "Multi-instance (default)"),
+                                                    ("HostTeleportsAll", "Host teleports all"),
+                                                    ("LocalTeleport", "Local teleport"),
+                                                ] {
+                                                    changed |= ui
+                                                        .selectable_value(
+                                                            &mut p.teleport_mode,
+                                                            v.into(),
+                                                            label,
+                                                        )
+                                                        .changed();
+                                                }
+                                            });
+                                        ui.end_row();
+                                    });
+                            });
+                        });
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.strong("Options");
+                    changed |= ui
+                        .checkbox(&mut p.allow_multiplayer, "Allow multiplayer")
+                        .changed();
+                    // Mac/Android: single-file toggle forced on and
+                    // disabled.
+                    match p.platform() {
+                        TargetPlatform::Mac => {
+                            ui.add_enabled(
+                                false,
+                                egui::Checkbox::new(&mut true, "Single-file .app bundle"),
+                            );
+                        }
+                        TargetPlatform::Android => {
+                            ui.add_enabled(
+                                false,
+                                egui::Checkbox::new(
+                                    &mut true,
+                                    "Single signed .apk (all ABIs)",
+                                ),
+                            );
+                        }
+                        _ => {
+                            changed |= ui
+                                .checkbox(&mut p.single_file, "Single-file executable")
+                                .changed();
+                        }
+                    }
+                    changed |= ui
+                        .checkbox(
+                            &mut p.allow_config_identity,
+                            "Allow changing identity in Config",
+                        )
+                        .changed();
+                    changed |= ui.checkbox(&mut p.debug_logs, "Debug logs").changed();
+                    ui.add(
+                        egui::Label::new(
+                            "Places are always embedded, scripts always bytecode-compiled, \
+                             and the payload always encrypted / obfuscated.",
+                        )
+                        .wrap(),
+                    );
+                    if changed {
+                        changed_any = true;
+                    }
+                });
+            });
+            ui.separator();
+            if let Some(proj) = offline {
+                ui.add(
+                    egui::Label::new(format!(
+                        "Offline project: {} ({} place(s), all packed)",
+                        proj.root,
+                        proj.places
+                    ))
+                    .wrap(),
+                );
+            } else {
+                ui.add(
+                    egui::Label::new(
+                        "No offline project open. Save as Offline Project first; standalones only export from an offline project.",
+                    )
+                    .wrap(),
+                );
+            }
+            if let Some(notice) = notice {
+                egui::ScrollArea::vertical()
+                    .id_salt("export_profile_notice")
+                    .max_height(52.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(notice.to_owned()).wrap());
+                    });
+            }
+            ui.horizontal(|ui| {
+                let can_export = !busy && offline.is_some();
+                if ui
+                    .add_enabled(can_export, egui::Button::new("Export"))
+                    .clicked()
+                {
+                    do_export = true;
+                }
+                if busy {
+                    ui.spinner();
+                    ui.label("Crawling assets, then exporting…");
+                }
+            });
+        });
+    ExportProfilesOutcome {
+        closed: !open,
+        changed: changed_any,
+        export: do_export,
+        pick,
+    }
+}
+// POPUP-RENDER-HARNESS:END
 
 impl Editor {
     // ------------------------------------------------------------ actions
@@ -1529,375 +1962,26 @@ impl Editor {
             return;
         }
         self.standalone_ensure_profiles();
-        let mut open = true;
-        let mut do_export = false;
-        let mut pick: Option<crate::file_dialog::Purpose> = None;
-        let busy = self.standalone.export_rx.is_some();
-        // Compact and clamped to the screen. The max size matters as
-        // much as the default: egui persists the window size, so a
-        // window grown (or left over from an older, taller layout)
-        // stays huge with a giant blank area under Options unless
-        // max_size forces it back down. Content is ~610px tall
-        // (fields + Options + footer); 680 leaves no blank sea.
-        let screen = ctx.content_rect().size();
-        let (default_size, min_size, max_size) = export_profiles_sizes(screen.x, screen.y);
-        egui::Window::new("Export Profiles")
-            .collapsible(false)
-            .resizable(true)
-            .open(&mut open)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_size(default_size)
-            .min_size(min_size)
-            .max_size(max_size)
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-                // The fields scroll; Options and the footer are pinned
-                // below it, so they are always visible whatever the
-                // window size. The reserves deliberately over-estimate
-                // the pinned sections: egui auto-expands a resizable
-                // window to fit its content, so under-reserving would
-                // grow the window frame by frame, while over-reserving
-                // only leaves a small gap at the bottom.
-                let avail = ui.available_size();
-                let notice_h = self
-                    .standalone
-                    .notice
-                    .as_ref()
-                    .map(|notice| {
-                        let chars_per_line = (avail.x / 7.5).max(40.0);
-                        let lines = (notice.chars().count() as f32 / chars_per_line)
-                            .ceil()
-                            .max(1.0);
-                        (lines * 15.0 + 8.0).min(52.0)
-                    })
-                    .unwrap_or(0.0);
-                let offline_chars = self
-                    .standalone
-                    .offline
-                    .as_ref()
-                    .map(|proj| 40 + proj.root.as_os_str().len())
-                    .unwrap_or(110);
-                let offline_h = ((offline_chars as f32 / (avail.x / 7.5).max(40.0)).ceil()
-                    * 15.0
-                    + 6.0)
-                    .min(40.0);
-                let body_h = (avail.y - (60.0 + offline_h + notice_h)).clamp(240.0, 560.0);
-                let right_w = (avail.x - 174.0).max(340.0);
-                // Fields scroll inside what is left after the pinned
-                // Options block (~160px) — never taller than the
-                // 16 field rows themselves (~385px), so no blank
-                // space is reserved under them.
-                let fields_h = (body_h - 168.0).clamp(130.0, 385.0);
-                ui.horizontal_top(|ui| {
-                    // Profile list
-                    ui.vertical(|ui| {
-                        ui.set_width(150.0);
-                        ui.strong("Profiles");
-                        let names: Vec<String> =
-                            self.standalone.profiles.iter().map(|p| p.name.clone()).collect();
-                        egui::ScrollArea::vertical()
-                            .id_salt("export_profile_list")
-                            .max_height((body_h - 140.0).clamp(80.0, 420.0))
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                for (i, name) in names.iter().enumerate() {
-                                    if ui
-                                        .selectable_label(self.standalone.selected == i, name)
-                                        .clicked()
-                                    {
-                                        self.standalone.selected = i;
-                                        self.standalone.persist();
-                                    }
-                                }
-                            });
-                        // Wrapped: Add + Remove + Duplicate do not fit
-                        // the 150px profile column on one row.
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button("Add").clicked() {
-                                let mut p = ProfileDraft::default();
-                                p.name = format!("Profile {}", self.standalone.profiles.len() + 1);
-                                self.standalone.profiles.push(p);
-                                self.standalone.selected = self.standalone.profiles.len() - 1;
-                                self.standalone.persist();
-                            }
-                            if ui
-                                .add_enabled(
-                                    self.standalone.profiles.len() > 1,
-                                    egui::Button::new("Remove"),
-                                )
-                                .clicked()
-                            {
-                                self.standalone.profiles.remove(self.standalone.selected);
-                                self.standalone.selected = self
-                                    .standalone
-                                    .selected
-                                    .min(self.standalone.profiles.len() - 1);
-                                self.standalone.persist();
-                            }
-                            if ui.button("Duplicate").clicked() {
-                                if let Some(mut copy) = self
-                                    .standalone
-                                    .profiles
-                                    .get(self.standalone.selected)
-                                    .cloned()
-                                {
-                                    let existing: Vec<&str> = self
-                                        .standalone
-                                        .profiles
-                                        .iter()
-                                        .map(|p| p.name.as_str())
-                                        .collect();
-                                    copy.name =
-                                        unique_duplicate_profile_name(&copy.name, &existing);
-                                    drop(existing);
-                                    let insert_at = (self.standalone.selected + 1)
-                                        .min(self.standalone.profiles.len());
-                                    self.standalone.profiles.insert(insert_at, copy);
-                                    self.standalone.selected = insert_at;
-                                    self.standalone.persist();
-                                }
-                            }
-                        });
-                        ui.add_space(8.0);
-                        ui.label("Profiles are saved in the offline project (export-profiles.json).");
-                    });
-                    ui.separator();
-                    // Selected profile fields. Explicit vertical layout:
-                    // inheriting horizontal_top here is what stretched the
-                    // checkbox row off the right edge of the window.
-                    ui.vertical(|ui| {
-                        ui.set_width(right_w);
-                        let sel = self.standalone.selected;
-                        let p = &mut self.standalone.profiles[sel];
-                        let mut changed = false;
-                        egui::ScrollArea::vertical()
-                            .id_salt("export_profile_fields_scroll")
-                            .max_height(fields_h)
-                            .auto_shrink([false, true])
-                            .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                            )
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    // 155px label column + spacing + scrollbar.
-                                    let field_w = (right_w - 181.0).clamp(170.0, 560.0);
-                                    egui::Grid::new("export_profile_fields")
-                                        .num_columns(2)
-                                        .spacing([10.0, 3.0])
-                                        .show(ui, |ui| {
-                                            fn row(
-                                                ui: &mut egui::Ui,
-                                                label: &str,
-                                                hint: Option<&str>,
-                                                v: &mut String,
-                                                w: f32,
-                                                changed: &mut bool,
-                                            ) {
-                                                let label_resp = ui.add_sized(
-                                                    [155.0, 20.0],
-                                                    egui::Label::new(label).wrap(),
-                                                );
-                                                if let Some(hint) = hint {
-                                                    let _ = label_resp.on_hover_text(hint);
-                                                }
-                                                let edit = ui.add(
-                                                    egui::TextEdit::singleline(v).desired_width(w),
-                                                );
-                                                *changed |= edit.changed();
-                                                if let Some(hint) = hint {
-                                                    let _ = edit.on_hover_text(hint);
-                                                }
-                                                ui.end_row();
-                                            }
-                                            row(ui, "Profile name", None, &mut p.name, field_w, &mut changed);
-                                            row(ui, "Game name", None, &mut p.game_name, field_w, &mut changed);
-                                            row(ui, "Bundle / package id", Some("Mac/Android; blank = auto"), &mut p.bundle_id, field_w, &mut changed);
-                                            row(ui, "Creator", None, &mut p.creator, field_w, &mut changed);
-                                            row(ui, "GameId", None, &mut p.game_id, field_w, &mut changed);
-                                            row(ui, "Main place id", None, &mut p.main_place_id, field_w, &mut changed);
-                                            row(ui, "Default UserId", None, &mut p.default_user_id, field_w, &mut changed);
-                                            row(ui, "Default username", None, &mut p.default_username, field_w, &mut changed);
-                                            row(ui, "Default display name", None, &mut p.default_display_name, field_w, &mut changed);
-                                            for (label, value, purpose) in [
-                                                ("Icon", &mut p.icon_path, crate::file_dialog::Purpose::ExportIcon),
-                                                ("Template path", &mut p.template_path, crate::file_dialog::Purpose::ExportTemplate),
-                                                ("Output folder", &mut p.output_dir, crate::file_dialog::Purpose::ExportOutputDir),
-                                                ("Contents folder", &mut p.contents_dir, crate::file_dialog::Purpose::ExportContentsDir),
-                                            ] {
-                                                ui.add_sized(
-                                                    [155.0, 20.0],
-                                                    egui::Label::new(label).wrap(),
-                                                );
-                                                ui.horizontal(|ui| {
-                                                    changed |= ui
-                                                        .add(
-                                                            egui::TextEdit::singleline(value)
-                                                                .desired_width((field_w - 76.0).max(120.0)),
-                                                        )
-                                                        .changed();
-                                                    if ui.button("Browse…").clicked() {
-                                                        pick = Some(purpose);
-                                                    }
-                                                });
-                                                ui.end_row();
-                                            }
-                                            ui.add_sized([155.0, 20.0], egui::Label::new("Platform").wrap());
-                                            egui::ComboBox::from_id_salt("export_platform").width(field_w)
-                                                .selected_text(p.platform.clone())
-                                                .show_ui(ui, |ui| {
-                                                    for platform in TargetPlatform::ALL {
-                                                        let v = platform.label();
-                                                        changed |= ui
-                                                            .selectable_value(&mut p.platform, v.into(), v)
-                                                            .changed();
-                                                    }
-                                                });
-                                            ui.end_row();
-                                            // Mac/Android are Client-only:
-                                            // no Server choice is offered.
-                                            let platform = p.platform();
-                                            if !platform.allows_server() && p.template == "Server" {
-                                                p.template = "Client".into();
-                                                changed = true;
-                                            }
-                                            if platform.forces_single_file() && !p.single_file {
-                                                p.single_file = true;
-                                                changed = true;
-                                            }
-                                            ui.add_sized([155.0, 20.0], egui::Label::new("Template").wrap());
-                                            if platform.allows_server() {
-                                                egui::ComboBox::from_id_salt("export_template").width(field_w)
-                                                    .selected_text(p.template.clone())
-                                                    .show_ui(ui, |ui| {
-                                                        for v in ["Client", "Server"] {
-                                                            changed |= ui
-                                                                .selectable_value(&mut p.template, v.into(), v)
-                                                                .changed();
-                                                        }
-                                                    });
-                                            } else {
-                                                ui.add_sized([field_w, 20.0], egui::Label::new("Client (Server is Windows/Linux only)").wrap());
-                                            }
-                                            ui.end_row();
-                                            ui.add_sized([155.0, 20.0], egui::Label::new("Teleport mode").wrap());
-                                            egui::ComboBox::from_id_salt("export_teleport").width(field_w)
-                                                .selected_text(match p.teleport_mode.as_str() {
-                                                    "HostTeleportsAll" => "Host teleports all",
-                                                    "LocalTeleport" => "Local teleport",
-                                                    _ => "Multi-instance (default)",
-                                                })
-                                                .show_ui(ui, |ui| {
-                                                    for (v, label) in [
-                                                        ("MultiInstance", "Multi-instance (default)"),
-                                                        ("HostTeleportsAll", "Host teleports all"),
-                                                        ("LocalTeleport", "Local teleport"),
-                                                    ] {
-                                                        changed |= ui
-                                                            .selectable_value(
-                                                                &mut p.teleport_mode,
-                                                                v.into(),
-                                                                label,
-                                                            )
-                                                            .changed();
-                                                    }
-                                                });
-                                            ui.end_row();
-                                        });
-                                });
-                            });
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.strong("Options");
-                        changed |= ui
-                            .checkbox(&mut p.allow_multiplayer, "Allow multiplayer")
-                            .changed();
-                        // Mac/Android: single-file toggle forced on and
-                        // disabled.
-                        match p.platform() {
-                            TargetPlatform::Mac => {
-                                ui.add_enabled(
-                                    false,
-                                    egui::Checkbox::new(&mut true, "Single-file .app bundle"),
-                                );
-                            }
-                            TargetPlatform::Android => {
-                                ui.add_enabled(
-                                    false,
-                                    egui::Checkbox::new(
-                                        &mut true,
-                                        "Single signed .apk (all ABIs)",
-                                    ),
-                                );
-                            }
-                            _ => {
-                                changed |= ui
-                                    .checkbox(&mut p.single_file, "Single-file executable")
-                                    .changed();
-                            }
-                        }
-                        changed |= ui
-                            .checkbox(
-                                &mut p.allow_config_identity,
-                                "Allow changing identity in Config",
-                            )
-                            .changed();
-                        changed |= ui.checkbox(&mut p.debug_logs, "Debug logs").changed();
-                        ui.add(
-                            egui::Label::new(
-                                "Places are always embedded, scripts always bytecode-compiled, \
-                                 and the payload always encrypted / obfuscated.",
-                            )
-                            .wrap(),
-                        );
-                        if changed {
-                            self.standalone.persist();
-                        }
-                    });
-                });
-                ui.separator();
-                if let Some(proj) = &self.standalone.offline {
-                    ui.add(
-                        egui::Label::new(format!(
-                            "Offline project: {} ({} place(s), all packed)",
-                            proj.root.display(),
-                            proj.places.len()
-                        ))
-                        .wrap(),
-                    );
-                } else {
-                    ui.add(
-                        egui::Label::new(
-                            "No offline project open. Save as Offline Project first; standalones only export from an offline project.",
-                        )
-                        .wrap(),
-                    );
-                }
-                if let Some(notice) = &self.standalone.notice {
-                    egui::ScrollArea::vertical()
-                        .id_salt("export_profile_notice")
-                        .max_height(52.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.add(egui::Label::new(notice.clone()).wrap());
-                        });
-                }
-                ui.horizontal(|ui| {
-                    let can_export = !busy && self.standalone.offline.is_some();
-                    if ui
-                        .add_enabled(can_export, egui::Button::new("Export"))
-                        .clicked()
-                    {
-                        do_export = true;
-                    }
-                    if busy {
-                        ui.spinner();
-                        ui.label("Crawling assets, then exporting…");
-                    }
-                });
-            });
-        if !open {
+        let offline = self.standalone.offline.as_ref().map(|proj| ExportProfilesOffline {
+            root: proj.root.display().to_string(),
+            places: proj.places.len(),
+        });
+        let outcome = show_export_profiles_window(
+            ctx,
+            &mut self.standalone.profiles,
+            &mut self.standalone.selected,
+            offline.as_ref(),
+            self.standalone.notice.as_deref(),
+            self.standalone.export_rx.is_some(),
+        );
+        if outcome.changed {
+            self.standalone.persist();
+        }
+        if outcome.closed {
             self.standalone.export_open = false;
         }
+        let pick = outcome.pick;
+        let do_export = outcome.export;
         if let Some(purpose) = pick {
             use crate::file_dialog::Kind;
             let (d, kind) = match purpose {
@@ -1919,6 +2003,7 @@ impl Editor {
             self.standalone_start_export(ctx);
         }
     }
+
 
     pub fn standalone_export_path_picked(
         &mut self,
@@ -2559,7 +2644,7 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{export_profiles_sizes, unique_duplicate_profile_name, ProfileDraft};
+    use super::{export_profiles_fields_height, export_profiles_size, unique_duplicate_profile_name, ProfileDraft};
     use rustudio_standalone::{TargetPlatform, TemplateKind};
 
     #[test]
@@ -2654,19 +2739,25 @@ mod tests {
     #[test]
     fn export_profiles_window_fits_screen_without_blank_sea() {
         for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0), (800.0, 600.0), (640.0, 480.0)] {
-            let (default, min, max) = export_profiles_sizes(w, h);
-            for axis in 0..2 {
-                let screen = [w, h][axis];
-                assert!(min[axis] <= default[axis], "{w}x{h} axis {axis}");
-                assert!(default[axis] <= max[axis], "{w}x{h} axis {axis}");
-                assert!(max[axis] <= screen - 24.0, "max must fit {w}x{h} axis {axis}");
-            }
-            // No giant blank area: even fully grown, the window stays
-            // near the ~610px content height.
-            assert!(max[1] <= 680.0, "max height {max:?} for {w}x{h}");
+            let size = export_profiles_size(w, h);
+            assert!(size[0] <= w - 40.0, "width must fit {w}x{h}: {size:?}");
+            assert!(size[1] <= h - 40.0, "height must fit {w}x{h}: {size:?}");
+            // No blank sea: the fixed height stays near the content
+            // (16 field rows + Options + footer), and the fields
+            // budget plus the pinned reserves never exceeds it, so
+            // the content minimum cannot grow the window offscreen.
+            assert!(size[1] <= 646.0, "height {size:?} for {w}x{h}");
+            let fields = export_profiles_fields_height(size[1], 0.0, 0.0);
+            assert!(fields + 268.0 <= size[1] + 0.5, "{w}x{h} fields {fields}");
+            assert!(fields >= 56.0, "{w}x{h} fields {fields}");
         }
         // Default screen: fields + Options + footer fit un-scrolled.
-        let (default, _, _) = export_profiles_sizes(1920.0, 1080.0);
-        assert_eq!(default, [840.0, 650.0]);
+        assert_eq!(export_profiles_size(1920.0, 1080.0), [840.0, 646.0]);
+        assert_eq!(export_profiles_fields_height(646.0, 0.0, 0.0), 378.0);
+        // Short screen: fields shrink and scroll, footer stays.
+        assert_eq!(export_profiles_size(800.0, 600.0), [760.0, 560.0]);
+        assert_eq!(export_profiles_fields_height(560.0, 15.0, 0.0), 277.0);
+        // A notice shrinks the fields, never the pinned sections.
+        assert_eq!(export_profiles_fields_height(560.0, 15.0, 52.0), 225.0);
     }
 }

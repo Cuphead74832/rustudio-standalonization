@@ -69,6 +69,11 @@ pub fn set_standalone(cfg: StandaloneConfig) {
     *config_cell().lock().unwrap_or_else(|e| e.into_inner()) = Some(cfg);
 }
 
+/// Leaves standalone mode (tests that enter it restore the process).
+pub fn clear_standalone() {
+    *config_cell().lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// Whether real-Roblox identity lookups are blocked: standalone mode
 /// (engine flag, or the core asset layer's standalone-offline folder —
 /// the player sets both, either alone means an exported game). When

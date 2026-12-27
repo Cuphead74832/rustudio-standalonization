@@ -114,18 +114,7 @@ pub fn android_main(app: AndroidApp) {
         unsafe { std::env::set_var("WGPU_BACKEND", "gl") };
     }
 
-    // Initialize diagnostics first so `DiagnosticLogger` owns the global logger
-    // and tees every record to Android `logcat`, `Android/data/.../files/Logs/`,
-    // and early-release auto-telemetry.
-    rustudio_core::diagnostics::init();
     rustudio_core::thermal::init();
-
-    log::info!(
-        target: "rustudio::android",
-        "Starting Rustudio Android (sid={}, test_loop={})",
-        rustudio_core::android_telemetry::session_id(),
-        rustudio_core::android_ffi::is_test_loop(),
-    );
 
     // Exported standalone APKs boot the game shell; only an APK
     // with no payload asset (studio / bare template) boots the
@@ -143,6 +132,16 @@ pub fn android_main(app: AndroidApp) {
         }
     };
     if standalone.is_none() {
+        // Studio diagnostics only: an exported game writes no log
+        // files unless its Debug logs setting is on (then only
+        // `standalone.log` in app-private storage).
+        rustudio_core::diagnostics::init();
+        log::info!(
+            target: "rustudio::android",
+            "Starting Rustudio Android (sid={}, test_loop={})",
+            rustudio_core::android_telemetry::session_id(),
+            rustudio_core::android_ffi::is_test_loop(),
+        );
         // Studio telemetry only: an exported game must not
         // auto-upload studio diagnostics.
         rustudio_core::android_telemetry::init(

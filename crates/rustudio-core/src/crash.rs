@@ -23,6 +23,21 @@ pub fn dir() -> PathBuf {
 /// The report file named for this process (made at install, so the signal
 /// handler needs no allocation to find it).
 static SIGNAL_PATH: OnceLock<CString> = OnceLock::new();
+/// Where reports are appended, when reporting is enabled at all.
+/// `install` (studio) points it at the shared crash directory;
+/// `install_to(None)` (a standalone with Debug logs off) leaves it
+/// unset: no report file is written anywhere and panics print
+/// nothing. `install_to(Some(path))` (standalone Debug logs on)
+/// appends to that exact file (beside the exe / app-private).
+static REPORT_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn report_path() -> Option<&'static PathBuf> {
+    REPORT_PATH.get().and_then(|p| p.as_ref())
+}
+
+fn reporting_enabled() -> bool {
+    report_path().is_some()
+}
 /// The first fatal event writes the report; a panic that then aborts must
 /// not overwrite its own report with the abort's.
 static WRITTEN: AtomicBool = AtomicBool::new(false);
@@ -72,18 +87,39 @@ fn header(kind: &str) -> String {
 }
 
 fn write_report(body: &str) -> Option<PathBuf> {
-    let d = dir();
-    std::fs::create_dir_all(&d).ok()?;
-    let path = d.join(format!("{}-{}.txt", stamp(), std::process::id()));
-    let mut f = std::fs::File::create(&path).ok()?;
+    let path = report_path()?.clone();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()?;
     f.write_all(body.as_bytes()).ok()?;
     Some(path)
 }
 
-/// Install the panic hook and the fatal-signal handlers. Call first in main.
+/// Install the panic hook and the fatal-signal handlers, reporting
+/// to the shared studio crash directory. Call first in main.
 pub fn install() {
     let path = dir().join(format!("{}-{}.txt", stamp(), std::process::id()));
-    let _ = SIGNAL_PATH.set(CString::new(path.to_string_lossy().as_bytes()).unwrap_or_default());
+    install_to(Some(path));
+}
+
+/// Install with an explicit report destination: `Some(path)`
+/// appends crash reports to that file; `None` writes nothing
+/// anywhere and prints nothing (standalone Debug logs off — a
+/// standalone must never leave a report in the shared studio
+/// directory for the studio to announce next launch).
+pub fn install_to(path: Option<PathBuf>) {
+    if let Some(path) = &path {
+        let _ = SIGNAL_PATH.set(CString::new(path.to_string_lossy().as_bytes()).unwrap_or_default());
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let _ = REPORT_PATH.set(path);
 
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -104,7 +140,9 @@ pub fn install() {
                 .location()
                 .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
                 .unwrap_or_default();
-            crate::diagnostics::panic_at(&loc);
+            if reporting_enabled() {
+                crate::diagnostics::panic_at(&loc);
+            }
             let bt = Backtrace::force_capture();
             #[cfg(unix)]
             let native = {
@@ -125,10 +163,10 @@ pub fn install() {
                 eprintln!("rustudio: crash report written to {}", p.display());
             }
         }
-        default_hook(info);
+        if reporting_enabled() {
+            default_hook(info);
+        }
     }));
-
-    let _ = std::fs::create_dir_all(dir());
 
     #[cfg(target_os = "ios")]
     crate::ios_ffi::set_objc_exception_callback(on_ios_objc_exception);
@@ -211,7 +249,9 @@ unsafe extern "system" fn on_windows_exception(
         };
         let name = windows_exception_name(code);
         let summary = format!("{name} (0x{code:08X}) at 0x{addr:016X}");
-        crate::diagnostics::fatal_note(&format!("Native exception {summary}; see crash report"));
+        if reporting_enabled() {
+            crate::diagnostics::fatal_note(&format!("Native exception {summary}; see crash report"));
+        }
         let bt = if code == 0xC000_00FD {
             "<skipped on stack overflow>".to_string()
         } else {
@@ -405,7 +445,7 @@ extern "C" fn on_signal(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut 
     unsafe {
         if !WRITTEN.swap(true, Ordering::SeqCst) {
             if let Some(p) = SIGNAL_PATH.get() {
-                let fd = libc::open(p.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644);
+                let fd = libc::open(p.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644);
                 if fd >= 0 {
                     let w = |b: &[u8]| {
                         libc::write(fd, b.as_ptr().cast(), b.len());
@@ -458,7 +498,9 @@ extern "C" fn on_signal(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut 
 /// `SIGABRT` signal handler does not overwrite the structured exception report.
 pub fn record_platform_exception(kind: &str, summary: &str, details: &str) {
     if !WRITTEN.swap(true, Ordering::SeqCst) {
-        crate::diagnostics::fatal_note(&format!("{kind}: {summary}"));
+        if reporting_enabled() {
+            crate::diagnostics::fatal_note(&format!("{kind}: {summary}"));
+        }
         let body = format!(
             "rustudio crashed: fatal {kind}: {summary}\n\n{}{details}\n",
             header(kind)

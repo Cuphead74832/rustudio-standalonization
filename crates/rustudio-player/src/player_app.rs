@@ -70,8 +70,13 @@ impl PlayerApp {
             env!("CARGO_PKG_VERSION"),
             rustudio_core::doc::db().classes.len()
         ));
-        for line in rustudio_core::crash::unseen_reports() {
-            game.error(line);
+        // A standalone never reads the shared studio crash
+        // directory (its own reports, when Debug logs are on, go to
+        // standalone.log beside the exe).
+        if standalone.is_none() {
+            for line in rustudio_core::crash::unseen_reports() {
+                game.error(line);
+            }
         }
         if game.renderer.is_none() && !run.no_render {
             game.error("No wgpu renderer available; the 3D viewport is disabled.");
@@ -464,7 +469,7 @@ pub fn run_standalone_android(
     standalone: crate::standalone::StandaloneApp,
 ) -> eframe::Result<()> {
     rustudio_core::load_trace::init();
-    rustudio_core::crash::install();
+    standalone.install_crash_handler();
     let _ = rustudio_engine::runtime::process_start();
     rustudio_engine::runtime::luau_flags();
     rustudio_render::matpack::init_from_env();
@@ -568,6 +573,7 @@ pub fn run() -> eframe::Result<()> {
     let mut multi_clients: Option<usize> = None;
     let mut standalone_payload: Option<PathBuf> = None;
     let mut standalone_port: Option<u16> = None;
+    let mut debug_logs = false;
     let mut args = argv.iter().skip(1).cloned();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -581,6 +587,7 @@ pub fn run() -> eframe::Result<()> {
             "--standalone-payload" => {
                 standalone_payload = Some(PathBuf::from(args.next().unwrap_or_else(|| invalid("missing payload path"))))
             }
+            "--debug-logs" => debug_logs = true,
             "--port" => {
                 standalone_port = Some(
                     args.next()
@@ -794,6 +801,7 @@ pub fn run() -> eframe::Result<()> {
                 println!("       rustudio-player [PLACE] --play-host IP:PORT --play-invite NEW_FILE");
                 println!("       rustudio-player --play-connect IP:PORT --play-invite FILE");
                 println!("       rustudio-player --standalone-payload FILE [--port N]  (dev override; exported games embed the payload)");
+                println!("       exported game [--debug-logs] [--port N]  (--debug-logs: print logs and write standalone.log beside the exe; off by default)");
                 return Ok(());
             }
             _ if a.starts_with("--") => {
@@ -806,7 +814,7 @@ pub fn run() -> eframe::Result<()> {
     // Standalone payload in this exe (or the dev override): menu/server
     // runtime instead of the plain player. Detection also enters engine
     // standalone mode (IsStudio false, offline assets, DataStore dir).
-    let standalone = match crate::standalone::detect(standalone_payload.clone(), standalone_port) {
+    let standalone = match crate::standalone::detect(standalone_payload.clone(), standalone_port, debug_logs) {
         Ok(app) => app.map(Box::new),
         Err(e) => {
             eprintln!("Standalone: {e}");
@@ -829,7 +837,9 @@ pub fn run() -> eframe::Result<()> {
                     .unwrap_or("Server"),
             );
             rustudio_core::load_trace::init();
-            rustudio_core::crash::install();
+            // Crash reporting is installed gated by Debug logs
+            // after re-detection on the server thread (never the
+            // shared studio crash directory).
             let _ = rustudio_engine::runtime::process_start();
             rustudio_engine::runtime::luau_flags();
             // Run the server on a large-stack thread (the Windows
@@ -839,6 +849,7 @@ pub fn run() -> eframe::Result<()> {
             std::process::exit(crate::standalone::run_server_on_large_stack(
                 standalone_payload,
                 standalone_port,
+                debug_logs,
             ));
         }
     }
@@ -871,7 +882,12 @@ pub fn run() -> eframe::Result<()> {
         rustudio_account::session::set_place_context(place);
     }
     rustudio_core::load_trace::init();
-    rustudio_core::crash::install();
+    match &standalone {
+        // Exported game: crash reports gated by Debug logs, only
+        // beside the exe — never the shared studio crash directory.
+        Some(app) => app.install_crash_handler(),
+        None => rustudio_core::crash::install(),
+    }
     let _ = rustudio_engine::runtime::process_start();
     rustudio_engine::runtime::luau_flags();
     rustudio_render::matpack::init_from_env();
