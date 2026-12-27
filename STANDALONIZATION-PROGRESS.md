@@ -304,3 +304,13 @@ All 6 workflows YAML-validated workflow_dispatch only.
 Explorer follow-ups applied: studio telemetry not initialized
 for exported games; documents-provider authority rewritten to
 <bundle-id>.documents at export (install-conflict fix, tested).
+
+## Edit round 10 (2026-12-27)
+Mac template jobs removed from both workflows (template-mac /
+mac-template, needs, artifact downloads): scarce macOS runners
+timed out and aborted otherwise-successful runs (Android).
+Local build-mac.sh + Mac .app export unchanged; packages
+catalogue mac-client not-built with local-script reason;
+package-studio simulated without mac-client OK. All 6 workflows
+YAML-validated workflow_dispatch only, needs resolve. Mac studio
+choice kept (still needs macOS runner when selected).

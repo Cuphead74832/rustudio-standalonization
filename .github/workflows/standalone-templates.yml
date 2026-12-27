@@ -1,10 +1,13 @@
 name: Standalone Templates
 
-# Builds the Mac / Android standalone export templates that a
+# Builds the Android standalone export template that a
 # Linux/Windows studio package cannot build for itself, and uploads
-# each as an artifact for packaging (dist/templates/ layout, see
+# it as an artifact for packaging (dist/templates/ layout, see
 # bash tools/standalone/package-windows.sh). Manual trigger only, like the
 # Android workflow, so normal pushes never burn Actions minutes.
+# No Mac template job here either (macOS runners are scarce and a
+# queued/timed-out Mac job must never abort the Android job); build
+# the Mac template locally with bash tools/standalone/build-mac.sh.
 
 on:
   workflow_dispatch:
@@ -16,28 +19,6 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
-  mac-template:
-    timeout-minutes: 45
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-apple-darwin,aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-      - name: Build universal Mac client template
-        run: bash tools/standalone/build-mac.sh dist/templates
-      - name: Verify universal Mach-O
-        run: |
-          file dist/templates/mac-client
-          lipo -info dist/templates/mac-client
-          codesign --verify --strict dist/templates/mac-client
-      - uses: actions/upload-artifact@v4
-        with:
-          name: standalone-template-mac
-          path: dist/templates/mac-client
-          retention-days: 14
-
   android-template:
     timeout-minutes: 60
     runs-on: ubuntu-latest

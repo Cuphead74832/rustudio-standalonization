@@ -58,7 +58,13 @@ for platform, kind, file in [
     row = {"platform": platform, "kind": kind,
            "file": file if built else "", "built": built}
     if not built:
-        row["reason"] = "template not built for this package"
+        row["reason"] = (
+            "Mac template is not built in CI; build it locally with "
+            "bash tools/standalone/build-mac.sh and drop mac-client "
+            "into templates/"
+            if platform == "mac"
+            else "template not built for this package"
+        )
     rows.append(row)
 catalog = {
     "version": 1,

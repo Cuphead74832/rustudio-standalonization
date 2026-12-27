@@ -11,6 +11,13 @@ name: Studio Build (with templates)
 # specific to linking Rust with mingw GNU ld from Linux; native MSVC
 # linking does not have it, and the local Linux->Windows route keeps
 # using clang/ld.lld (bash tools/standalone/build-windows.sh).
+#
+# There is deliberately no Mac template job: macOS runners are
+# scarce and a queued/timed-out Mac job must never abort the other
+# template/studio jobs. The Mac template is built locally with
+# bash tools/standalone/build-mac.sh and dropped into templates/;
+# packages catalogue mac-client as not built until then. (The mac
+# studio platform choice below still needs a macOS runner.)
 
 on:
   workflow_dispatch:
@@ -78,28 +85,6 @@ jobs:
             dist/templates/linux-server
           retention-days: 14
 
-  template-mac:
-    timeout-minutes: 60
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-apple-darwin,aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-      - name: Build universal Mac client template
-        run: bash tools/standalone/build-mac.sh dist/templates
-      - name: Verify universal Mach-O
-        run: |
-          file dist/templates/mac-client
-          lipo -info dist/templates/mac-client
-          codesign --verify --strict dist/templates/mac-client
-      - uses: actions/upload-artifact@v4
-        with:
-          name: standalone-template-mac
-          path: dist/templates/mac-client
-          retention-days: 14
-
   template-android:
     timeout-minutes: 90
     runs-on: ubuntu-latest
@@ -146,7 +131,7 @@ jobs:
 
   studio-windows:
     if: inputs.platform == 'windows' || inputs.platform == 'all'
-    needs: [template-windows, template-linux, template-mac, template-android]
+    needs: [template-windows, template-linux, template-android]
     timeout-minutes: 90
     runs-on: windows-latest
     steps:
@@ -160,10 +145,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: standalone-template-linux
-          path: dist/templates
-      - uses: actions/download-artifact@v4
-        with:
-          name: standalone-template-mac
           path: dist/templates
       - uses: actions/download-artifact@v4
         with:
@@ -186,7 +167,7 @@ jobs:
 
   studio-linux:
     if: inputs.platform == 'linux' || inputs.platform == 'all'
-    needs: [template-windows, template-linux, template-mac, template-android]
+    needs: [template-windows, template-linux, template-android]
     timeout-minutes: 90
     runs-on: ubuntu-latest
     steps:
@@ -201,10 +182,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: standalone-template-linux
-          path: dist/templates
-      - uses: actions/download-artifact@v4
-        with:
-          name: standalone-template-mac
           path: dist/templates
       - uses: actions/download-artifact@v4
         with:
@@ -225,7 +202,7 @@ jobs:
 
   studio-mac:
     if: inputs.platform == 'mac' || inputs.platform == 'all'
-    needs: [template-windows, template-linux, template-mac, template-android]
+    needs: [template-windows, template-linux, template-android]
     timeout-minutes: 120
     runs-on: macos-latest
     steps:
@@ -241,10 +218,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: standalone-template-linux
-          path: dist/templates
-      - uses: actions/download-artifact@v4
-        with:
-          name: standalone-template-mac
           path: dist/templates
       - uses: actions/download-artifact@v4
         with:

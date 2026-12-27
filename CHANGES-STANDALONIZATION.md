@@ -241,3 +241,16 @@ Edit round 2 (2026-12-26, the test report):
   games, and the manifest documents-provider authority is
   rewritten per game so multiple exported APKs (and the studio)
   can install side by side.
+
+- Edit round 10: Mac template job removed from GitHub workflows.
+  `template-mac` (studio-build.yml) and `mac-template`
+  (standalone-templates.yml) are deleted, with their needs and
+  artifact download references: macOS runners are scarce, and a
+  queued/timed-out Mac template job must never abort the Android
+  or studio jobs again. This is workflows only — the local
+  `bash tools/standalone/build-mac.sh`, the Mac export platform
+  and .app assembly are unchanged. Packages catalogue mac-client
+  as not built with a reason pointing at the local script, and
+  package scripts never require it. The mac studio platform
+  choice in studio-build.yml remains and still needs a macOS
+  runner when selected.
