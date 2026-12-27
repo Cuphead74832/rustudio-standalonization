@@ -26,7 +26,7 @@
 //!   once a standalone payload has entered standalone mode.
 
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// How `TeleportService` behaves between place instances in multiplayer.
 /// Mirrors `rustudio_standalone::TeleportMode` (the engine does not depend
@@ -130,4 +130,54 @@ pub fn datastore_savefile_dir() -> Option<PathBuf> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
+}
+
+/// Key/value persistence for DataStore savefiles where there is no
+/// filesystem folder to pin (the Web standalone: IndexedDB). The host
+/// installs load/save callbacks once at startup; the DataStore domain
+/// then reads/writes its savefile JSON through them under the same
+/// file name it would use on disk (`universe-<id>.json`, …), created
+/// lazily on first write exactly like the file. Setting this also
+/// forces local DataStore mode, like pinning a savefile folder.
+pub type DatastoreLoad = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+pub type DatastoreSave = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
+
+static DATASTORE_STORAGE: OnceLock<Mutex<Option<(DatastoreLoad, DatastoreSave)>>> =
+    OnceLock::new();
+
+fn datastore_storage_cell() -> &'static Mutex<Option<(DatastoreLoad, DatastoreSave)>> {
+    DATASTORE_STORAGE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_datastore_storage(load: DatastoreLoad, save: DatastoreSave) {
+    *datastore_storage_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some((load, save));
+}
+
+pub fn has_datastore_storage() -> bool {
+    datastore_storage_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+}
+
+pub fn datastore_storage_load(key: &str) -> Option<Vec<u8>> {
+    let load = datastore_storage_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(load, _)| load.clone())?;
+    load(key)
+}
+
+pub fn datastore_storage_save(key: &str, bytes: &[u8]) {
+    let save = datastore_storage_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(_, save)| save.clone());
+    if let Some(save) = save {
+        save(key, bytes);
+    }
 }

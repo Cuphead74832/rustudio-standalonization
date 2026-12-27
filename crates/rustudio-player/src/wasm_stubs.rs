@@ -565,16 +565,6 @@ pub mod gamepad {
 
 pub mod offscreen {}
 
-pub mod play_teleport {
-    pub struct TeleportJob;
-    pub struct Teleport {
-        pub doc: rustudio_core::doc::Document,
-        pub place_id: u64,
-        pub universe_id: u64,
-        pub arrival: rustudio_engine::play_teleport::Arrival,
-    }
-}
-
 pub mod play_worker {
     use rbx_dom_weak::types::Ref;
     use crate::game::Game;

@@ -2190,7 +2190,7 @@ impl Game {
     /// active slot's `leave_request` missed the CoreScripts path, so
     /// `play_tick`'s leave step stopped the session and left the edit
     /// document on screen instead.
-    pub(crate) fn leave_or_shutdown_requested(&self) -> bool {
+    pub fn leave_or_shutdown_requested(&self) -> bool {
         self.play.as_ref().is_some_and(|s| s.any_shutdown_requested())
     }
 

@@ -106,6 +106,18 @@ impl Game {
             let _ = tx.send(Ok(play_copy(saved)));
             return rx;
         }
+        // No account download / worker thread in the browser: a web
+        // standalone's destinations all come from its payload above,
+        // and the web editor teleports only within the open place.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = tx.send(Err(
+                "teleporting to another place is not available in the web version".into(),
+            ));
+            return rx;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
         let client = self.account.shared_client();
         let place = req.place_id;
         let universe = req.universe_id;
@@ -134,6 +146,7 @@ impl Game {
             })();
             let _ = tx.send(result);
         });
+        }
         rx
     }
 }
