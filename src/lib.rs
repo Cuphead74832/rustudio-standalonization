@@ -559,9 +559,8 @@ fn window_arg(argv: &[String]) -> Option<(u32, u32)> {
 static PENDING_ANDROID_APP: std::sync::Mutex<Option<android_activity::AndroidApp>> =
     std::sync::Mutex::new(None);
 
-/// Android `NativeActivity` entry point called from `crates/rustudio-android`.
 #[cfg(target_os = "android")]
-pub fn run_android(android_app: android_activity::AndroidApp) -> eframe::Result<()> {
+fn install_android_pointer_capture() {
     rustudio_engine::mouse_lock::install_capture(|want| {
         // Only engage Android OS pointer capture (`View.requestPointerCapture`)
         // when a physical hardware mouse is active. Driving capture for the
@@ -576,6 +575,14 @@ pub fn run_android(android_app: android_activity::AndroidApp) -> eframe::Result<
     rustudio_engine::mouse_lock::install_cursor_visible(|visible| {
         crate::virtual_mouse::set_cursor_hidden(!visible);
     });
+}
+
+/// Android `NativeActivity` entry point called from `crates/rustudio-android`
+/// when the APK carries no standalone payload (the studio, and the
+/// bare standalone template before export).
+#[cfg(target_os = "android")]
+pub fn run_android(android_app: android_activity::AndroidApp) -> eframe::Result<()> {
+    install_android_pointer_capture();
     if let Ok(mut slot) = PENDING_ANDROID_APP.lock() {
         *slot = Some(android_app);
     }
@@ -584,6 +591,24 @@ pub fn run_android(android_app: android_activity::AndroidApp) -> eframe::Result<
         rustudio_core::android_ffi::finish_activity();
     }
     r
+}
+
+/// Android standalone entry: the APK carried an exported game's
+/// payload (read from its assets by `crates/rustudio-android`), so
+/// run the standalone player shell — menu, Play / Play Offline /
+/// Connect / Config, loading screens, TeleportService — instead of
+/// the studio. `storage_dir` is app-private storage for the
+/// DataStore savefile, standalone config and (opt-in) debug log.
+#[cfg(target_os = "android")]
+pub fn run_android_standalone(
+    android_app: android_activity::AndroidApp,
+    payload: rustudio_standalone::Payload,
+    storage_dir: std::path::PathBuf,
+) -> Result<(), String> {
+    install_android_pointer_capture();
+    let app = rustudio_player::standalone::detect_android(payload, storage_dir)?;
+    rustudio_player::player_app::run_standalone_android(android_app, app)
+        .map_err(|e| e.to_string())
 }
 
 /// The whole program: parse the command line and run the editor, a tool

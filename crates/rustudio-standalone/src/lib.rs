@@ -28,11 +28,12 @@ pub use export::{export_standalone, ExportReport, ExportRequest};
 pub use payload::{
     append_payload_to_exe, embed_payload_in_carrier_bytes, pack_payload,
     patch_payload_key_slot, read_payload_from_current_exe, read_payload_from_exe,
-    unpatched_key_slot, unpack_payload, unpack_payload_frame_with_carrier, PayloadKey,
+    unpatched_key_slot, unpack_payload, unpack_payload_frame_own_slot,
+    unpack_payload_frame_with_carrier, PayloadKey,
 };
 pub use platforms::{
     assemble_android_apk, assemble_mac_app, inject_apk_payload, AndroidSigning,
-    ANDROID_PAYLOAD_ASSET,
+    ANDROID_CONTENTS_PREFIX, ANDROID_GAMEASSETING_PREFIX, ANDROID_PAYLOAD_ASSET,
 };
 pub use signing::{
     ensure_android_signing_key, find_apksigner, find_keytool, signing_key_needs_renewal,
@@ -422,6 +423,20 @@ pub struct StandaloneManifest {
     pub profile: ExportProfile,
     pub places: Vec<PlaceEntry>,
     pub main_place_id: u64,
+    /// Android only: relative paths of the contents files the exporter
+    /// copied into the APK under `assets/contents/` at export time.
+    /// The template APK carries none of them; the runtime reads
+    /// exactly these entries from the APK asset manager and serves
+    /// them from memory. Empty on every other platform (contents
+    /// ride in the payload or beside the exe there) and in manifests
+    /// written before this field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apk_contents: Vec<String>,
+    /// Android only: relative paths of the game assets the exporter
+    /// copied into the APK under `assets/contents/gameasseting/` at
+    /// export time, read back the same way as `apk_contents`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apk_gameasseting: Vec<String>,
     // Manifests written while the removed Web platform existed carry
     // extra hosting-flag fields; serde ignores unknown fields by
     // default, so they still deserialize here.
@@ -434,6 +449,8 @@ impl StandaloneManifest {
             profile,
             places,
             main_place_id,
+            apk_contents: Vec::new(),
+            apk_gameasseting: Vec::new(),
         }
     }
 }
@@ -489,12 +506,7 @@ mod tests {
             file_name: "123.rbxl".to_string(),
         };
         Payload {
-            manifest: StandaloneManifest {
-                version: 1,
-                profile,
-                places: vec![entry.clone()],
-                main_place_id: 123,
-            },
+            manifest: StandaloneManifest::new(profile, vec![entry.clone()], 123),
             places: vec![(entry, b"fake rbxl bytes".to_vec())],
             assets: vec![("456".to_string(), vec![1, 2, 3, 4])],
             contents: vec![("textures/a.txt".to_string(), b"hello".to_vec())],

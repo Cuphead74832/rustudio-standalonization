@@ -194,3 +194,50 @@ Edit round 2 (2026-12-26, the test report):
   `crates/rustudio-standalone/src/storage.rs` (the key/value
   storage trait only the Web shell used). The Web template jobs
   were also removed from both workflows above.
+
+- Edit round 9: Android standalone parity + dispatch-only workflows
+  + Android Integer compile fix.
+  The Actions Android template build failed at
+  `crates/rustudio-player/src/play.rs` with
+  `Value::Integer(seq as i64)` where mlua `Integer` is i32 on
+  Android; it now goes through `rustudio_engine::lua_int`
+  (Integer when it fits, Number fallback, exact comparison kept).
+  Every `Value::Integer(...)` cast/variable construction was
+  audited; that was the only non-portable one.
+  Android exported APKs now boot the standalone player shell from
+  the payload asset instead of the studio: same menu (Play / Play
+  Offline / Connect / Config per profile, Client only, no
+  Server), tilted-logo loading screens with the 300 ms Teleporting
+  hold, identity with generated persistent 10-digit UserId,
+  IsStudio false, no studio panels, no asset crawling or network
+  fetch, TeleportService parity including the client
+  disconnect/reconnect hello declaring the destination PlaceId
+  (host unchanged), emulated purchase text, mic/anticheat/
+  identity-lookup rules and Debug logs off by default — all by
+  running the same native standalone runtime as Windows/Linux/Mac.
+  DataStore savefile, standalone config and the opt-in debug log
+  live in app-private storage, never the read-only native-lib dir.
+  A payload asset that is present but corrupt or missing a listed
+  entry shows an error and never falls back to the studio; only
+  an APK with no payload asset (studio / bare template) boots the
+  studio.
+  Assets and contents are copied into the APK at export time
+  only: the exporter injects `assets/standalone-payload.bin`,
+  copies contents under `assets/contents/` and game assets under
+  `assets/contents/gameasseting/`, lists them in the payload
+  manifest, and strips any such entries already in the template.
+  The template APK carries no payload/contents/gameasseting (the
+  build script and both template workflows now fail if it does,
+  and studio plugins are no longer copied into the template);
+  the runtime reads the listed entries through the APK asset
+  manager and serves them from memory. Signing, key-slot patching
+  in every ABI lib, manifest identity and icon replacement are
+  unchanged.
+  No workflow starts on push anymore: upstream `ci.yml` and
+  `web-check.yml` are `workflow_dispatch` only like the other
+  four; a manual branch dispatch of ci.yml runs checks + artifact
+  builds, a manual `v*` tag dispatch runs only the release job.
+  Studio telemetry auto-upload is not initialized for exported
+  games, and the manifest documents-provider authority is
+  rewritten per game so multiple exported APKs (and the studio)
+  can install side by side.

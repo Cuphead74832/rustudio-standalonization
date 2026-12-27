@@ -669,6 +669,19 @@ pub fn unpack_payload_frame_with_carrier(
     unpack_frame(frame, &keys)
 }
 
+/// Opens a bare payload frame with the session key patched into this
+/// process's own binary. This is the Android runtime shape: the frame
+/// is an APK asset and the patched key slot is in the running native
+/// lib, so no carrier file needs to be located or scanned.
+pub fn unpack_payload_frame_own_slot(frame: &[u8]) -> Result<Payload, String> {
+    let start = frame_start(frame).ok_or_else(|| "no standalone payload found".to_string())?;
+    if start != 0 {
+        return Err("payload frame has leading bytes".to_string());
+    }
+    let keys: Vec<PayloadKey> = own_slot_key().into_iter().collect();
+    unpack_frame(frame, &keys)
+}
+
 /// Bytes form of [`append_payload_to_exe`]: patches `key` into every
 /// key slot in a copy of `carrier` (stripping any frame already
 /// appended) and appends the packed payload frame. Used for the Mac
@@ -851,12 +864,7 @@ mod tests {
         profile.bytecode_scripts = false;
         profile.obfuscate = false;
         let payload = Payload {
-            manifest: StandaloneManifest {
-                version: 1,
-                profile,
-                places: vec![entry.clone()],
-                main_place_id: 7,
-            },
+            manifest: StandaloneManifest::new(profile, vec![entry.clone()], 7),
             places: vec![(entry, b"old rbxl".to_vec())],
             assets: Vec::new(),
             contents: Vec::new(),

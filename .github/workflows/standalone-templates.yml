@@ -70,6 +70,12 @@ jobs:
             unzip -l "$APK" | grep -q "lib/$abi/librustudio_android.so"
           done
           unzip -l "$APK" | grep -q 'classes.dex'
+          # Template purity: payload/contents/gameasseting are
+          # copied in at export time only, never baked in here.
+          if unzip -l "$APK" | grep -qE 'assets/standalone-payload\.bin|assets/contents/'; then
+            echo "template APK must not contain payload/contents entries" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: standalone-template-android

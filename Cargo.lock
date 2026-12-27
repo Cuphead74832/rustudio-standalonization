@@ -4705,6 +4705,7 @@ dependencies = [
  "log",
  "rustudio",
  "rustudio-core",
+ "rustudio-standalone",
 ]
 
 [[package]]
@@ -4861,6 +4862,7 @@ dependencies = [
 name = "rustudio-player"
 version = "0.11.4"
 dependencies = [
+ "android-activity",
  "bytemuck",
  "chrono",
  "eframe",
@@ -4894,6 +4896,7 @@ dependencies = [
  "tokio",
  "wasm-bindgen-futures",
  "windows-sys 0.61.2",
+ "winit",
  "zstd",
 ]
 

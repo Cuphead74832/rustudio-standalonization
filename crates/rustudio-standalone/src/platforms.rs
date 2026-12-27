@@ -18,13 +18,18 @@
 //!   (working) executable is restored and a warning says so.
 //! - **Android**: the template APK (every ABI's native lib inside)
 //!   with the payload frame injected as `assets/standalone-payload.bin`,
-//!   the key slot patched in the main native lib of every ABI
-//!   (helper libs like `libc++_shared.so` carry no slot), the manifest
-//!   package/label rewritten to the game's, old signature files
-//!   stripped, entries zipaligned on write, then signed with this
-//!   computer's per-installation key via `apksigner` (see
-//!   [`crate::signing`]). The runtime reads the asset and opens it
-//!   against its own native lib bytes.
+//!   the game's contents copied in under `assets/contents/` and its
+//!   assets under `assets/contents/gameasseting/` — all of that only
+//!   at export time; the template APK itself carries no payload, no
+//!   game contents and no game assets. The key slot is patched in
+//!   the main native lib of every ABI (helper libs like
+//!   `libc++_shared.so` carry no slot), the manifest package/label
+//!   rewritten to the game's, old signature files stripped, entries
+//!   zipaligned on write, then signed with this computer's
+//!   per-installation key via `apksigner` (see [`crate::signing`]).
+//!   The runtime reads the payload asset, opens it with the key slot
+//!   in its own native lib, and serves the contents/gameasseting
+//!   entries from the APK asset manager through memory.
 
 use crate::payload::{
     embed_payload_in_carrier_bytes, has_key_slot_marker, pack_payload, patch_payload_key_slot,
@@ -35,6 +40,13 @@ use std::path::{Path, PathBuf};
 
 /// Asset path of the payload frame inside an exported APK.
 pub const ANDROID_PAYLOAD_ASSET: &str = "assets/standalone-payload.bin";
+/// APK entry prefix the exporter copies the game's contents under,
+/// at export time only (the template APK has no such entries).
+pub const ANDROID_CONTENTS_PREFIX: &str = "assets/contents/";
+/// APK entry prefix the exporter copies the game's assets under,
+/// at export time only, mirroring the folder export's
+/// `contents/gameasseting/` layout inside the APK.
+pub const ANDROID_GAMEASSETING_PREFIX: &str = "assets/contents/gameasseting/";
 
 /// Placeholder application id the Android template APK is built with
 /// (`tools/standalone/build-android.sh`); export rewrites it to the
@@ -486,13 +498,36 @@ fn rewrite_axml_strings(
     Ok((out, changed))
 }
 
+/// Validates one contents/gameasseting relative path for an APK
+/// asset entry: `/`-separated, no empty, `.` or `..` segments, no
+/// backslashes or drive-style colons. Returns the path unchanged.
+fn apk_relative_path(kind: &str, rel: &str) -> Result<String, String> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.contains(':')
+        || rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!("Android export: {kind} path {rel:?} is not a safe relative path"));
+    }
+    Ok(rel.to_string())
+}
+
 /// Injects the payload into template APK bytes and returns the
 /// unsigned, zipaligned APK ready for `apksigner`: payload asset in,
-/// key slot patched in the main native lib of every ABI
+/// the game's contents copied under `assets/contents/` and its
+/// assets under `assets/contents/gameasseting/` (export time only —
+/// any such entries already in the template are stripped, so a
+/// template can never smuggle a previous game's files into an
+/// export), key slot patched in the main native lib of every ABI
 /// (slotless helper libs skipped), manifest package/label
 /// rewritten, launcher icons replaced when the profile has a PNG
-/// icon, previous signature files stripped. Split from signing so
-/// it is unit-testable without a JDK/Android SDK.
+/// icon, previous signature files stripped. The payload frame
+/// itself carries places/manifest/icon only; contents and assets
+/// travel as APK entries listed in the manifest
+/// (`apk_contents`/`apk_gameasseting`) for the runtime to read
+/// through the asset manager. Split from signing so it is
+/// unit-testable without a JDK/Android SDK.
 pub fn inject_apk_payload(
     template_apk: &[u8],
     profile: &ExportProfile,
@@ -502,7 +537,41 @@ pub fn inject_apk_payload(
     let mut warnings = Vec::new();
     let entries = read_zip(template_apk)
         .map_err(|e| format!("reading Android template APK: {e}"))?;
-    let frame = pack_payload(payload, Some(key))?;
+    // Contents and game assets are copied into the APK as entries
+    // below, not embedded in the payload frame: the frame manifest
+    // lists them so the runtime reads exactly what was exported.
+    // A contents entry already under gameasseting/ that a game
+    // asset also claims loses to the asset, mirroring the folder
+    // export where gameasseting is written after contents.
+    let mut gameasseting: Vec<(String, Vec<u8>)> = Vec::new();
+    for (rel, bytes) in &payload.assets {
+        let rel = apk_relative_path("game asset", rel)?;
+        if gameasseting.iter().any(|(seen, _)| seen == &rel) {
+            return Err(format!("Android export: duplicate game asset path {rel:?}"));
+        }
+        gameasseting.push((rel, bytes.clone()));
+    }
+    let mut contents: Vec<(String, Vec<u8>)> = Vec::new();
+    for (rel, bytes) in &payload.contents {
+        let rel = apk_relative_path("contents", rel)?;
+        if let Some(asset_rel) = rel.strip_prefix("gameasseting/") {
+            if gameasseting.iter().any(|(seen, _)| seen == asset_rel) {
+                continue;
+            }
+        }
+        if contents.iter().any(|(seen, _)| seen == &rel) {
+            return Err(format!("Android export: duplicate contents path {rel:?}"));
+        }
+        contents.push((rel, bytes.clone()));
+    }
+    let mut frame_payload = payload.clone();
+    frame_payload.manifest.apk_contents =
+        contents.iter().map(|(rel, _)| rel.clone()).collect();
+    frame_payload.manifest.apk_gameasseting =
+        gameasseting.iter().map(|(rel, _)| rel.clone()).collect();
+    frame_payload.assets = Vec::new();
+    frame_payload.contents = Vec::new();
+    let frame = pack_payload(&frame_payload, Some(key))?;
     let game = if profile.game_name.trim().is_empty() {
         "Game".to_string()
     } else {
@@ -526,8 +595,12 @@ pub fn inject_apk_payload(
         {
             continue;
         }
-        if name == ANDROID_PAYLOAD_ASSET {
-            continue; // replaced below
+        if name == ANDROID_PAYLOAD_ASSET || name.starts_with(ANDROID_CONTENTS_PREFIX) {
+            // Replaced below from this export's payload. The
+            // template is built with none of these; stripping them
+            // here means even a stale or reused template cannot
+            // carry a previous game's contents into this export.
+            continue;
         }
         if name.starts_with("lib/") && name.ends_with(".so") {
             // Patch every lib that carries a slot (the main lib, one
@@ -545,11 +618,19 @@ pub fn inject_apk_payload(
             entry.stored = true; // page-aligned on write
         } else if name == "AndroidManifest.xml" {
             manifest_seen = true;
+            // The documents-provider authority must be unique per
+            // app or Android refuses to install a second exported
+            // game (or the studio) beside this one.
+            let documents_authority = format!("{bundle_id}.documents");
             let (rewritten, changed) = rewrite_axml_strings(
                 &entry.data,
                 &[
                     (ANDROID_TEMPLATE_PACKAGE, bundle_id.as_str()),
                     (ANDROID_TEMPLATE_LABEL, game.as_str()),
+                    (
+                        "io.github.rippelz.rustudio.documents",
+                        documents_authority.as_str(),
+                    ),
                 ],
             )?;
             if changed == 0 {
@@ -589,6 +670,22 @@ pub fn inject_apk_payload(
         stored: false,
         external_attrs: 0,
     });
+    for (rel, bytes) in contents {
+        out.push(ZipEntry {
+            name: format!("{ANDROID_CONTENTS_PREFIX}{rel}"),
+            data: bytes,
+            stored: false,
+            external_attrs: 0,
+        });
+    }
+    for (rel, bytes) in gameasseting {
+        out.push(ZipEntry {
+            name: format!("{ANDROID_GAMEASSETING_PREFIX}{rel}"),
+            data: bytes,
+            stored: false,
+            external_attrs: 0,
+        });
+    }
     Ok((write_zip(&out)?, warnings))
 }
 
@@ -698,7 +795,11 @@ mod tests {
             manifest: StandaloneManifest::new(profile.clone(), vec![entry.clone()], 7),
             places: vec![(entry, b"fake rbxl".to_vec())],
             assets: vec![("999".to_string(), b"asset".to_vec())],
-            contents: Vec::new(),
+            contents: vec![
+                ("content/textures/a.txt".to_string(), b"tex".to_vec()),
+                // Claimed by the game asset above: the asset wins.
+                ("gameasseting/999".to_string(), b"stale".to_vec()),
+            ],
             icon: Some(b"\x89PNG\r\n\x1a\nfake-png".to_vec()),
         };
         (profile, payload)
@@ -768,6 +869,7 @@ mod tests {
             ANDROID_TEMPLATE_PACKAGE,
             ANDROID_TEMPLATE_LABEL,
             "android.intent.action.MAIN",
+            "io.github.rippelz.rustudio.documents",
         ];
         let mut offsets = Vec::new();
         let mut data = Vec::new();
@@ -847,6 +949,26 @@ mod tests {
                 stored: false,
                 external_attrs: 0,
             },
+            // A stale/reused template must not smuggle a previous
+            // game's payload or contents into this export.
+            ZipEntry {
+                name: ANDROID_PAYLOAD_ASSET.into(),
+                data: b"old payload".to_vec(),
+                stored: false,
+                external_attrs: 0,
+            },
+            ZipEntry {
+                name: format!("{ANDROID_CONTENTS_PREFIX}old-game.txt"),
+                data: b"old contents".to_vec(),
+                stored: false,
+                external_attrs: 0,
+            },
+            ZipEntry {
+                name: format!("{ANDROID_GAMEASSETING_PREFIX}123"),
+                data: b"old asset".to_vec(),
+                stored: false,
+                external_attrs: 0,
+            },
             ZipEntry {
                 name: "classes.dex".into(),
                 data: b"dex".to_vec(),
@@ -868,6 +990,31 @@ mod tests {
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&ANDROID_PAYLOAD_ASSET), "{names:?}");
         assert!(!names.iter().any(|n| n.starts_with("META-INF/")), "{names:?}");
+        // Contents/gameasseting copied in at export; the template's
+        // stale copies are gone.
+        assert!(
+            names.contains(&"assets/contents/content/textures/a.txt"),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&"assets/contents/gameasseting/999"),
+            "{names:?}"
+        );
+        assert!(!names.iter().any(|n| n.contains("old-game")), "{names:?}");
+        assert!(
+            !names.contains(&"assets/contents/gameasseting/123"),
+            "{names:?}"
+        );
+        let tex = entries
+            .iter()
+            .find(|e| e.name == "assets/contents/content/textures/a.txt")
+            .unwrap();
+        assert_eq!(tex.data, b"tex");
+        let asset = entries
+            .iter()
+            .find(|e| e.name == "assets/contents/gameasseting/999")
+            .unwrap();
+        assert_eq!(asset.data, b"asset", "game asset wins over contents copy");
         // All four ABIs present and patched; the frame opens against
         // any of them.
         let frame = &entries
@@ -882,6 +1029,14 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {abi} lib"));
             let loaded = crate::unpack_payload_frame_with_carrier(&lib.data, frame).unwrap();
             assert_eq!(loaded.manifest.main_place_id, 7);
+            // Frame carries places/manifest/icon only; contents and
+            // assets are APK entries listed in the manifest.
+            assert!(loaded.assets.is_empty() && loaded.contents.is_empty());
+            assert_eq!(
+                loaded.manifest.apk_contents,
+                vec!["content/textures/a.txt".to_string()]
+            );
+            assert_eq!(loaded.manifest.apk_gameasseting, vec!["999".to_string()]);
         }
         // The slotless helper lib passes through byte-identical.
         let helper = entries
@@ -900,6 +1055,14 @@ mod tests {
         assert!(text.contains("My Game"), "{text}");
         assert!(!text.contains(ANDROID_TEMPLATE_PACKAGE), "{text}");
         assert!(text.contains("android.intent.action.MAIN"), "{text}");
+        assert!(
+            text.contains("org.rustudio.standalone.mygame.documents"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("io.github.rippelz.rustudio.documents"),
+            "{text}"
+        );
         // Launcher icon replaced with the profile icon.
         let icon = &entries
             .iter()

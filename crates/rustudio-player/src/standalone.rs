@@ -235,7 +235,7 @@ mod imp {
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(rt.exe_dir.join("standalone.log"))
+            .open(rt.storage_dir.join("standalone.log"))
         {
             let _ = writeln!(file, "{line}");
         }
@@ -255,7 +255,9 @@ mod imp {
         teleport_mode: TeleportMode,
         /// (place_id, name, rbxl bytes) for every place in the payload.
         places: Vec<(u64, String, Vec<u8>)>,
-        exe_dir: PathBuf,
+        /// Where config/DataStore/debug-log live: beside the exe on
+        /// desktop, app-private storage on Android.
+        storage_dir: PathBuf,
         config: Mutex<Config>,
         icon_bytes: Option<Vec<u8>>,
         cli_port: Option<u16>,
@@ -473,9 +475,40 @@ mod imp {
             ),
             None => rustudio_standalone::read_payload_from_current_exe()?,
         };
-        let Some(mut payload) = payload else {
+        let Some(payload) = payload else {
             return Ok(None);
         };
+        let storage_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        detect_payload(payload, storage_dir, cli_port, true).map(Some)
+    }
+
+    /// Android entry: the payload was read from the APK asset
+    /// `standalone-payload.bin` (contents/gameasseting entries merged
+    /// in by the caller) and `storage_dir` is app-private storage —
+    /// never the native-lib directory, which is read-only. Same
+    /// menu/session/teleport/DataStore behavior as the desktop
+    /// standalone; there is no Android Server template.
+    pub fn detect_android(
+        payload: Payload,
+        storage_dir: PathBuf,
+    ) -> Result<StandaloneApp, String> {
+        if payload.manifest.profile.template == TemplateKind::Server {
+            return Err("Android standalones are Client only; this payload is a Server template".into());
+        }
+        std::fs::create_dir_all(&storage_dir)
+            .map_err(|e| format!("creating standalone storage {}: {e}", storage_dir.display()))?;
+        detect_payload(payload, storage_dir, None, false)
+    }
+
+    fn detect_payload(
+        mut payload: Payload,
+        storage_dir: PathBuf,
+        cli_port: Option<u16>,
+        beside_exe: bool,
+    ) -> Result<StandaloneApp, String> {
         // A standalone never fetches anything: no Studio-content
         // download, no asset delivery (bundled gameasseting only).
         std::env::set_var("RUSTUDIO_NO_STUDIO_FETCH", "1");
@@ -485,10 +518,7 @@ mod imp {
         } else {
             profile.main_place_id
         };
-        let exe_dir_early = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            .unwrap_or_else(|| PathBuf::from("."));
+        let storage_dir_early = storage_dir.clone();
         // Embedded places, plus any manifest place kept beside the exe
         // in places/ (profile.embed_places off).
         let mut places: Vec<(u64, String, Vec<u8>)> = payload
@@ -497,9 +527,9 @@ mod imp {
             .map(|(entry, bytes)| (entry.place_id, entry.file_name.clone(), bytes.clone()))
             .collect();
         for entry in &payload.manifest.places {
-            if !places.iter().any(|(id, _, _)| *id == entry.place_id) {
+            if beside_exe && !places.iter().any(|(id, _, _)| *id == entry.place_id) {
                 if let Some(rel) = sanitize(&entry.file_name) {
-                    if let Ok(bytes) = std::fs::read(exe_dir_early.join("places").join(rel)) {
+                    if let Ok(bytes) = std::fs::read(storage_dir_early.join("places").join(rel)) {
                         places.push((entry.place_id, entry.file_name.clone(), bytes));
                     }
                 }
@@ -513,14 +543,10 @@ mod imp {
         } else {
             places[0].0
         };
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            .unwrap_or_else(|| PathBuf::from("."));
         // Memory-only runtime: nothing from the payload is extracted.
         // A `.standalone-cache` left by an older build beside the exe
         // (extracted places/contents) is stale and exposed; remove it.
-        let stale_cache = exe_dir.join(".standalone-cache");
+        let stale_cache = storage_dir.join(".standalone-cache");
         if stale_cache.is_dir() {
             let _ = std::fs::remove_dir_all(&stale_cache);
         }
@@ -559,18 +585,18 @@ mod imp {
                 "standalone: serving {contents} contents file(s) and {assets} asset(s) from memory"
             );
             rustudio_core::assets::set_standalone_offline(Some(
-                exe_dir.join(".standalone-memory-only"),
+                storage_dir.join(".standalone-memory-only"),
             ));
-        } else if profile.single_file {
+        } else if profile.single_file || !beside_exe {
             // Single-file with nothing bundled: still offline and
             // bundle-only, with no disk contents folder consulted.
             rustudio_core::assets::set_standalone_offline(Some(
-                exe_dir.join(".standalone-memory-only"),
+                storage_dir.join(".standalone-memory-only"),
             ));
         } else {
             // Folder export: contents/ (with gameasseting/) beside the
             // exe is used exactly as shipped, untouched.
-            let contents = exe_dir.join("contents");
+            let contents = storage_dir.join("contents");
             rustudio_core::assets::set_standalone_offline(Some(
                 contents.join("gameasseting"),
             ));
@@ -590,8 +616,8 @@ mod imp {
                 std::env::set_var("RUSTUDIO_CONTENT_DIR", &contents);
             }
         }
-        rustudio_engine::runtime::domains::data::set_datastore_savefile_dir(Some(exe_dir.clone()));
-        rustudio_engine::standalone::set_datastore_savefile_dir(Some(exe_dir.clone()));
+        rustudio_engine::runtime::domains::data::set_datastore_savefile_dir(Some(storage_dir.clone()));
+        rustudio_engine::standalone::set_datastore_savefile_dir(Some(storage_dir.clone()));
         rustudio_engine::standalone::set_standalone(rustudio_engine::standalone::StandaloneConfig {
             game_id: profile.game_id,
             place_ids: places.iter().map(|(id, _, _)| *id).collect(),
@@ -602,7 +628,7 @@ mod imp {
             },
             server_template: profile.template == TemplateKind::Server,
         });
-        let mut config = std::fs::read_to_string(exe_dir.join("standalone-config.json"))
+        let mut config = std::fs::read_to_string(storage_dir.join("standalone-config.json"))
             .ok()
             .and_then(|text| serde_json::from_str::<Config>(&text).ok())
             .unwrap_or_default();
@@ -647,7 +673,7 @@ mod imp {
             template: profile.template,
             teleport_mode: profile.teleport_mode,
             places,
-            exe_dir,
+            storage_dir,
             config: Mutex::new(config),
             icon_bytes,
             cli_port,
@@ -655,12 +681,12 @@ mod imp {
         if generated_now {
             save_config(&rt);
         }
-        crate::play::network::set_phase_log_file(rt.debug_logs.then(|| rt.exe_dir.join("standalone.log")));
+        crate::play::network::set_phase_log_file(rt.debug_logs.then(|| rt.storage_dir.join("standalone.log")));
         *RUNTIME
             .get_or_init(|| RwLock::new(None))
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(rt.clone());
-        Ok(Some(StandaloneApp::new(rt)))
+        Ok(StandaloneApp::new(rt))
     }
 
     /// Server-template entry: detect + run on a large-stack thread.
@@ -698,7 +724,7 @@ mod imp {
         let cfg = rt.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Ok(text) = serde_json::to_string_pretty(&cfg) {
             // Read-only tolerant: a DVD standalone keeps running.
-            let _ = std::fs::write(rt.exe_dir.join("standalone-config.json"), text);
+            let _ = std::fs::write(rt.storage_dir.join("standalone-config.json"), text);
         }
     }
 
@@ -2762,7 +2788,7 @@ mod imp {
                 template: TemplateKind::Client,
                 teleport_mode: TeleportMode::MultiInstance,
                 places: vec![(7, "7.rbxl".into(), Vec::new())],
-                exe_dir: PathBuf::from("."),
+                storage_dir: PathBuf::from("."),
                 config: Mutex::new(cfg),
                 icon_bytes: None,
                 cli_port: None,
@@ -2893,7 +2919,7 @@ mod imp {
             ));
             std::fs::create_dir_all(&dir).unwrap();
             let mut rt = runtime(true, Config::default());
-            rt.exe_dir = dir.clone();
+            rt.storage_dir = dir.clone();
             // Default (Debug logs off): no file is created.
             teleport_log(&rt, "default export phase");
             assert!(!dir.join("standalone.log").exists());

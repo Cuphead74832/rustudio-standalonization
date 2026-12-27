@@ -453,6 +453,89 @@ fn ensure_server_console(title: &str) {
 #[cfg(not(windows))]
 fn ensure_server_console(_title: &str) {}
 
+/// Android standalone entry: an exported APK's payload was detected
+/// from its assets (see `standalone::detect_android`); run the same
+/// standalone shell (menu / session / teleport) the desktop player
+/// runs, with the NativeActivity handed to winit. No studio panels,
+/// no profiler, no harness.
+#[cfg(target_os = "android")]
+pub fn run_standalone_android(
+    android_app: android_activity::AndroidApp,
+    standalone: crate::standalone::StandaloneApp,
+) -> eframe::Result<()> {
+    rustudio_core::load_trace::init();
+    rustudio_core::crash::install();
+    let _ = rustudio_engine::runtime::process_start();
+    rustudio_engine::runtime::luau_flags();
+    rustudio_render::matpack::init_from_env();
+    rustudio_core::rustudio_settings::init(false);
+    rustudio_core::profiler::load_saved_config();
+    let mut wgpu_options = offscreen::wgpu_options(false);
+    wgpu_options.surface.present_mode = eframe::egui_wgpu::wgpu::PresentMode::AutoVsync;
+    let title = standalone.window_title();
+    let standalone = Some(Box::new(standalone));
+    let run = RunHarness {
+        shot_after: None,
+        log_out: None,
+        input: crate::run_harness::HarnessInput::default(),
+        started: rustudio_core::sim_clock::now(),
+        screenshot: None,
+        screenshot_requested: false,
+        start_play: false,
+        camera: None,
+        shots: Vec::new(),
+        shot_next: 0,
+        shot_lines: Vec::new(),
+        from_play: false,
+        play_started: None,
+        playtest_only: false,
+        playtest_seen: false,
+        play_game_time: None,
+        frame_ms: Vec::new(),
+        last_frame: None,
+        no_ui: true,
+        no_render: false,
+        show_core_gui: true,
+        show_core_gui_explicit: false,
+        end_after: None,
+        fail_on_error: false,
+        result: None,
+        end_value: None,
+        run_frames: Vec::new(),
+        run_last: None,
+        run_playing: false,
+        finished: false,
+        bench: None,
+        profile: None,
+        held: 0.0,
+    };
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
+        viewport: egui::ViewportBuilder::default(),
+        wgpu_options,
+        event_loop_builder: Some(Box::new(move |b| {
+            use winit::platform::android::EventLoopBuilderExtAndroid;
+            b.with_android_app(android_app);
+        })),
+        ..Default::default()
+    };
+    let result = eframe::run_native(&title, options, Box::new(move |cc| {
+        Ok(Box::new(PlayerApp::new(
+            &cc.egui_ctx,
+            cc.wgpu_render_state.clone(),
+            None,
+            None,
+            run,
+            false,
+            None,
+            None,
+            standalone,
+        )))
+    }));
+    drain_render_thread();
+    result
+}
+
 pub fn run() -> eframe::Result<()> {
     let argv: Vec<String> = std::env::args().collect();
     let mut open: Option<PathBuf> = None;

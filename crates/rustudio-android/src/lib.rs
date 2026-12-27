@@ -4,10 +4,16 @@
 //! spawns the Rust thread, and calls `android_main(app)`. We initialize the JNI
 //! bridge (`rustudio_core::android_ffi`), diagnostic logging (teed to both
 //! `logcat` and external `Logs/`), and early-release telemetry before handing
-//! `app` to `rustudio::run_android`.
+//! `app` to `rustudio::run_android` — or, when the APK carries an
+//! exported standalone payload asset, to
+//! `rustudio::run_android_standalone` (the game menu, never the
+//! studio). The bare template APK has no payload and boots the
+//! studio; contents/gameasseting are copied into the APK only at
+//! export time.
 
 #![cfg(target_os = "android")]
 
+use std::io::Read as _;
 use std::path::PathBuf;
 
 use android_activity::AndroidApp;
@@ -15,6 +21,52 @@ use android_activity::AndroidApp;
 #[global_allocator]
 static ALLOC: rustudio_core::profiler::alloc::CountingAlloc =
     rustudio_core::profiler::alloc::CountingAlloc;
+
+/// Reads one APK asset by its asset-manager name (`contents/...`),
+/// or `None` when the APK does not carry it.
+fn read_apk_asset(app: &AndroidApp, name: &str) -> Option<Vec<u8>> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    let mut asset = app.asset_manager().open(&cname)?;
+    let mut bytes = Vec::with_capacity(asset.length());
+    asset.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// The exported standalone payload in this APK, with the contents
+/// and gameasseting entries the exporter copied in merged back into
+/// it. `Ok(None)` for the studio / bare template (no payload asset);
+/// a payload asset that is present but unreadable, corrupt, or
+/// missing a listed contents/gameasseting entry is an error — the
+/// game must never silently fall back to booting the studio.
+fn standalone_payload(
+    app: &AndroidApp,
+) -> Result<Option<rustudio_standalone::Payload>, String> {
+    // Anchor the payload key slot in this native lib: the exporter
+    // patches the session key into it, and the unpack below recovers
+    // it from the running lib.
+    let _ = std::hint::black_box(rustudio_standalone::unpatched_key_slot());
+    let Some(frame) = read_apk_asset(app, "standalone-payload.bin") else {
+        return Ok(None);
+    };
+    let mut payload = rustudio_standalone::unpack_payload_frame_own_slot(&frame)
+        .map_err(|e| format!("standalone payload: {e}"))?;
+    for rel in payload.manifest.apk_contents.clone() {
+        let bytes = read_apk_asset(app, &format!("contents/{rel}")).ok_or_else(|| {
+            format!("standalone contents entry contents/{rel} is missing from the APK")
+        })?;
+        payload.contents.push((rel, bytes));
+    }
+    for rel in payload.manifest.apk_gameasseting.clone() {
+        let bytes = read_apk_asset(app, &format!("contents/gameasseting/{rel}"))
+            .ok_or_else(|| {
+                format!(
+                    "standalone game asset contents/gameasseting/{rel} is missing from the APK"
+                )
+            })?;
+        payload.assets.push((rel, bytes));
+    }
+    Ok(Some(payload))
+}
 
 #[no_mangle]
 pub fn android_main(app: AndroidApp) {
@@ -45,7 +97,7 @@ pub fn android_main(app: AndroidApp) {
         rustudio_core::android_ffi::init(
             app.vm_as_ptr(),
             app.activity_as_ptr(),
-            files_dir,
+            files_dir.clone(),
             cache_dir,
             resource_dir,
         );
@@ -66,10 +118,6 @@ pub fn android_main(app: AndroidApp) {
     // and tees every record to Android `logcat`, `Android/data/.../files/Logs/`,
     // and early-release auto-telemetry.
     rustudio_core::diagnostics::init();
-    rustudio_core::android_telemetry::init(
-        env!("CARGO_PKG_VERSION"),
-        option_env!("RUSTUDIO_GIT_SHA").or(option_env!("RUSTUDIO_GIT")),
-    );
     rustudio_core::thermal::init();
 
     log::info!(
@@ -79,7 +127,37 @@ pub fn android_main(app: AndroidApp) {
         rustudio_core::android_ffi::is_test_loop(),
     );
 
-    match rustudio::run_android(app) {
+    // Exported standalone APKs boot the game shell; only an APK
+    // with no payload asset (studio / bare template) boots the
+    // studio. A broken payload is an error screen, never studio.
+    let standalone = match standalone_payload(&app) {
+        Ok(payload) => payload,
+        Err(error) => {
+            log::error!(target: "rustudio::android", "Standalone payload failed: {error}");
+            rustudio_core::android_telemetry::flush_now();
+            rustudio_core::android_ffi::alert(
+                "This game could not start",
+                &format!("The standalone payload in this APK could not be opened:\n\n{error}"),
+            );
+            return;
+        }
+    };
+    if standalone.is_none() {
+        // Studio telemetry only: an exported game must not
+        // auto-upload studio diagnostics.
+        rustudio_core::android_telemetry::init(
+            env!("CARGO_PKG_VERSION"),
+            option_env!("RUSTUDIO_GIT_SHA").or(option_env!("RUSTUDIO_GIT")),
+        );
+    }
+    let result = match standalone {
+        Some(payload) => {
+            let storage_dir = files_dir.join("standalone");
+            rustudio::run_android_standalone(app, payload, storage_dir)
+        }
+        None => rustudio::run_android(app).map_err(|e| e.to_string()),
+    };
+    match result {
         Ok(()) => {
             log::info!(target: "rustudio::android", "Rustudio Android exited cleanly");
             rustudio_core::android_telemetry::flush_now();

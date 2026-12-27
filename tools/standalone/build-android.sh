@@ -6,12 +6,16 @@
 # There is no Android Server template. The template APK is UNSIGNED
 # and carries placeholder identity (package
 # org.rustudio.standalone.template, label "Rustudio Standalone
-# Template"): at export time the studio injects the game payload as
-# assets/standalone-payload.bin, patches the payload key slot in
+# Template"): the template carries NO game payload, contents or
+# game assets. At export time only, the studio injects the payload
+# as assets/standalone-payload.bin, copies the game's contents
+# under assets/contents/ and its assets under
+# assets/contents/gameasseting/, patches the payload key slot in
 # every native lib, rewrites package/label to the game's, zipaligns,
 # and signs with that computer's own per-installation key (generated
 # on first studio start, renewed inside its last year). No shared or
-# debug key ever signs an exported game.
+# debug key ever signs an exported game. Booting the bare template
+# opens the studio; an exported APK boots the game menu.
 #
 # Prereqs: JDK 17+ (javac/keytool), Android SDK with build-tools +
 # platform, Android NDK (ANDROID_SDK_ROOT/ANDROID_HOME,
@@ -97,9 +101,10 @@ for spec in "mdpi 48" "hdpi 64" "xhdpi 128" "xxhdpi 128" "xxxhdpi 256"; do
   cp "assets/icons/rustudio-$2.png" "$STAGE/res/mipmap-$1/ic_launcher.png"
 done
 
-# 4. Bundled runtime resources.
+# 4. Bundled runtime resources the player engine needs. No game
+# contents/assets (export-time only, see header) and no studio
+# plugins in a standalone template.
 cp api-dump.json "$STAGE/assets/resources/api-dump.json"
-[ -d plugins ] && cp -R plugins "$STAGE/assets/resources/plugins"
 
 # 5. Java sources -> DEX.
 echo "==> Compiling Android Java sources -> classes.dex"
@@ -130,5 +135,11 @@ with zipfile.ZipFile(apk_path, "a", compression=zipfile.ZIP_DEFLATED) as zf:
 PY
 "$BUILD_TOOLS/zipalign" -f -p 4 "$STAGE/unaligned.apk" "$OUT_APK"
 
-echo "built: $OUT_APK (all ABIs, unsigned template; export signs per-computer)"
+# The template must not carry a payload or any game
+# contents/gameasseting: those are copied in at export time only.
+if unzip -l "$OUT_APK" | grep -qE 'assets/standalone-payload\.bin|assets/contents/'; then
+  echo "error: template APK contains payload/contents entries; they belong to export time only" >&2
+  exit 1
+fi
+echo "built: $OUT_APK (all ABIs, unsigned template, no payload/contents; export signs per-computer)"
 unzip -l "$OUT_APK" 2>/dev/null | grep -E 'lib/|classes.dex|AndroidManifest' || true

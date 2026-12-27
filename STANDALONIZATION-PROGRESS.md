@@ -242,3 +242,65 @@ upstream studio boot; engine/player Web-standalone wiring removed
 on save); old manifests with the hosting flags still deserialize.
 Kept: client teleport disconnect/reconnect, host unchanged,
 Options/Debug logs, Mac/Android, generated UserId.
+
+## Slice A: Android Integer portability + dispatch-only workflows (2026-12-27)
+1. `crates/rustudio-player/src/play.rs:10298`: `Value::Integer(seq as i64)`
+   (compile error where mlua `Integer` is i32, e.g. 32-bit Android) replaced
+   with `rustudio_engine::lua_int(seq as i64)` — Integer when it fits in
+   `mlua::Integer`, Number (f64) fallback, so the Luau sequence comparison
+   stays exact instead of truncating. Same helper already used in this file.
+   Audit of every `Value::Integer(...)` construction with a cast/variable
+   across `crates/` + `src/` (325 total occurrences incl. patterns): the
+   play.rs site was the only genuinely non-portable one. Already portable,
+   left untouched: `as mlua::Integer` casts (engine services.rs col_defer id,
+   runtime_ext.rs CollisionGroupId, sharedtable.rs key, addons/host.rs
+   selected), `as _` inferred casts (plugin_host/api_script_editor.rs x7),
+   variable already `mlua::Integer` via try_from (addons/host.rs json_to_lua),
+   inferred range variable (web_social_studio.rs test), literal/if-literal
+   constructions, and `lua_int`'s own try_from+map in engine lib.rs. No
+   `Value::Integer(... as i64/u64/usize/isize/u32/i32)` remains.
+   Not recompiled in this shell (cargo not on PATH); change mirrors existing
+   lua_int call sites in the same file.
+2. Workflows dispatch-only: ci.yml and web-check.yml converted from
+   push/pull_request (ci also v* tags) to `workflow_dispatch` only; no
+   push/pull_request/tags/schedule triggers remain in any workflow. ci.yml
+   push-gated jobs now gate on non-tag ref, so a manual branch dispatch runs
+   checks + artifact builds and a manual v* tag dispatch runs only the
+   release job (reusing artifacts from a successful manual main run for the
+   same commit); concurrency groups no longer reference pull_request.
+   All 6 workflows audited + YAML-validated (PyYAML): android.yml, ci.yml,
+   ios.yml, standalone-templates.yml, studio-build.yml, web-check.yml each
+   have exactly one trigger, workflow_dispatch. bash/sh script-invocation
+   fixes preserved (ci.yml sh bundle/package + bash web package;
+   studio-build/standalone-templates bash standalone scripts). Android
+   standalone/exporter untouched.
+
+## Edit round 9 (2026-12-27)
+Android standalone parity: exported APK reads
+assets/standalone-payload.bin via AssetManager, opens it with the
+key slot in its own native lib (unpack_payload_frame_own_slot),
+merges the manifest-listed assets/contents/ +
+assets/contents/gameasseting/ entries (copied in at export time
+only; template stripped/asserted clean in build script + both
+template workflows, studio plugins no longer in template), and
+runs the native standalone shell (detect_android with app-private
+storage for DataStore/config/debug log; player_app Android entry;
+studio run_android_standalone). Bare template/no payload boots
+studio; corrupt payload errors, never studio. Exporter frame now
+carries places/manifest/icon only for Android; contents/assets are
+APK entries (game asset wins a gameasseting/ clash). Integer fix +
+dispatch-only ci/web-check in Slice A above. Verification and
+hashes recorded at packaging below.
+Verification: cargo check rustudio-player + rustudio-standalone
+and rustudio (studio) native green; cargo test
+rustudio-standalone 28 passed (incl. APK injection with
+contents/gameasseting entries, stale template entries stripped,
+frame manifest lists); cargo test rustudio-player standalone
+9 passed. Android target check attempted: rust targets installed,
+but no NDK/JDK in VM (ring cc fails without Android clang/headers)
+so Android-only code is API-reviewed against android-activity
+0.6.1/ndk 0.9 sources, not compiled here; Actions is first compile.
+All 6 workflows YAML-validated workflow_dispatch only.
+Explorer follow-ups applied: studio telemetry not initialized
+for exported games; documents-provider authority rewritten to
+<bundle-id>.documents at export (install-conflict fix, tested).
