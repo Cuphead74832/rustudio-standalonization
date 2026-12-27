@@ -42,6 +42,27 @@ unsafe extern "C" {
     fn __wasm_call_ctors();
 }
 
+/// Standalone boot failure: black screen, plain message. Never the
+/// studio — an exported game that cannot open its payload is broken,
+/// and silently opening the editor hides that.
+#[cfg(target_arch = "wasm32")]
+fn show_standalone_error(document: &web_sys::Document, message: &str) {
+    let overlay = document.get_element_by_id("loading_overlay").or_else(|| {
+        let div = document.create_element("div").ok()?;
+        div.set_id("loading_overlay");
+        document.body()?.append_child(&div).ok()?;
+        Some(div)
+    });
+    if let Some(overlay) = overlay {
+        overlay.set_inner_html(
+            "<div class=\"error-box\"><h2>This game could not start</h2><pre></pre></div>",
+        );
+        if let Some(pre) = overlay.query_selector("pre").ok().flatten() {
+            pre.set_text_content(Some(message));
+        }
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 fn main() {
     use wasm_bindgen::JsCast as _;
@@ -53,6 +74,14 @@ fn main() {
         __wasm_call_ctors();
     }
     WASM_MAIN_STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    // Anchor the standalone payload key slot into this wasm: the Web
+    // exporter patches the per-session key into that slot, and
+    // without a reachable reference the linker dead-code-eliminates
+    // the whole standalone crate (slot included) from the template.
+    std::hint::black_box(
+        rustudio_web::standalone_storage::rustudio_standalone_key_slot_anchor(),
+    );
 
     console_error_panic_hook::set_once();
     // Also surface panics in #loading_overlay (creating one if startup already
@@ -245,6 +274,88 @@ fn main() {
             .expect("no browser window")
             .document()
             .expect("no browser document");
+
+        // Exported Web standalone: the page embeds a payload frame.
+        // Boot the standalone player shell (menu / Play Offline /
+        // Config), never the studio; a payload that fails to decode
+        // is a standalone error screen, not a studio fallback. The
+        // plain web editor page carries no payload and boots below.
+        if let Some(payload) = rustudio_web::standalone_storage::standalone_payload() {
+            let payload = match payload {
+                Ok(payload) => payload,
+                Err(e) => {
+                    log::error!("standalone payload failed to open: {e}");
+                    show_standalone_error(&document, &e);
+                    return;
+                }
+            };
+            if let Some(sub) =
+                document.query_selector("#loading_overlay .subtitle").ok().flatten()
+            {
+                sub.set_text_content(Some("Loading game…"));
+            }
+            let profile = &payload.manifest.profile;
+            let db_name = rustudio_web::standalone_storage::storage_db_name(
+                profile.game_id,
+                &profile.game_name,
+            );
+            let storage = match rustudio_web::standalone_storage::IndexedDbStorage::preload(
+                &db_name,
+            )
+            .await
+            {
+                Ok(storage) => std::sync::Arc::new(storage),
+                Err(e) => {
+                    // Saves unavailable (private mode, quota): run
+                    // with an empty in-memory store rather than not
+                    // booting the game at all.
+                    log::warn!("standalone IndexedDB preload failed ({e}); saves are session-only");
+                    match rustudio_web::standalone_storage::IndexedDbStorage::preload(
+                        "rustudio-standalone-fallback",
+                    )
+                    .await
+                    {
+                        Ok(storage) => std::sync::Arc::new(storage),
+                        Err(_) => {
+                            show_standalone_error(
+                                &document,
+                                "could not open local storage for saves",
+                            );
+                            return;
+                        }
+                    }
+                }
+            };
+            let canvas = document
+                .get_element_by_id("rustudio_canvas")
+                .expect("failed to find #rustudio_canvas")
+                .dyn_into::<web_sys::HtmlCanvasElement>()
+                .expect("#rustudio_canvas is not an HtmlCanvasElement");
+            rustudio_core::rustudio_settings::init(true);
+            let start_result = eframe::WebRunner::new()
+                .start(
+                    canvas,
+                    web_options,
+                    Box::new(move |cc| {
+                        rustudio_web::standalone_app::StandaloneWebApp::new(cc, payload, storage)
+                            .map(|app| Box::new(app) as Box<dyn eframe::App>)
+                            .map_err(|e| e.into())
+                    }),
+                )
+                .await;
+            match start_result {
+                Ok(()) => {
+                    if let Some(loading) = document.get_element_by_id("loading_overlay") {
+                        loading.remove();
+                    }
+                }
+                Err(e) => {
+                    log::error!("standalone failed to start: {e:?}");
+                    show_standalone_error(&document, &format!("{e:?}"));
+                }
+            }
+            return;
+        }
 
         if let Some(sub) = document.query_selector("#loading_overlay .subtitle").ok().flatten() {
             sub.set_text_content(Some("Loading Roblox Studio assets…"));

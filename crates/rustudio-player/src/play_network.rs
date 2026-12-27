@@ -51,10 +51,15 @@ const GUEST_JOIN_CHUNKS_PER_FRAME: usize = 4;
 
 /// Where guest phase diagnostics also go, beside the standalone exe
 /// (`standalone.log`), when the standalone runtime sets it.
-static PHASE_LOG_FILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static PHASE_LOG_FILE: std::sync::RwLock<Option<std::path::PathBuf>> =
+    std::sync::RwLock::new(None);
 
-pub(crate) fn set_phase_log_file(path: std::path::PathBuf) {
-    let _ = PHASE_LOG_FILE.set(path);
+/// Sets (or clears, when `None`) the phase-log file. The standalone
+/// runtime passes a path only when the export profile enabled Debug
+/// logs; default exports create no `standalone.log`. Stderr lines
+/// are unaffected.
+pub(crate) fn set_phase_log_file(path: Option<std::path::PathBuf>) {
+    *PHASE_LOG_FILE.write().unwrap_or_else(|e| e.into_inner()) = path;
 }
 
 /// Timestamped teleport/join phase diagnostic: stderr, plus
@@ -66,7 +71,8 @@ pub(crate) fn guest_phase_log(phase: &str) {
         .unwrap_or(0);
     let line = format!("[teleport {now}] {phase}");
     eprintln!("{line}");
-    if let Some(path) = PHASE_LOG_FILE.get() {
+    let log_path = PHASE_LOG_FILE.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(path) = log_path {
         use std::io::Write as _;
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(file, "{line}");
@@ -293,14 +299,14 @@ impl PeerLink {
                     }
                     let bytes = data.len();
                     let msg = decode_within::<ToHost>(&data, MAX_GUEST_FRAME_BYTES)?;
-                    if !joined && !matches!(msg, ToHost::StandaloneHello { .. }) {
+                    if !joined && !matches!(msg, ToHost::StandaloneHello { .. } | ToHost::StandaloneHelloV2 { .. }) {
                         continue;
                     }
                     return Ok(Some((msg, bytes)));
                 }
                 Self::Local { rx, .. } => match rx.try_recv() {
                     Ok(msg) => {
-                        if !joined && !matches!(msg, ToHost::StandaloneHello { .. }) {
+                        if !joined && !matches!(msg, ToHost::StandaloneHello { .. } | ToHost::StandaloneHelloV2 { .. }) {
                             continue;
                         }
                         return Ok(Some((msg, 0)));
@@ -406,6 +412,19 @@ pub(crate) struct Peer {
     /// A standalone guest's client-side teleport request, for the host
     /// manager: (place_id, teleport data JSON, reserved).
     pub(crate) standalone_teleport: Option<(u64, Option<String>, bool)>,
+    /// Join target from a StandaloneHelloV2: (target place, source
+    /// place, teleport data JSON, reserved). Consumed by the host
+    /// manager routing a pending join; 0 target = main place.
+    pub(crate) standalone_join_target: Option<(u64, u64, Option<String>, bool)>,
+}
+
+/// A standalone guest's hello, normalized across wire versions.
+pub(crate) struct StandaloneHello {
+    pub identity: (String, String, i64),
+    pub target_place_id: u64,
+    pub source_place_id: u64,
+    pub data_json: Option<String>,
+    pub reserved: bool,
 }
 
 /// A large place's join snapshot crossing in several frames. The snapshot
@@ -508,6 +527,7 @@ impl Peer {
             host_step: 0.0,
             standalone_identity: None,
             standalone_teleport: None,
+            standalone_join_target: None,
         }
     }
 
@@ -560,13 +580,47 @@ impl Peer {
     /// connection stays open) for its rejoin Hello. Other packets are
     /// stale traffic from the session it left and are dropped.
     pub(crate) fn poll_hello(&mut self) -> Result<Option<(String, String, i64)>, String> {
+        Ok(self.poll_hello_full()?.map(|h| h.identity))
+    }
+
+    /// Polls a pending/limbo peer for its hello (either wire
+    /// version), returning identity + requested join target.
+    pub(crate) fn poll_hello_full(&mut self) -> Result<Option<StandaloneHello>, String> {
         for _ in 0..32 {
             let Some((packet, _)) = self.link.recv(true)? else { return Ok(None) };
-            if let ToHost::StandaloneHello { username, display_name, user_id } = packet {
-                let id = (username, display_name, user_id);
-                self.standalone_identity = Some(id.clone());
-                return Ok(Some(id));
-            }
+            let hello = match packet {
+                ToHost::StandaloneHello { username, display_name, user_id } => StandaloneHello {
+                    identity: (username, display_name, user_id),
+                    target_place_id: 0,
+                    source_place_id: 0,
+                    data_json: None,
+                    reserved: false,
+                },
+                ToHost::StandaloneHelloV2 {
+                    username,
+                    display_name,
+                    user_id,
+                    target_place_id,
+                    source_place_id,
+                    data_json,
+                    reserved,
+                } => StandaloneHello {
+                    identity: (username, display_name, user_id),
+                    target_place_id,
+                    source_place_id,
+                    data_json,
+                    reserved,
+                },
+                _ => continue,
+            };
+            self.standalone_identity = Some(hello.identity.clone());
+            self.standalone_join_target = Some((
+                hello.target_place_id,
+                hello.source_place_id,
+                hello.data_json.clone(),
+                hello.reserved,
+            ));
+            return Ok(Some(hello));
         }
         Ok(None)
     }
@@ -1271,6 +1325,22 @@ impl Network {
         bearer_key: [u8; 16],
         identity: (String, String, i64),
     ) -> Result<Self, String> {
+        Self::connect_standalone_to(addr, bearer_key, identity, 0, 0, None, false)
+    }
+
+    /// Connect declaring a target place in the hello handshake: the
+    /// host routes this fresh join to that place's instance (client
+    /// teleport reconnect). `target_place_id` 0 = main place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_standalone_to(
+        addr: SocketAddr,
+        bearer_key: [u8; 16],
+        identity: (String, String, i64),
+        target_place_id: u64,
+        source_place_id: u64,
+        data_json: Option<String>,
+        reserved: bool,
+    ) -> Result<Self, String> {
         eprintln!("Connecting to standalone server at {addr} (UDP) as {} (UserId {})", identity.0, identity.2);
         let link = Link::connect_standalone(addr, bearer_key)
             .map_err(|e| {
@@ -1280,14 +1350,20 @@ impl Network {
         eprintln!("Connected to standalone server at {addr}; joining");
         let guest = Guest::new(GuestLink::Quic(link), None);
         guest.link.send(
-            ToHost::StandaloneHello {
+            ToHost::StandaloneHelloV2 {
                 username: identity.0,
                 display_name: identity.1,
                 user_id: identity.2,
+                target_place_id,
+                source_place_id,
+                data_json,
+                reserved,
             },
             false,
         )?;
-        guest_phase_log("join hello sent");
+        guest_phase_log(&format!(
+            "join hello sent (target place {target_place_id})"
+        ));
         Ok(Self::Guest(guest))
     }
 
@@ -1982,6 +2058,23 @@ impl Peer {
                         display_name.chars().take(64).collect(),
                         user_id,
                     ));
+                }
+                ToHost::StandaloneHelloV2 {
+                    username,
+                    display_name,
+                    user_id,
+                    target_place_id,
+                    source_place_id,
+                    data_json,
+                    reserved,
+                } => {
+                    self.standalone_identity = Some((
+                        username.chars().take(64).collect(),
+                        display_name.chars().take(64).collect(),
+                        user_id,
+                    ));
+                    self.standalone_join_target =
+                        Some((target_place_id, source_place_id, data_json, reserved));
                 }
                 ToHost::StandaloneTeleport { place_id, data_json, reserved } => {
                     self.standalone_teleport = Some((place_id, data_json, reserved));
@@ -9186,6 +9279,53 @@ mod parallel_solo_parity_tests {
             }
             assert_eq!(host.run_luau(Side::Server, "table.clear(_G.got)"), None);
         }
+    }
+
+    /// Client teleport reconnect handshake: the hello declares the
+    /// target place, and the host side reads identity + target +
+    /// arrival data from it (old hello = main place).
+    #[test]
+    fn standalone_hello_declares_target_place() {
+        let (peer_link, guest_link) = local_pair();
+        let mut peer = Peer::new_local(0, peer_link);
+        guest_link
+            .send(
+                ToHost::StandaloneHelloV2 {
+                    username: "YES".into(),
+                    display_name: "NO".into(),
+                    user_id: 1,
+                    target_place_id: 22,
+                    source_place_id: 1,
+                    data_json: Some("{\"k\":1}".into()),
+                    reserved: false,
+                },
+                false,
+            )
+            .unwrap();
+        let hello = peer.poll_hello_full().unwrap().expect("hello");
+        assert_eq!(hello.identity, ("YES".to_string(), "NO".to_string(), 1));
+        assert_eq!(hello.target_place_id, 22);
+        assert_eq!(hello.source_place_id, 1);
+        assert_eq!(hello.data_json.as_deref(), Some("{\"k\":1}"));
+        assert_eq!(
+            peer.standalone_join_target,
+            Some((22, 1, Some("{\"k\":1}".to_string()), false))
+        );
+        // Old hello still routes to the main place.
+        let (peer_link, guest_link) = local_pair();
+        let mut peer = Peer::new_local(0, peer_link);
+        guest_link
+            .send(
+                ToHost::StandaloneHello {
+                    username: "A".into(),
+                    display_name: "A".into(),
+                    user_id: 2,
+                },
+                false,
+            )
+            .unwrap();
+        let hello = peer.poll_hello_full().unwrap().expect("old hello");
+        assert_eq!(hello.target_place_id, 0);
     }
 
     /// Standalone guest teleport: the host sends the teleport

@@ -125,6 +125,8 @@ pub struct ProfileDraft {
     pub bytecode_scripts: bool,
     pub obfuscate: bool,
     pub allow_config_identity: bool,
+    /// "Debug logs" checkbox; off unless the profile opts in.
+    pub debug_logs: bool,
     /// "MultiInstance" (default) | "HostTeleportsAll" | "LocalTeleport"
     pub teleport_mode: String,
     pub template_path: String,
@@ -153,6 +155,7 @@ impl Default for ProfileDraft {
             bytecode_scripts: true,
             obfuscate: true,
             allow_config_identity: true,
+            debug_logs: false,
             teleport_mode: "MultiInstance".into(),
             template_path: String::new(),
             output_dir: String::new(),
@@ -221,6 +224,7 @@ impl ProfileDraft {
             bytecode_scripts: true,
             obfuscate: true,
             allow_config_identity: self.allow_config_identity,
+            debug_logs: self.debug_logs,
             teleport_mode: match self.teleport_mode.as_str() {
                 "HostTeleportsAll" => TeleportMode::HostTeleportsAll,
                 "LocalTeleport" => TeleportMode::LocalTeleport,
@@ -1457,14 +1461,75 @@ impl Editor {
         let mut do_export = false;
         let mut pick: Option<crate::file_dialog::Purpose> = None;
         let busy = self.standalone.export_rx.is_some();
+        // Default/min/max clamped to the screen so the window (and its
+        // footer) never starts off-screen on a small display. The old
+        // 740x580 default left the Options checkboxes below the fold.
+        let screen = ctx.content_rect().size();
+        let default_size = [
+            820.0_f32.min((screen.x - 32.0).max(560.0)),
+            720.0_f32.min((screen.y - 32.0).max(460.0)),
+        ];
+        let min_size = [
+            660.0_f32.min(default_size[0]),
+            520.0_f32.min(default_size[1]),
+        ];
+        let max_size = [
+            1020.0_f32.min((screen.x - 8.0).max(min_size[0])),
+            880.0_f32.min((screen.y - 8.0).max(min_size[1])),
+        ];
         egui::Window::new("Export Profiles")
             .collapsible(false)
+            .resizable(true)
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_size([740.0, 580.0])
-            .min_size([560.0, 420.0])
-            .max_size([900.0, 720.0])
+            .default_size(default_size)
+            .min_size(min_size)
+            .max_size(max_size)
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                // The fields scroll; Options and the footer are pinned
+                // below it, so they are always visible whatever the
+                // window size. The reserves deliberately over-estimate
+                // the pinned sections: egui auto-expands a resizable
+                // window to fit its content, so under-reserving would
+                // grow the window frame by frame, while over-reserving
+                // only leaves a small gap at the bottom.
+                let avail = ui.available_size();
+                let notice_h = self
+                    .standalone
+                    .notice
+                    .as_ref()
+                    .map(|notice| {
+                        let chars_per_line = (avail.x / 7.5).max(40.0);
+                        let lines = (notice.chars().count() as f32 / chars_per_line)
+                            .ceil()
+                            .max(1.0);
+                        (lines * 15.0 + 8.0).min(52.0)
+                    })
+                    .unwrap_or(0.0);
+                let offline_chars = self
+                    .standalone
+                    .offline
+                    .as_ref()
+                    .map(|proj| 40 + proj.root.as_os_str().len())
+                    .unwrap_or(110);
+                let offline_h = ((offline_chars as f32 / (avail.x / 7.5).max(40.0)).ceil()
+                    * 15.0
+                    + 6.0)
+                    .min(40.0);
+                let body_h = (avail.y - (60.0 + offline_h + notice_h)).clamp(300.0, 620.0);
+                let right_w = (avail.x - 174.0).max(360.0);
+                // The Web single-file note wraps to two lines in a
+                // narrow pane, so it needs a taller Options reserve.
+                let web_note_extra = if right_w < 560.0
+                    && self.standalone.profiles[self.standalone.selected].platform()
+                        == TargetPlatform::Web
+                {
+                    18.0
+                } else {
+                    0.0
+                };
+                let fields_h = (body_h - 176.0 - web_note_extra).clamp(170.0, 470.0);
                 ui.horizontal_top(|ui| {
                     // Profile list
                     ui.vertical(|ui| {
@@ -1472,15 +1537,21 @@ impl Editor {
                         ui.strong("Profiles");
                         let names: Vec<String> =
                             self.standalone.profiles.iter().map(|p| p.name.clone()).collect();
-                        for (i, name) in names.iter().enumerate() {
-                            if ui
-                                .selectable_label(self.standalone.selected == i, name)
-                                .clicked()
-                            {
-                                self.standalone.selected = i;
-                                self.standalone.persist();
-                            }
-                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("export_profile_list")
+                            .max_height((body_h - 140.0).clamp(80.0, 480.0))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for (i, name) in names.iter().enumerate() {
+                                    if ui
+                                        .selectable_label(self.standalone.selected == i, name)
+                                        .clicked()
+                                    {
+                                        self.standalone.selected = i;
+                                        self.standalone.persist();
+                                    }
+                                }
+                            });
                         // Wrapped: Add + Remove + Duplicate do not fit
                         // the 150px profile column on one row.
                         ui.horizontal_wrapped(|ui| {
@@ -1537,48 +1608,68 @@ impl Editor {
                     // inheriting horizontal_top here is what stretched the
                     // checkbox row off the right edge of the window.
                     ui.vertical(|ui| {
+                        ui.set_width(right_w);
                         let sel = self.standalone.selected;
                         let p = &mut self.standalone.profiles[sel];
                         let mut changed = false;
                         egui::ScrollArea::vertical()
-                            .max_height(450.0)
-                            .auto_shrink([false, true])
+                            .id_salt("export_profile_fields_scroll")
+                            .max_height(fields_h)
+                            .auto_shrink([false, false])
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                            )
                             .show(ui, |ui| {
                                 ui.vertical(|ui| {
-                                    let field_w = (ui.available_width() - 165.0).clamp(180.0, 420.0);
+                                    // 155px label column + spacing + scrollbar.
+                                    let field_w = (right_w - 181.0).clamp(190.0, 470.0);
                                     egui::Grid::new("export_profile_fields")
                                         .num_columns(2)
-                                        .spacing([10.0, 6.0])
+                                        .spacing([10.0, 3.0])
                                         .show(ui, |ui| {
                                             fn row(
                                                 ui: &mut egui::Ui,
                                                 label: &str,
+                                                hint: Option<&str>,
                                                 v: &mut String,
                                                 w: f32,
                                                 changed: &mut bool,
                                             ) {
-                                                ui.label(label);
-                                                *changed |= ui
-                                                    .add(egui::TextEdit::singleline(v).desired_width(w))
-                                                    .changed();
+                                                let label_resp = ui.add_sized(
+                                                    [155.0, 20.0],
+                                                    egui::Label::new(label).wrap(),
+                                                );
+                                                if let Some(hint) = hint {
+                                                    let _ = label_resp.on_hover_text(hint);
+                                                }
+                                                let edit = ui.add(
+                                                    egui::TextEdit::singleline(v).desired_width(w),
+                                                );
+                                                *changed |= edit.changed();
+                                                if let Some(hint) = hint {
+                                                    let _ = edit.on_hover_text(hint);
+                                                }
                                                 ui.end_row();
                                             }
-                                            row(ui, "Profile name", &mut p.name, field_w, &mut changed);
-                                            row(ui, "Game name", &mut p.game_name, field_w, &mut changed);
-                                            row(ui, "Bundle / package id (Mac/Android, blank = auto)", &mut p.bundle_id, field_w, &mut changed);
-                                            row(ui, "Creator", &mut p.creator, field_w, &mut changed);
-                                            row(ui, "GameId", &mut p.game_id, field_w, &mut changed);
-                                            row(ui, "Main place id", &mut p.main_place_id, field_w, &mut changed);
-                                            row(ui, "Default UserId", &mut p.default_user_id, field_w, &mut changed);
-                                            row(ui, "Default username", &mut p.default_username, field_w, &mut changed);
-                                            row(ui, "Default display name", &mut p.default_display_name, field_w, &mut changed);
+                                            row(ui, "Profile name", None, &mut p.name, field_w, &mut changed);
+                                            row(ui, "Game name", None, &mut p.game_name, field_w, &mut changed);
+                                            row(ui, "Bundle / package id", Some("Mac/Android; blank = auto"), &mut p.bundle_id, field_w, &mut changed);
+                                            row(ui, "Creator", None, &mut p.creator, field_w, &mut changed);
+                                            row(ui, "GameId", None, &mut p.game_id, field_w, &mut changed);
+                                            row(ui, "Main place id", None, &mut p.main_place_id, field_w, &mut changed);
+                                            row(ui, "Default UserId", None, &mut p.default_user_id, field_w, &mut changed);
+                                            row(ui, "Default username", None, &mut p.default_username, field_w, &mut changed);
+                                            row(ui, "Default display name", None, &mut p.default_display_name, field_w, &mut changed);
                                             for (label, value, purpose) in [
                                                 ("Icon", &mut p.icon_path, crate::file_dialog::Purpose::ExportIcon),
                                                 ("Template path", &mut p.template_path, crate::file_dialog::Purpose::ExportTemplate),
                                                 ("Output folder", &mut p.output_dir, crate::file_dialog::Purpose::ExportOutputDir),
                                                 ("Contents folder", &mut p.contents_dir, crate::file_dialog::Purpose::ExportContentsDir),
                                             ] {
-                                                ui.label(label);
+                                                ui.add_sized(
+                                                    [155.0, 20.0],
+                                                    egui::Label::new(label).wrap(),
+                                                );
                                                 ui.horizontal(|ui| {
                                                     changed |= ui
                                                         .add(
@@ -1592,8 +1683,8 @@ impl Editor {
                                                 });
                                                 ui.end_row();
                                             }
-                                            ui.label("Platform");
-                                            egui::ComboBox::from_id_salt("export_platform")
+                                            ui.add_sized([155.0, 20.0], egui::Label::new("Platform").wrap());
+                                            egui::ComboBox::from_id_salt("export_platform").width(field_w)
                                                 .selected_text(p.platform.clone())
                                                 .show_ui(ui, |ui| {
                                                     for platform in TargetPlatform::ALL {
@@ -1615,9 +1706,9 @@ impl Editor {
                                                 p.single_file = true;
                                                 changed = true;
                                             }
-                                            ui.label("Template");
+                                            ui.add_sized([155.0, 20.0], egui::Label::new("Template").wrap());
                                             if platform.allows_server() {
-                                                egui::ComboBox::from_id_salt("export_template")
+                                                egui::ComboBox::from_id_salt("export_template").width(field_w)
                                                     .selected_text(p.template.clone())
                                                     .show_ui(ui, |ui| {
                                                         for v in ["Client", "Server"] {
@@ -1627,11 +1718,11 @@ impl Editor {
                                                         }
                                                     });
                                             } else {
-                                                ui.label("Client (Server is Windows/Linux only)");
+                                                ui.add_sized([field_w, 20.0], egui::Label::new("Client (Server is Windows/Linux only)").wrap());
                                             }
                                             ui.end_row();
-                                            ui.label("Teleport mode");
-                                            egui::ComboBox::from_id_salt("export_teleport")
+                                            ui.add_sized([155.0, 20.0], egui::Label::new("Teleport mode").wrap());
+                                            egui::ComboBox::from_id_salt("export_teleport").width(field_w)
                                                 .selected_text(match p.teleport_mode.as_str() {
                                                     "HostTeleportsAll" => "Host teleports all",
                                                     "LocalTeleport" => "Local teleport",
@@ -1654,67 +1745,61 @@ impl Editor {
                                                 });
                                             ui.end_row();
                                         });
-                                    ui.add_space(10.0);
-                                    ui.strong("Options");
-                                    egui::Grid::new("export_profile_options")
-                                        .num_columns(2)
-                                        .spacing([18.0, 6.0])
-                                        .show(ui, |ui| {
-                                            changed |= ui
-                                                .checkbox(&mut p.allow_multiplayer, "Allow multiplayer")
-                                                .changed();
-                                            // Mac/Android: single-file toggle
-                                            // forced on and disabled. Web: no
-                                            // folder toggle at all (always one
-                                            // .html file).
-                                            match p.platform() {
-                                                TargetPlatform::Web => {
-                                                    ui.label("Single .html file (hosting disabled: Play offline only, Connect greyed)");
-                                                }
-                                                TargetPlatform::Mac => {
-                                                    ui.add_enabled(
-                                                        false,
-                                                        egui::Checkbox::new(
-                                                            &mut true,
-                                                            "Single-file .app bundle",
-                                                        ),
-                                                    );
-                                                }
-                                                TargetPlatform::Android => {
-                                                    ui.add_enabled(
-                                                        false,
-                                                        egui::Checkbox::new(
-                                                            &mut true,
-                                                            "Single signed .apk (all ABIs)",
-                                                        ),
-                                                    );
-                                                }
-                                                _ => {
-                                                    changed |= ui
-                                                        .checkbox(
-                                                            &mut p.single_file,
-                                                            "Single-file executable",
-                                                        )
-                                                        .changed();
-                                                }
-                                            }
-                                            ui.end_row();
-                                            changed |= ui
-                                                .checkbox(
-                                                    &mut p.allow_config_identity,
-                                                    "Allow changing identity in Config",
-                                                )
-                                                .changed();
-                                            ui.end_row();
-                                        });
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        "Places are always embedded in the executable, \
-                                         scripts are always compiled to bytecode, and the \
-                                         payload is always encrypted / obfuscated.",
-                                    );
                                 });
                             });
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.strong("Options");
+                        changed |= ui
+                            .checkbox(&mut p.allow_multiplayer, "Allow multiplayer")
+                            .changed();
+                        // Mac/Android: single-file toggle forced on and
+                        // disabled. Web: no folder toggle at all (always
+                        // one .html file).
+                        match p.platform() {
+                            TargetPlatform::Web => {
+                                ui.add(
+                                    egui::Label::new(
+                                        "Single .html file (hosting disabled: Play offline only, Connect greyed)",
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            TargetPlatform::Mac => {
+                                ui.add_enabled(
+                                    false,
+                                    egui::Checkbox::new(&mut true, "Single-file .app bundle"),
+                                );
+                            }
+                            TargetPlatform::Android => {
+                                ui.add_enabled(
+                                    false,
+                                    egui::Checkbox::new(
+                                        &mut true,
+                                        "Single signed .apk (all ABIs)",
+                                    ),
+                                );
+                            }
+                            _ => {
+                                changed |= ui
+                                    .checkbox(&mut p.single_file, "Single-file executable")
+                                    .changed();
+                            }
+                        }
+                        changed |= ui
+                            .checkbox(
+                                &mut p.allow_config_identity,
+                                "Allow changing identity in Config",
+                            )
+                            .changed();
+                        changed |= ui.checkbox(&mut p.debug_logs, "Debug logs").changed();
+                        ui.add(
+                            egui::Label::new(
+                                "Places are always embedded, scripts always bytecode-compiled, \
+                                 and the payload always encrypted / obfuscated.",
+                            )
+                            .wrap(),
+                        );
                         if changed {
                             self.standalone.persist();
                         }
@@ -1722,16 +1807,30 @@ impl Editor {
                 });
                 ui.separator();
                 if let Some(proj) = &self.standalone.offline {
-                    ui.label(format!(
-                        "Offline project: {} ({} place(s), all packed)",
-                        proj.root.display(),
-                        proj.places.len()
-                    ));
+                    ui.add(
+                        egui::Label::new(format!(
+                            "Offline project: {} ({} place(s), all packed)",
+                            proj.root.display(),
+                            proj.places.len()
+                        ))
+                        .wrap(),
+                    );
                 } else {
-                    ui.label("No offline project open. Save as Offline Project first; standalones only export from an offline project.");
+                    ui.add(
+                        egui::Label::new(
+                            "No offline project open. Save as Offline Project first; standalones only export from an offline project.",
+                        )
+                        .wrap(),
+                    );
                 }
                 if let Some(notice) = &self.standalone.notice {
-                    ui.add(egui::Label::new(notice.clone()).wrap());
+                    egui::ScrollArea::vertical()
+                        .id_salt("export_profile_notice")
+                        .max_height(52.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(notice.clone()).wrap());
+                        });
                 }
                 ui.horizontal(|ui| {
                     let can_export = !busy && self.standalone.offline.is_some();

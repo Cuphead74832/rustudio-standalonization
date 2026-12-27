@@ -78,6 +78,7 @@ fn main() {
             "--single-file" => profile.single_file = true,
             "--icon" => profile.icon_path = Some(PathBuf::from(next(&args, &mut i))),
             "--no-multiplayer" => profile.allow_multiplayer = false,
+            "--debug-logs" => profile.debug_logs = true,
             // Removed opt-outs: accepted so old scripts keep working,
             // but ignored — embedding, bytecode and obfuscation are
             // mandatory.

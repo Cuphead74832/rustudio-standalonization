@@ -249,6 +249,11 @@ pub struct ExportProfile {
     pub allow_config_identity: bool,
     /// When false, the main menu has no Play/Connect buttons.
     pub allow_multiplayer: bool,
+    /// Write `standalone.log` beside the exe (teleport/join phase
+    /// diagnostics). Disabled by default: a default export creates no
+    /// log file. Phase lines still go to stderr either way.
+    #[serde(default)]
+    pub debug_logs: bool,
     /// Embed assets and contents in the exe payload instead of writing a
     /// `contents/` folder beside it. DataStores still live beside the exe.
     pub single_file: bool,
@@ -311,6 +316,7 @@ impl Default for ExportProfile {
             default_display_name: "Player".to_string(),
             allow_config_identity: true,
             allow_multiplayer: true,
+            debug_logs: false,
             single_file: false,
             embed_places: true,
             bytecode_scripts: true,

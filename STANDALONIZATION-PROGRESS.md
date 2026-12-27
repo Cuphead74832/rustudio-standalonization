@@ -184,3 +184,42 @@ Evidence: standalone 27 tests, recv regression, guest teleport
 there-and-back, UserId tests, Linux release, Windows clang/lld
 release no mingw DLL imports. Maintainer-name grep zero.
 Not client-verified.
+
+## Edit round 6 (2026-12-27)
+1 Export Profiles Options pinned visible (fields scroll, Options +
+footer pinned, window clamped to screen); Debug logs checkbox added,
+off by default, gates standalone.log creation/writes (stderr kept).
+2 Web key slot: standalone crate was dead-code-eliminated from wasm
+(no reachable reference); web entry anchors slot, sentinel tail,
+sentinel-validated wasm patcher, build-web.sh verifies shipped
+bytes; Android helper libs without slots skipped. Web template
+rebuild required (Actions). Verified here: dev wasm rebuilt with
+marker+sentinel present, glue kept anchor, test project Web export
+produced one .html with patched nonzero key shares.
+3 Client teleport disconnect/reconnect (client only, host
+unchanged): hello v2 declares target place + arrival data; host
+pending joins route to that instance (created if needed, kept
+alive for reconnect); guest disconnects, Teleporting screen,
+reconnects as fresh join; failure -> menu + message. Tests:
+hello target, debug-log gate, guest teleport there-and-back,
+standalone crate 31 tests. Real UDP/Windows still maintainer test.
+Source-only delivery; maintainer recompiles via Actions.
+
+## Edit round 7 (2026-12-27)
+Web export booted the studio: payload accessor existed but nothing
+called it. Now web entry detects payload globals and boots the
+standalone shell (crates/rustudio-web/src/standalone_app.rs): menu
+with Play/Connect greyed, Play Offline + Config, logo/name/creator/
+icon, loading screens, offline teleport between payload places,
+assets only from bundled contents/gameasseting in memory,
+IsStudio false. Identity/places registered in rustudio-player
+standalone (wasm), offline teleport enabled on wasm. Engine gained
+DataStore key/value storage callbacks; web wires IndexedDB
+(savefile names as keys, lazy first-write creation) + Config +
+generated 10-digit UserId persistence. Payload decode error ->
+standalone error screen, never studio; no payload -> studio as
+before. Evidence: wasm + native checks green, standalone 31 tests,
+release web template rebuilt (key slot verified), test project
+re-exported one TESTGAME.html. Headless Chrome in this VM refuses
+startup (WebGL domain policy), so menu render is not screenshot-
+verified here; maintainer browser test decides.

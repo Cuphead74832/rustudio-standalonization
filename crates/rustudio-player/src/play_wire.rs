@@ -263,6 +263,23 @@ pub(super) enum ToHost {
         display_name: String,
         user_id: i64,
     },
+    /// Standalone guest identity + join target. `target_place_id` is
+    /// the place instance the guest asks to join (0 = main place):
+    /// a client teleport disconnects, shows the Teleporting screen,
+    /// and reconnects declaring the destination place here, so the
+    /// host routes the fresh join straight to that instance and the
+    /// disconnect guarantees the old place fully unloaded.
+    /// `source_place_id`/`data_json`/`reserved` carry the teleport
+    /// arrival (join data) across the reconnect.
+    StandaloneHelloV2 {
+        username: String,
+        display_name: String,
+        user_id: i64,
+        target_place_id: u64,
+        source_place_id: u64,
+        data_json: Option<String>,
+        reserved: bool,
+    },
     /// A standalone guest's client-side TeleportService call, forwarded to
     /// the host (which owns every place instance).
     StandaloneTeleport {

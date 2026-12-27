@@ -33,9 +33,12 @@
 //! `<PlaceId>.rbxl` from the payload with a loading screen. Multiplayer
 //! default (MultiInstance, also the only server-template mode): the host
 //! runs a separate replication instance per place on the same
-//! listener/port; a teleported guest rejoins that instance on the same
-//! connection exactly like a normal join (existing replication
-//! untouched), and empty instances unload. HostTeleportsAll moves
+//! listener/port; a teleported guest disconnects, shows the
+//! Teleporting screen, and reconnects declaring the destination
+//! place in its hello handshake, joining that instance exactly like
+//! a normal join (existing replication untouched; the disconnect
+//! guarantees the old place fully unloads), and empty instances
+//! unload. HostTeleportsAll moves
 //! everyone with the host and rejects other teleports; LocalTeleport
 //! loads the place locally for the teleported player while the
 //! connection stays open for the return (other players who teleport to
@@ -50,20 +53,87 @@
 //! identity across launches (a Config edit overrides it).
 
 #[cfg(target_arch = "wasm32")]
-mod stub {
+mod web {
+    //! Web standalone registry: the web shell (`rustudio-web`) owns
+    //! the menu/config/payload boot and registers the established
+    //! identity and the payload's places here, so Play sessions get
+    //! the same identity and offline-teleport destination lookup the
+    //! native shell provides. No hosting/connecting exists on web.
+    use std::sync::{Mutex, OnceLock};
+
+    use rustudio_core::doc::Document;
+
     use crate::game::Game;
-    pub fn local_identity() -> Option<(String, String, i64)> {
-        None
+
+    pub type Identity = (String, String, i64);
+
+    struct WebStandalone {
+        identity: Identity,
+        places: Vec<(u64, String, Vec<u8>)>,
     }
-    pub fn slot_identity(_game: &Game) -> Option<(String, String, i64)> {
-        None
+
+    static WEB: OnceLock<Mutex<Option<WebStandalone>>> = OnceLock::new();
+
+    fn cell() -> &'static Mutex<Option<WebStandalone>> {
+        WEB.get_or_init(|| Mutex::new(None))
     }
+
+    /// Enters web standalone mode with the established identity and
+    /// every payload place (place_id, file name, rbxl bytes).
+    pub fn set_web_standalone(identity: Identity, places: Vec<(u64, String, Vec<u8>)>) {
+        *cell().lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(WebStandalone { identity, places });
+    }
+
+    /// Config saved a new identity: Play sessions from now on use it.
+    pub fn set_web_identity(identity: Identity) {
+        if let Some(web) = cell().lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            web.identity = identity;
+        }
+    }
+
+    pub fn local_identity() -> Option<Identity> {
+        cell()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|web| web.identity.clone())
+    }
+
+    pub fn slot_identity(_game: &Game) -> Option<Identity> {
+        local_identity()
+    }
+
     pub fn is_active() -> bool {
-        false
+        cell()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    pub fn place_exists(place_id: u64) -> bool {
+        cell()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|web| web.places.iter().any(|(id, _, _)| *id == place_id))
+    }
+
+    pub fn place_document(place_id: u64) -> Option<Document> {
+        let (name, bytes) = {
+            let guard = cell().lock().unwrap_or_else(|e| e.into_inner());
+            let (_, name, bytes) = guard
+                .as_ref()?
+                .places
+                .iter()
+                .find(|(id, _, _)| *id == place_id)?;
+            (name.clone(), bytes.clone())
+        };
+        Document::from_place_bytes(&bytes, name).ok()
     }
 }
 #[cfg(target_arch = "wasm32")]
-pub use stub::*;
+pub use web::*;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
@@ -201,9 +271,9 @@ mod imp {
         }
     }
 
-    /// Timestamped teleport phase diagnostic: stderr plus
-    /// `standalone.log` beside the exe (best effort, read-only
-    /// tolerant like the config).
+    /// Timestamped teleport phase diagnostic: always stderr, plus
+    /// `standalone.log` beside the exe only when the export profile
+    /// enabled Debug logs (best effort, read-only tolerant).
     fn teleport_log(rt: &Runtime, phase: &str) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -211,6 +281,9 @@ mod imp {
             .unwrap_or(0);
         let line = format!("[teleport {now}] {phase}");
         eprintln!("{line}");
+        if !rt.debug_logs {
+            return;
+        }
         use std::io::Write as _;
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
@@ -229,6 +302,7 @@ mod imp {
         default_identity: Identity,
         allow_config_identity: bool,
         allow_multiplayer: bool,
+        debug_logs: bool,
         single_file: bool,
         template: TemplateKind,
         teleport_mode: TeleportMode,
@@ -627,6 +701,7 @@ mod imp {
             default_identity: (username, display, default_user_id),
             allow_config_identity: profile.allow_config_identity,
             allow_multiplayer: profile.allow_multiplayer,
+            debug_logs: profile.debug_logs,
             single_file: profile.single_file,
             template: profile.template,
             teleport_mode: profile.teleport_mode,
@@ -643,7 +718,7 @@ mod imp {
         if generated_now {
             save_config(&rt);
         }
-        crate::play::network::set_phase_log_file(rt.exe_dir.join("standalone.log"));
+        crate::play::network::set_phase_log_file(rt.debug_logs.then(|| rt.exe_dir.join("standalone.log")));
         *RUNTIME
             .get_or_init(|| RwLock::new(None))
             .write()
@@ -702,6 +777,11 @@ mod imp {
         local: bool,
         /// LocalTeleport solo copy (no networking for this place).
         solo_local: bool,
+        /// Keep an empty instance alive until this instant: a
+        /// teleport destination created for guests who are about to
+        /// disconnect and reconnect into it must not unload in the
+        /// gap before their fresh join arrives.
+        keep_until: Option<Instant>,
     }
 
     struct Limbo {
@@ -725,6 +805,9 @@ mod imp {
         /// teleports are never parked here (the guest gates its own
         /// loading screen). (source instance, request, parked at)
         pending_teleports: Vec<(u64, Request, Instant)>,
+        /// Accepted links waiting for their hello handshake, which
+        /// declares the target place instance to route the join to.
+        pending_joins: Vec<(Peer, Instant)>,
     }
 
     fn live_ids(rt: &Runtime, place_id: u64) -> Option<(u64, u64)> {
@@ -823,6 +906,7 @@ mod imp {
                 peers: Vec::new(),
                 local: solo,
                 solo_local: false,
+                keep_until: Some(Instant::now() + Duration::from_secs(60)),
             });
             Some(id)
         }
@@ -845,35 +929,90 @@ mod imp {
         fn accept_new(&mut self, rt: &Runtime, rendered: &mut Game, host: &mut dyn GameHost) {
             while let Some(link) = self.listener.accept() {
                 let peer_addr = link.remote_addr();
-                let Some(main_id) = self.ensure_main(rt, host) else {
-                    eprintln!("Standalone server: dropped join from {peer_addr} (no main instance)");
+                teleport_log(rt, &format!("join connection from {peer_addr}, waiting for hello"));
+                self.pending_joins
+                    .push((Peer::rejoin(0, PeerLink::Quic(link), None, false), Instant::now()));
+            }
+            self.poll_pending_joins(rt, rendered, host);
+        }
+
+        /// Routes pending joins once their hello arrives: the hello
+        /// declares the target place ("take me to that instance"),
+        /// so a client teleport reconnect lands directly in the
+        /// destination instance as a fresh normal join.
+        fn poll_pending_joins(&mut self, rt: &Runtime, rendered: &mut Game, host: &mut dyn GameHost) {
+            let mut i = 0;
+            while i < self.pending_joins.len() {
+                if self.pending_joins[i].1.elapsed() > Duration::from_secs(15) {
+                    teleport_log(rt, "pending join dropped (no hello in 15s)");
+                    self.pending_joins.remove(i);
                     continue;
-                };
-                let idx = self.instance(main_id).expect("main instance");
-                if self.is_rendered(idx) {
-                    match rendered.add_play_slot(host, true) {
-                        Some(slot) => {
-                            let cid = rendered.play.as_ref().map(|s| s.client_ids[slot]).unwrap_or(0);
-                            self.instances[idx].peers.push(Peer::rejoin(cid, PeerLink::Quic(link), None, false));
-                            rendered.info(format!("Player connecting from {peer_addr}"));
+                }
+                match self.pending_joins[i].0.poll_hello_full() {
+                    Ok(Some(hello)) => {
+                        let (peer, _) = self.pending_joins.remove(i);
+                        let target = if hello.target_place_id == 0 {
+                            rt.main_place_id
+                        } else {
+                            hello.target_place_id
+                        };
+                        if !place_exists(target) {
+                            teleport_log(
+                                rt,
+                                &format!("join rejected: place {target} is not part of this game"),
+                            );
+                            let _ = peer.send_teleport(crate::play::network::StandaloneTeleport {
+                                place_id: target,
+                                source_place_id: hello.source_place_id,
+                                data_json: None,
+                                reserved: false,
+                                load_local: false,
+                                failed: Some(format!("place {target} is not part of this game")),
+                            });
+                            continue;
                         }
-                        None => eprintln!(
-                            "Standalone server: dropped join from {peer_addr} (could not add a player slot)"
-                        ),
+                        if hello.source_place_id != 0 || hello.data_json.is_some() {
+                            rustudio_engine::play_teleport::set_arrival(Some(Arrival {
+                                source_place_id: hello.source_place_id,
+                                source_universe_id: rt.game_id,
+                                data_json: hello.data_json.clone(),
+                                members: None,
+                            }));
+                        }
+                        let dest = if target == rt.main_place_id {
+                            self.ensure_main(rt, host)
+                        } else {
+                            self.hosted_place(target, u64::MAX)
+                                .or_else(|| self.create_instance(rt, target, host, false))
+                        };
+                        match dest {
+                            Some(dest) => {
+                                teleport_log(
+                                    rt,
+                                    &format!(
+                                        "join routed to place {target} instance {dest} ({} UserId {})",
+                                        hello.identity.0, hello.identity.2
+                                    ),
+                                );
+                                if self
+                                    .add_peer_to(dest, rendered, host, peer, Some(hello.identity))
+                                    .is_none()
+                                {
+                                    teleport_log(rt, "join routed but could not add a player slot");
+                                }
+                            }
+                            None => {
+                                teleport_log(
+                                    rt,
+                                    &format!("join dropped: could not start place {target}"),
+                                );
+                            }
+                        }
                     }
-                } else {
-                    let mut game = self.instances[idx].game.take().expect("instance game");
-                    let slot = game.add_play_slot(host, true);
-                    if let Some(slot) = slot {
-                        let cid = game.play.as_ref().map(|s| s.client_ids[slot]).unwrap_or(0);
-                        self.instances[idx].peers.push(Peer::rejoin(cid, PeerLink::Quic(link), None, false));
-                        game.info(format!("Player connecting from {peer_addr}"));
-                    } else {
-                        eprintln!(
-                            "Standalone server: dropped join from {peer_addr} (could not add a player slot)"
-                        );
+                    Ok(None) => i += 1,
+                    Err(_) => {
+                        self.pending_joins.remove(i);
                     }
-                    self.instances[idx].game = Some(game);
                 }
             }
         }
@@ -1068,6 +1207,7 @@ mod imp {
                 let keep = inst.id == self.rendered_id
                     || inst.local
                     || clients > 0
+                    || inst.keep_until.is_some_and(|until| Instant::now() < until)
                     || (!self.has_local && inst.place_id == rt.main_place_id && !inst.solo_local);
                 if keep {
                     i += 1;
@@ -1143,6 +1283,7 @@ mod imp {
                         peers: Vec::new(),
                         local: true,
                         solo_local: true,
+                        keep_until: None,
                     });
                     (id, game, true)
                 }
@@ -1179,9 +1320,10 @@ mod imp {
             true
         }
 
-        /// Moves one guest peer from its instance to `dest_id`, sending
-        /// the teleport instruction first so the fresh join snapshot
-        /// follows it on the same connection.
+        /// Moves one guest peer out of its instance toward `dest_id`:
+        /// sends the teleport instruction, then drops the peer; the
+        /// guest disconnects and reconnects declaring the destination
+        /// place in its hello, joining `dest_id` as a fresh join.
         fn move_peer(
             &mut self,
             rendered: &mut Game,
@@ -1233,7 +1375,15 @@ mod imp {
                     from_place: req.source_place_id,
                 });
             } else {
-                self.add_peer_to(dest_id, rendered, host, peer, identity);
+                // Client teleport by disconnect/reconnect: the notice
+                // above told the guest the destination place; it now
+                // disconnects (guaranteeing full unload), shows the
+                // Teleporting screen, and reconnects declaring that
+                // place in its hello, which routes the fresh join to
+                // dest_id's instance. The old peer/link is dropped
+                // here; dest_id is kept alive for the reconnect.
+                let _ = (dest_id, identity);
+                drop(peer);
             }
         }
 
@@ -1364,6 +1514,7 @@ mod imp {
                             peers: Vec::new(),
                             local: false,
                             solo_local: false,
+                            keep_until: Some(Instant::now() + Duration::from_secs(60)),
                         });
                         id
                     } else {
@@ -1473,6 +1624,12 @@ mod imp {
         icon: Option<egui::TextureHandle>,
         icon_tried: bool,
         guest_local_return: u64,
+        /// Server address of the current guest connection, kept so a
+        /// client teleport can disconnect and reconnect to it
+        /// declaring the destination place in the hello.
+        guest_addr: Option<SocketAddr>,
+        /// Place the guest is currently in (source for teleports).
+        guest_place_id: u64,
         /// Loading-screen minimum-display gate (teleports).
         loading_gate: LoadingGate,
         /// A join/teleport is in progress: loading must not clear
@@ -1533,6 +1690,8 @@ mod imp {
                 icon: None,
                 icon_tried: false,
                 guest_local_return: 0,
+                guest_addr: None,
+                guest_place_id: 0,
                 loading_gate: LoadingGate::new(),
                 join_pending: false,
                 join_armed: false,
@@ -1636,6 +1795,8 @@ mod imp {
                 manager.shutdown(game, host);
             }
             self.guest = None;
+            self.guest_addr = None;
+            self.guest_place_id = 0;
             if game.is_playing() {
                 game.stop_play(host);
             }
@@ -1711,6 +1872,7 @@ mod imp {
                     peers: Vec::new(),
                     local: true,
                     solo_local: false,
+                    keep_until: None,
                 }],
                 limbo: Vec::new(),
                 next_id: 2,
@@ -1718,6 +1880,7 @@ mod imp {
                 has_local: true,
                 port,
                 pending_teleports: Vec::new(),
+                pending_joins: Vec::new(),
             });
             self.kind = Kind::Host;
             self.screen = Screen::InGame;
@@ -1760,6 +1923,8 @@ mod imp {
             match Network::connect_standalone(addr, bearer_key(&self.rt), identity) {
                 Ok(network) => {
                     self.reset_doc(game, self.rt.main_place_id);
+                    self.guest_addr = Some(addr);
+                    self.guest_place_id = self.rt.main_place_id;
                     self.guest = Some(network);
                     self.kind = Kind::Guest;
                     self.screen = Screen::InGame;
@@ -1944,6 +2109,21 @@ mod imp {
                             self.phase_log(&format!(
                                 "guest teleport request released after loading (place {place_id})"
                             ));
+                            if self.rt.teleport_mode == TeleportMode::MultiInstance {
+                                // Client-only teleport: disconnect and
+                                // reconnect declaring the destination
+                                // place; no in-connection migration.
+                                let source = self.guest_place_id;
+                                self.reconnect_to_place(
+                                    game,
+                                    host,
+                                    place_id,
+                                    source,
+                                    data_json,
+                                    reserved,
+                                );
+                                return;
+                            }
                             if let Some(guest) = self.guest.as_mut() {
                                 let _ = guest.standalone_teleport_request(
                                     place_id,
@@ -2009,27 +2189,15 @@ mod imp {
                     // still-open connection instead of loading locally.
                     if self.parked_return.is_some() && self.loading_gate_met() {
                         let req = self.parked_return.take().expect("parked return");
-                        rustudio_engine::play_teleport::set_arrival(Some(Arrival::of(&req)));
-                        game.stop_play(host);
-                        self.reset_doc(game, req.place_id);
-                        let identity = config_identity(&self.rt);
-                        let rejoined = self
-                            .guest
-                            .as_mut()
-                            .map(|g| g.standalone_rejoin(identity));
-                        match rejoined {
-                            Some(Ok(())) => {
-                                self.kind = Kind::Guest;
-                                self.show_loading("Teleporting", TELEPORT_MIN_LOADING);
-                                self.join_pending = true;
-                                self.join_armed = true;
-                                // standalone_rejoin logs the hello.
-                            }
-                            _ => {
-                                self.notice = Some("Connection to the server was lost.".into());
-                                self.to_menu(game, host);
-                            }
-                        }
+                        let source = self.guest_local_return;
+                        self.reconnect_to_place(
+                            game,
+                            host,
+                            req.place_id,
+                            source,
+                            req.data_json.clone(),
+                            req.reserved,
+                        );
                         return;
                     }
                     if self.parked_return.is_none() {
@@ -2085,10 +2253,81 @@ mod imp {
             }
         }
 
+        /// Client teleport by disconnect/reconnect: drop the current
+        /// connection and session (guaranteeing the old place fully
+        /// unloads), keep the Teleporting screen up, and reconnect to
+        /// the same server declaring the destination place in the
+        /// hello handshake so the host routes the fresh join to that
+        /// instance. Failure returns to the menu with a message.
+        fn reconnect_to_place(
+            &mut self,
+            game: &mut Game,
+            host: &mut dyn GameHost,
+            place_id: u64,
+            source_place_id: u64,
+            data_json: Option<String>,
+            reserved: bool,
+        ) {
+            self.show_loading("Teleporting", TELEPORT_MIN_LOADING);
+            rustudio_engine::play_teleport::set_in_flight(true);
+            self.join_pending = true;
+            self.join_armed = false;
+            let Some(addr) = self.guest_addr else {
+                self.notice = Some("Teleport failed: no server connection to reconnect to.".into());
+                self.to_menu(game, host);
+                return;
+            };
+            self.phase_log(&format!(
+                "client teleport: disconnecting from place {source_place_id}, reconnecting to {addr} declaring place {place_id}"
+            ));
+            // Disconnect first: dropping the guest link and stopping
+            // the session unloads everything from the old place.
+            self.guest = None;
+            if game.is_playing() {
+                game.stop_play(host);
+            }
+            rustudio_engine::play_teleport::set_arrival(Some(Arrival {
+                source_place_id,
+                source_universe_id: self.rt.game_id,
+                data_json: data_json.clone(),
+                members: None,
+            }));
+            if !self.reset_doc(game, place_id) {
+                self.notice = Some(format!("Place {place_id} is missing from the standalone."));
+                self.to_menu(game, host);
+                return;
+            }
+            let identity = config_identity(&self.rt);
+            match Network::connect_standalone_to(
+                addr,
+                bearer_key(&self.rt),
+                identity,
+                place_id,
+                source_place_id,
+                data_json,
+                reserved,
+            ) {
+                Ok(network) => {
+                    self.guest = Some(network);
+                    self.guest_place_id = place_id;
+                    self.kind = Kind::Guest;
+                    self.screen = Screen::InGame;
+                    self.join_armed = true;
+                    self.phase_log(&format!(
+                        "client teleport: reconnected, waiting for destination join (place {place_id})"
+                    ));
+                }
+                Err(e) => {
+                    self.notice = Some(format!("Teleport failed: could not reconnect to {addr}: {e}"));
+                    self.to_menu(game, host);
+                }
+            }
+        }
+
         fn on_guest_teleport(
             &mut self,
             game: &mut Game,
-            _host: &mut dyn GameHost,
+            host: &mut dyn GameHost,
             tp: crate::play::network::StandaloneTeleport,
         ) {
             self.phase_log(&format!(
@@ -2119,19 +2358,25 @@ mod imp {
                 self.join_armed = false;
                 self.parked_notice = Some(tp);
             } else {
-                // Server-initiated (or our forwarded request): the
-                // destination snapshot is on its way over the same
-                // connection and the old session is already dropped.
-                // Loading clears only when the destination has joined
-                // AND the minimum display has passed.
-                rustudio_engine::play_teleport::set_in_flight(true);
-                self.show_loading("Teleporting", TELEPORT_MIN_LOADING);
-                self.join_pending = true;
-                self.join_armed = true;
-                self.phase_log(&format!(
-                    "waiting for destination join (place {})",
-                    tp.place_id
-                ));
+                // Server-initiated (or our forwarded request):
+                // disconnect and reconnect declaring the destination
+                // place in the hello. The disconnect guarantees the
+                // old place fully unloads; the Teleporting screen
+                // stays up until the destination joins and the
+                // minimum display has passed.
+                let source = if tp.source_place_id != 0 {
+                    tp.source_place_id
+                } else {
+                    self.guest_place_id
+                };
+                self.reconnect_to_place(
+                    game,
+                    host,
+                    tp.place_id,
+                    source,
+                    tp.data_json.clone(),
+                    tp.reserved,
+                );
             }
         }
 
@@ -2484,6 +2729,7 @@ mod imp {
                     peers: Vec::new(),
                     local: false,
                     solo_local: false,
+                    keep_until: None,
                 }],
                 limbo: Vec::new(),
                 next_id: 2,
@@ -2491,6 +2737,7 @@ mod imp {
                 has_local: false,
                 port,
                 pending_teleports: Vec::new(),
+                pending_joins: Vec::new(),
             };
             let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
             std::thread::spawn(move || {
@@ -2593,6 +2840,7 @@ mod imp {
                 default_identity: ("Default".into(), "Default Display".into(), 100),
                 allow_config_identity: allow_config,
                 allow_multiplayer: true,
+                debug_logs: false,
                 single_file: true,
                 template: TemplateKind::Client,
                 teleport_mode: TeleportMode::MultiInstance,
@@ -2715,6 +2963,31 @@ mod imp {
             // Zero minimum (joining/leaving) never blocks.
             gate.show(Duration::ZERO, t0);
             assert!(gate.met(t0));
+        }
+
+        #[test]
+        fn debug_logs_gate_standalone_log_file() {
+            let dir = std::env::temp_dir().join(format!(
+                "rustudio-debug-logs-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut rt = runtime(true, Config::default());
+            rt.exe_dir = dir.clone();
+            // Default (Debug logs off): no file is created.
+            teleport_log(&rt, "default export phase");
+            assert!(!dir.join("standalone.log").exists());
+            // Enabled: the file is created and written.
+            rt.debug_logs = true;
+            teleport_log(&rt, "debug export phase");
+            let text = std::fs::read_to_string(dir.join("standalone.log")).unwrap();
+            assert!(text.contains("debug export phase"), "{text}");
+            assert!(!text.contains("default export phase"), "{text}");
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]

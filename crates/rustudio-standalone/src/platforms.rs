@@ -30,14 +30,18 @@
 //!   (`play_offline_only`/`connect_greyed`).
 //! - **Android**: the template APK (every ABI's native lib inside)
 //!   with the payload frame injected as `assets/standalone-payload.bin`,
-//!   the key slot patched in every `lib/<abi>/*.so`, the manifest
+//!   the key slot patched in the main native lib of every ABI
+//!   (helper libs like `libc++_shared.so` carry no slot), the manifest
 //!   package/label rewritten to the game's, old signature files
 //!   stripped, entries zipaligned on write, then signed with this
 //!   computer's per-installation key via `apksigner` (see
 //!   [`crate::signing`]). The runtime reads the asset and opens it
 //!   against its own native lib bytes.
 
-use crate::payload::{embed_payload_in_carrier_bytes, pack_payload, patch_payload_key_slot};
+use crate::payload::{
+    embed_payload_in_carrier_bytes, has_key_slot_marker, pack_payload, patch_payload_key_slot,
+    patch_payload_key_slot_in_wasm,
+};
 use crate::zipfile::{read_zip, write_zip, ZipEntry};
 use crate::{ExportProfile, Payload, PayloadKey};
 use std::path::{Path, PathBuf};
@@ -55,6 +59,12 @@ pub const WEB_PAYLOAD_GLOBAL: &str = "__RUSTUDIO_STANDALONE_PAYLOAD__";
 pub const ANDROID_TEMPLATE_PACKAGE: &str = "org.rustudio.standalone.template";
 /// Placeholder app label in the Android template manifest.
 pub const ANDROID_TEMPLATE_LABEL: &str = "Rustudio Standalone Template";
+/// The Android template's main native lib (one per ABI), the one
+/// that links the standalone crate and must carry the key slot.
+/// Helper libs shipped beside it (e.g. `libc++_shared.so`, copied in
+/// by `tools/standalone/build-android.sh` when the main lib needs
+/// it) never carry a slot and are left alone at export.
+pub const ANDROID_MAIN_LIB: &str = "librustudio_android.so";
 
 fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;")
@@ -377,8 +387,12 @@ pub fn assemble_web_html(
         ));
     }
     // Patch the session key into the wasm's key slot; the frame
-    // itself travels separately (see module docs).
-    patch_payload_key_slot(&mut wasm, key)?;
+    // itself travels separately (see module docs). The wasm finder
+    // requires the slot's sentinel tail: without it the zero shares
+    // may have been trimmed from the data segment and the bytes
+    // after the marker are not provably patchable.
+    patch_payload_key_slot_in_wasm(&mut wasm, key)
+        .map_err(|e| format!("Web template {}: {e}", template_path.display()))?;
     let frame = pack_payload(payload, Some(key))?;
 
     let game = if profile.game_name.trim().is_empty() {
@@ -670,7 +684,8 @@ fn rewrite_axml_strings(
 
 /// Injects the payload into template APK bytes and returns the
 /// unsigned, zipaligned APK ready for `apksigner`: payload asset in,
-/// key slot patched in every native lib, manifest package/label
+/// key slot patched in the main native lib of every ABI
+/// (slotless helper libs skipped), manifest package/label
 /// rewritten, launcher icons replaced when the profile has a PNG
 /// icon, previous signature files stripped. Split from signing so
 /// it is unit-testable without a JDK/Android SDK.
@@ -711,11 +726,19 @@ pub fn inject_apk_payload(
             continue; // replaced below
         }
         if name.starts_with("lib/") && name.ends_with(".so") {
-            patch_payload_key_slot(&mut entry.data, key).map_err(|e| {
-                format!("Android template native lib {name}: {e}")
-            })?;
+            // Patch every lib that carries a slot (the main lib, one
+            // per ABI). Helper libs without a marker
+            // (libc++_shared.so) are skipped, but the main lib
+            // missing its slot is a broken template, not a skip:
+            // the runtime opens the payload against that lib.
+            let is_main_lib = name.rsplit('/').next() == Some(ANDROID_MAIN_LIB);
+            if is_main_lib || has_key_slot_marker(&entry.data) {
+                patch_payload_key_slot(&mut entry.data, key).map_err(|e| {
+                    format!("Android template native lib {name}: {e}")
+                })?;
+                libs_patched += 1;
+            }
             entry.stored = true; // page-aligned on write
-            libs_patched += 1;
         } else if name == "AndroidManifest.xml" {
             manifest_seen = true;
             let (rewritten, changed) = rewrite_axml_strings(
@@ -747,8 +770,9 @@ pub fn inject_apk_payload(
     }
     if libs_patched == 0 {
         return Err(
-            "Android template APK contains no lib/<abi>/*.so native library; \
-             rebuild it with tools/standalone/build-android.sh"
+            "Android template APK contains no lib/<abi>/*.so native library \
+             with a payload key slot; rebuild it with \
+             tools/standalone/build-android.sh"
                 .to_string(),
         );
     }
@@ -940,7 +964,7 @@ mod tests {
         let template_dir = dir.join("web-client");
         std::fs::create_dir_all(&template_dir).unwrap();
         let mut wasm = b"\0asm\x01\0\0\0".to_vec();
-        wasm.extend_from_slice(&crate::unpatched_key_slot());
+        wasm.extend_from_slice(&crate::payload::unpatched_key_slot_with_sentinel());
         std::fs::write(template_dir.join("player_bg.wasm"), &wasm).unwrap();
         std::fs::write(
             template_dir.join("player.js"),
@@ -979,6 +1003,35 @@ mod tests {
         assert_eq!(loaded.manifest.main_place_id, 7);
         assert!(loaded.manifest.play_offline_only && loaded.manifest.connect_greyed);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_template_without_patchable_slot_fails() {
+        // The shipped-template failure this guards: a wasm whose
+        // entry point never anchored the standalone crate has no
+        // slot at all, and a pre-sentinel slot's shares are not
+        // provably patchable. Both must fail the export with a
+        // rebuild message, never produce an unobfuscated .html.
+        for (tag, slot) in [
+            ("web-noslot", Vec::new()),
+            ("web-nosentinel", crate::unpatched_key_slot().to_vec()),
+        ] {
+            let dir = temp_dir(tag);
+            let template_dir = dir.join("web-client");
+            std::fs::create_dir_all(&template_dir).unwrap();
+            let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+            wasm.extend_from_slice(&slot);
+            wasm.extend_from_slice(b"section-bytes");
+            std::fs::write(template_dir.join("player_bg.wasm"), &wasm).unwrap();
+            std::fs::write(template_dir.join("player.js"), b"export default 1").unwrap();
+            let (profile, payload) = sample_payload(TargetPlatform::Web);
+            let key = PayloadKey::from_bytes([6u8; 32]);
+            let err = assemble_web_html(&template_dir, &dir, &profile, &payload, &key)
+                .unwrap_err();
+            assert!(err.contains("rebuild"), "{tag}: {err}");
+            assert!(!dir.join("My Game.html").exists(), "{tag}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     fn base64_decode(text: &str) -> Vec<u8> {
@@ -1056,7 +1109,7 @@ mod tests {
             let mut data = format!("ELF-{abi}").into_bytes();
             data.extend_from_slice(&crate::unpatched_key_slot());
             ZipEntry {
-                name: format!("lib/{abi}/libplayer.so"),
+                name: format!("lib/{abi}/{ANDROID_MAIN_LIB}"),
                 data,
                 stored: true,
                 external_attrs: 0,
@@ -1073,6 +1126,15 @@ mod tests {
             lib("armeabi-v7a"),
             lib("x86_64"),
             lib("x86"),
+            // Helper lib with no key slot, as build-android.sh
+            // copies in beside the main lib: must be skipped, not
+            // fail the export.
+            ZipEntry {
+                name: "lib/arm64-v8a/libc++_shared.so".into(),
+                data: b"ELF-helper-no-slot".to_vec(),
+                stored: true,
+                external_attrs: 0,
+            },
             ZipEntry {
                 name: "res/mipmap-xxxhdpi-v4/ic_launcher.png".into(),
                 data: b"\x89PNG\r\n\x1a\nold-icon".to_vec(),
@@ -1116,11 +1178,17 @@ mod tests {
         for abi in ["arm64-v8a", "armeabi-v7a", "x86_64", "x86"] {
             let lib = entries
                 .iter()
-                .find(|e| e.name == format!("lib/{abi}/libplayer.so"))
+                .find(|e| e.name == format!("lib/{abi}/{ANDROID_MAIN_LIB}"))
                 .unwrap_or_else(|| panic!("missing {abi} lib"));
             let loaded = crate::unpack_payload_frame_with_carrier(&lib.data, frame).unwrap();
             assert_eq!(loaded.manifest.main_place_id, 7);
         }
+        // The slotless helper lib passes through byte-identical.
+        let helper = entries
+            .iter()
+            .find(|e| e.name == "lib/arm64-v8a/libc++_shared.so")
+            .unwrap();
+        assert_eq!(helper.data, b"ELF-helper-no-slot");
         // Manifest identity rewritten, other strings untouched.
         let manifest = &entries
             .iter()
@@ -1139,6 +1207,39 @@ mod tests {
             .unwrap()
             .data;
         assert_eq!(icon, &payload.icon.clone().unwrap());
+    }
+
+    #[test]
+    fn apk_main_lib_without_slot_fails() {
+        // Helper libs are skipped, but the main lib carrying no
+        // slot (dead-code-eliminated, like the Web template was)
+        // must fail loudly instead of shipping an unopenable APK.
+        let apk = write_zip(&[
+            ZipEntry {
+                name: "AndroidManifest.xml".into(),
+                data: fake_axml(),
+                stored: false,
+                external_attrs: 0,
+            },
+            ZipEntry {
+                name: format!("lib/arm64-v8a/{ANDROID_MAIN_LIB}"),
+                data: b"ELF-main-no-slot".to_vec(),
+                stored: true,
+                external_attrs: 0,
+            },
+            ZipEntry {
+                name: "lib/arm64-v8a/libc++_shared.so".into(),
+                data: b"ELF-helper-no-slot".to_vec(),
+                stored: true,
+                external_attrs: 0,
+            },
+        ])
+        .unwrap();
+        let (profile, payload) = sample_payload(TargetPlatform::Android);
+        let key = PayloadKey::from_bytes([7u8; 32]);
+        let err = inject_apk_payload(&apk, &profile, &payload, &key).unwrap_err();
+        assert!(err.contains(ANDROID_MAIN_LIB), "{err}");
+        assert!(err.contains("no payload key slot"), "{err}");
     }
 
     #[test]

@@ -132,3 +132,35 @@ Edit round 2 (2026-12-26, the test report):
   export platforms added with build scripts and a CI template
   workflow; templates not built for a package are catalogued absent
   in templates.json with the export UI explaining how to build them.
+- Edit round 6: Export Profiles Options are pinned visible below the
+  scrolling fields (window sized/clamped to screen), including the
+  new "Debug logs" checkbox (off by default; only then does a
+  standalone write standalone.log — phase lines still go to stderr).
+  Web template key slot fixed: the standalone crate was
+  dead-code-eliminated from the wasm because nothing reachable
+  referenced it; the web entry now anchors the slot, the slot
+  carries a sentinel tail, the exporter patches only
+  sentinel-validated wasm slots, and build-web.sh verifies the
+  shipped bytes (template rebuild required). Android exporter no
+  longer tries to patch slotless helper libs. Client teleport is
+  now disconnect/reconnect (client only; host teleport unchanged):
+  the guest disconnects (full unload guaranteed), shows the
+  Teleporting screen, and reconnects declaring the destination
+  place in its hello handshake; the host routes the fresh join to
+  that instance, creating it if needed, with teleport arrival data
+  carried across. Failure returns to the menu with a message.
+
+- Edit round 7: Web standalone boot wiring. An exported .html now
+  boots the standalone player shell instead of the studio: the web
+  entry detects the embedded payload and runs the menu (Play and
+  Connect greyed out, Play Offline and Config working, same logo /
+  game name / creator / icon as native), offline Play with assets
+  only from the payload's bundled contents/gameasseting in memory,
+  IsStudio false, no studio panels, offline teleport between payload
+  places with the Teleporting loading screen, and DataStore
+  savefiles + Config (including the generated 10-digit UserId)
+  persisted in IndexedDB under the same savefile names as on disk,
+  lazily created on first write. A payload that fails to decode
+  shows a standalone error screen and never falls back to the
+  studio; the plain web editor page (no payload) boots as before.
+  Web template rebuild required for the fix to reach exports.

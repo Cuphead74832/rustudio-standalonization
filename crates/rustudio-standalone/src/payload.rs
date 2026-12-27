@@ -142,6 +142,19 @@ pub(crate) fn random_bytes(out: &mut [u8]) {
 
 const MARKER_LEN: usize = 32;
 const SLOT_LEN: usize = MARKER_LEN + 64;
+/// Non-zero tail stored immediately after the shares, inside the same
+/// static. A wasm linker may trim trailing zero bytes from the final
+/// data segment (linear memory is zero-initialized anyway), which
+/// would leave the marker in the file with the patchable shares
+/// missing and the following section bytes where the exporter would
+/// write; the sentinel keeps the zero shares interior to the segment
+/// and lets the Web exporter prove the 64 bytes it patches are really
+/// the shares. Native templates built before the sentinel have no
+/// tail and still patch through the generic finder (ELF/Mach-O
+/// `.rodata` is file-backed, zeros included).
+const SENTINEL_LEN: usize = 16;
+const SENTINEL: [u8; SENTINEL_LEN] = *b"KEY-SLOT-END-V2!";
+const SLOT_WITH_SENTINEL_LEN: usize = SLOT_LEN + SENTINEL_LEN;
 /// The slot marker, each byte XORed with 0x5a.
 const MARKER_XOR: [u8; MARKER_LEN] = [
     8, 15, 9, 14, 15, 30, 19, 21, 119, 9, 14, 27, 20, 30, 27, 22, 21, 20, 31, 119, 17, 31, 3,
@@ -169,12 +182,17 @@ fn marker() -> [u8; MARKER_LEN] {
     marker
 }
 
-const fn slot_init() -> [u8; SLOT_LEN] {
+const fn slot_init() -> [u8; SLOT_WITH_SENTINEL_LEN] {
     let marker = marker_const();
-    let mut slot = [0u8; SLOT_LEN];
+    let mut slot = [0u8; SLOT_WITH_SENTINEL_LEN];
     let mut i = 0;
     while i < MARKER_LEN {
         slot[i] = marker[i];
+        i += 1;
+    }
+    let mut i = 0;
+    while i < SENTINEL_LEN {
+        slot[SLOT_LEN + i] = SENTINEL[i];
         i += 1;
     }
     slot
@@ -183,14 +201,33 @@ const fn slot_init() -> [u8; SLOT_LEN] {
 /// The key slot as it sits in every binary linking this crate. In a
 /// template the shares are zero; the exporter patches them in the
 /// exported copy, and the standalone recovers its session key from
-/// them. `#[used]` plus the volatile read in [`own_slot_key`] keep the
-/// linker and optimizer from dropping or constant-folding it.
+/// them. `#[used]` plus the volatile reads in [`own_slot_key`] and
+/// [`unpatched_key_slot`] keep the linker and optimizer from dropping
+/// or constant-folding it — but only once some reachable code
+/// references this crate at all: an unreferenced dependency's archive
+/// members are never pulled in, `#[used]` or not, which is how the
+/// Web template shipped without a slot (its entry point never called
+/// into this crate). Template entry points must anchor the slot, as
+/// `rustudio-web` does.
 #[used]
-static KEY_SLOT: [u8; SLOT_LEN] = slot_init();
+static KEY_SLOT: [u8; SLOT_WITH_SENTINEL_LEN] = slot_init();
 
-/// The unpatched slot bytes (marker + zero shares), for building test
-/// templates. A real template carries these bytes in its binary.
+/// This binary's key slot bytes (marker + shares, without the
+/// sentinel tail), read volatilely from the linked-in static. In the
+/// studio and in a template the shares are zero, hence the name; in
+/// an exported standalone they are the patched shares. For building
+/// test templates, and as the anchor a template entry point calls so
+/// the slot (and this crate) cannot be dead-code-eliminated out of
+/// the template binary.
 pub fn unpatched_key_slot() -> [u8; SLOT_LEN] {
+    let slot = unsafe { std::ptr::read_volatile(&KEY_SLOT) };
+    let slot = std::hint::black_box(slot);
+    slot[..SLOT_LEN].try_into().unwrap()
+}
+
+/// The unpatched slot including its sentinel tail, as a current
+/// template binary carries it. For building test templates.
+pub(crate) fn unpatched_key_slot_with_sentinel() -> [u8; SLOT_WITH_SENTINEL_LEN] {
     slot_init()
 }
 
@@ -265,25 +302,9 @@ fn slot_key_candidates(bytes: &[u8]) -> Vec<PayloadKey> {
         .collect()
 }
 
-/// Patches `key` (split and masked) into every key slot inside a
-/// template copy. Normally there is exactly one slot, but a universal
-/// Mac binary carries one per architecture slice and an Android
-/// template one per ABI `.so`; every slice must recover the same
-/// session key, so all unpatched slots are patched with the same key
-/// (fresh random shares each). When no unpatched slot remains, every
-/// already-patched slot is re-patched (re-exporting over a previous
-/// standalone). No slot at all (a template built before session keys)
-/// is an error rather than a plain export.
-pub fn patch_payload_key_slot(exe: &mut [u8], key: &PayloadKey) -> Result<(), String> {
-    let offsets = slot_offsets(exe);
-    if offsets.is_empty() {
-        return Err(
-            "template has no payload key slot (built before per-session keys); \
-             rebuild the template (obfuscation is mandatory, there is no \
-             unobfuscated export)"
-                .to_string(),
-        );
-    }
+/// Patches `key` into the slots at `offsets` (see
+/// [`patch_payload_key_slot`] for the unpatched/re-patch rule).
+fn patch_slot_offsets(exe: &mut [u8], offsets: &[usize], key: &PayloadKey) {
     let unpatched: Vec<usize> = offsets
         .iter()
         .copied()
@@ -293,8 +314,8 @@ pub fn patch_payload_key_slot(exe: &mut [u8], key: &PayloadKey) -> Result<(), St
                 .all(|byte| *byte == 0)
         })
         .collect();
-    let targets = if unpatched.is_empty() {
-        &offsets
+    let targets: &[usize] = if unpatched.is_empty() {
+        offsets
     } else {
         &unpatched
     };
@@ -303,7 +324,72 @@ pub fn patch_payload_key_slot(exe: &mut [u8], key: &PayloadKey) -> Result<(), St
         exe[offset + MARKER_LEN..offset + MARKER_LEN + 32].copy_from_slice(&stored_a);
         exe[offset + MARKER_LEN + 32..offset + SLOT_LEN].copy_from_slice(&stored_b);
     }
+}
+
+const NO_SLOT_ERROR: &str = "template has no payload key slot (built before per-session keys); \
+     rebuild the template (obfuscation is mandatory, there is no \
+     unobfuscated export)";
+
+/// Patches `key` (split and masked) into every key slot inside a
+/// template copy. Normally there is exactly one slot, but a universal
+/// Mac binary carries one per architecture slice and an Android
+/// template one per ABI `.so`; every slice must recover the same
+/// session key, so all unpatched slots are patched with the same key
+/// (fresh random shares each). When no unpatched slot remains, every
+/// already-patched slot is re-patched (re-exporting over a previous
+/// standalone). No slot at all (a template built before session keys)
+/// is an error rather than a plain export. This generic finder also
+/// accepts pre-sentinel native templates; Web templates go through
+/// [`patch_payload_key_slot_in_wasm`].
+pub fn patch_payload_key_slot(exe: &mut [u8], key: &PayloadKey) -> Result<(), String> {
+    let offsets = slot_offsets(exe);
+    if offsets.is_empty() {
+        return Err(NO_SLOT_ERROR.to_string());
+    }
+    patch_slot_offsets(exe, &offsets, key);
     Ok(())
+}
+
+/// [`patch_payload_key_slot`] for a wasm template: only slots whose
+/// sentinel tail follows the shares are patched. A marker without
+/// the sentinel means the zero shares may have been trimmed from the
+/// data segment (or the template predates the sentinel), so the 64
+/// bytes after the marker are not provably the shares and writing
+/// them could corrupt the module; that is a rebuild-the-template
+/// error, never a best-effort patch.
+pub(crate) fn patch_payload_key_slot_in_wasm(
+    wasm: &mut [u8],
+    key: &PayloadKey,
+) -> Result<(), String> {
+    let offsets = slot_offsets(wasm);
+    if offsets.is_empty() {
+        return Err(NO_SLOT_ERROR.to_string());
+    }
+    let validated: Vec<usize> = offsets
+        .into_iter()
+        .filter(|offset| {
+            wasm.get(offset + SLOT_LEN..offset + SLOT_WITH_SENTINEL_LEN)
+                == Some(SENTINEL.as_slice())
+        })
+        .collect();
+    if validated.is_empty() {
+        return Err(
+            "Web template key slot has no sentinel tail (built before the \
+             sentinel, or its zero shares were trimmed from the wasm data \
+             segment); rebuild the template with tools/standalone/build-web.sh \
+             (obfuscation is mandatory, there is no unobfuscated export)"
+                .to_string(),
+        );
+    }
+    patch_slot_offsets(wasm, &validated, key);
+    Ok(())
+}
+
+/// Whether `bytes` carries a key-slot marker at all. The Android
+/// exporter uses this to tell the native lib that must carry the
+/// slot from helper libs (e.g. `libc++_shared.so`) that never will.
+pub(crate) fn has_key_slot_marker(bytes: &[u8]) -> bool {
+    !slot_offsets(bytes).is_empty()
 }
 
 /// The session key patched into this process's own binary, if any. The
@@ -842,5 +928,58 @@ mod tests {
         let mid = tampered.len() / 2;
         tampered[mid] ^= 0xff;
         assert!(unpack_payload(&tampered).is_err());
+    }
+
+    #[test]
+    fn wasm_slot_patch_requires_sentinel() {
+        let key = PayloadKey::from_bytes([9u8; 32]);
+
+        // Current template shape: marker + zero shares + sentinel.
+        // The wasm patcher patches the shares and leaves the marker
+        // and sentinel untouched, and the patched carrier opens a
+        // frame packed with the same key.
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        wasm.extend_from_slice(&unpatched_key_slot_with_sentinel());
+        wasm.extend_from_slice(b"trailing-section-bytes");
+        patch_payload_key_slot_in_wasm(&mut wasm, &key).unwrap();
+        let offset = slot_offsets(&wasm)[0];
+        assert_eq!(&wasm[offset..offset + MARKER_LEN], marker().as_slice());
+        assert_eq!(
+            &wasm[offset + SLOT_LEN..offset + SLOT_WITH_SENTINEL_LEN],
+            SENTINEL.as_slice()
+        );
+        assert!(wasm[offset + MARKER_LEN..offset + SLOT_LEN]
+            .iter()
+            .any(|byte| *byte != 0));
+        assert!(has_key_slot_marker(&wasm));
+
+        // Pre-sentinel slot (marker + shares, then other bytes): the
+        // generic native finder still patches it, the wasm finder
+        // refuses rather than writing into unproven bytes.
+        let mut old = b"\0asm\x01\0\0\0".to_vec();
+        old.extend_from_slice(&unpatched_key_slot());
+        old.extend_from_slice(b"trailing-section-bytes");
+        let err = patch_payload_key_slot_in_wasm(&mut old.clone(), &key).unwrap_err();
+        assert!(err.contains("sentinel"), "{err}");
+        patch_payload_key_slot(&mut old, &key).unwrap();
+
+        // No slot at all: the original rebuild-the-template error.
+        let mut bare = b"\0asm\x01\0\0\0".to_vec();
+        let err = patch_payload_key_slot_in_wasm(&mut bare, &key).unwrap_err();
+        assert!(err.contains("no payload key slot"), "{err}");
+        assert!(!has_key_slot_marker(&bare));
+    }
+
+    #[test]
+    fn linked_in_slot_is_unpatched_with_sentinel() {
+        // The slot this test binary links carries the marker and
+        // zero shares; the anchor read returns exactly that, and the
+        // full form ends with the sentinel.
+        let slot = unpatched_key_slot();
+        assert_eq!(&slot[..MARKER_LEN], marker().as_slice());
+        assert!(slot[MARKER_LEN..].iter().all(|byte| *byte == 0));
+        let full = unpatched_key_slot_with_sentinel();
+        assert_eq!(&full[..SLOT_LEN], slot.as_slice());
+        assert_eq!(&full[SLOT_LEN..], SENTINEL.as_slice());
     }
 }

@@ -16,15 +16,42 @@
 //! cache: [`IndexedDbStorage::preload`] loads every key once at
 //! startup, reads/writes hit the cache, and each write is flushed to
 //! IndexedDB asynchronously (fire-and-forget with error logging; the
-//! cache is the session's source of truth). Wiring the engine's
-//! DataStore savefile path onto this trait is the player runtime's
-//! side; this module is the storage half plus the payload accessor.
+//! cache is the session's source of truth). The standalone shell
+//! (`standalone_app`) wires this into the engine's DataStore storage
+//! callbacks and the Config; `main` boots that shell whenever
+//! [`standalone_payload`] is present.
 
 use rustudio_standalone::{
-    unpack_payload_frame_with_carrier, MemoryStorage, Payload, StandaloneStorage,
-    WEB_PAYLOAD_GLOBAL, WEB_WASM_GLOBAL,
+    unpatched_key_slot, unpack_payload_frame_with_carrier, MemoryStorage, Payload,
+    StandaloneStorage, WEB_PAYLOAD_GLOBAL, WEB_WASM_GLOBAL,
 };
 use wasm_bindgen::prelude::*;
+
+/// Anchors the payload key slot into the wasm template. The exporter
+/// patches the per-session key into a slot static inside
+/// `rustudio-standalone`; if no reachable code references that crate,
+/// the linker never pulls its archive members in and the template
+/// ships without a slot at all (`#[used]` on the static cannot help
+/// a crate that is not linked), which is exactly how the Web
+/// template broke. `main` calls the wasm-bindgen export below on
+/// every boot, which also makes it a root for bindgen's GC; the
+/// volatile read inside `unpatched_key_slot` plus `black_box` keep
+/// the slot bytes themselves from being optimized away or
+/// constant-folded. Returns the slot marker's first byte.
+pub fn key_slot_anchor() -> u8 {
+    let slot = std::hint::black_box(unpatched_key_slot());
+    slot[0]
+}
+
+/// Exported form of [`key_slot_anchor`]: a wasm-bindgen export is a
+/// GC root through the bindgen rewrite, so the slot survives even
+/// if the `main` call is ever refactored away. The glue exporting
+/// one extra function is harmless; `tools/standalone/build-web.sh`
+/// checks it (and the slot bytes) in the built template.
+#[wasm_bindgen]
+pub fn rustudio_standalone_key_slot_anchor() -> u8 {
+    key_slot_anchor()
+}
 
 /// The payload of the Web standalone this page was exported as, or
 /// `None` when the page is the plain web editor (no embedded game).

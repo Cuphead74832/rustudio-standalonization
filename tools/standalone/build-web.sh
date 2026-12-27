@@ -53,5 +53,54 @@ if [ -d "$OUT/snippets" ] || grep -qE "from ['\"]\./" "$OUT/player.js"; then
   echo "       .html export cannot resolve them. Remove inline_js usage." >&2
   exit 1
 fi
+# The exporter patches the per-session payload key into a slot inside
+# the wasm (marker + 64 zero share bytes + sentinel tail; see
+# crates/rustudio-standalone/src/payload.rs). A template without a
+# patchable slot cannot be exported at all, and this exact failure
+# shipped once because nothing reachable referenced the standalone
+# crate, so the linker eliminated it. Verify the shipped bytes, not
+# the source: fail the build rather than produce a broken template.
+command -v python3 >/dev/null || {
+  echo "error: python3 not found; cannot verify the payload key slot" >&2
+  echo "       in the built wasm template." >&2
+  exit 1
+}
+python3 - "$OUT/player_bg.wasm" <<'PY'
+import sys
+
+data = open(sys.argv[1], "rb").read()
+marker = b"RUSTUDIO-STANDALONE-KEY-SLOT-V2!"
+sentinel = b"KEY-SLOT-END-V2!"
+offsets = []
+start = 0
+while True:
+    i = data.find(marker, start)
+    if i < 0:
+        break
+    offsets.append(i)
+    start = i + 1
+patchable = [
+    i for i in offsets
+    if data[i + 96:i + 96 + len(sentinel)] == sentinel
+    and data[i + 32:i + 96] == bytes(64)
+]
+if not patchable:
+    print(
+        "error: built wasm has no patchable payload key slot "
+        f"(marker occurrences: {len(offsets)}, with sentinel tail and "
+        "zero shares: 0). The standalone crate was probably "
+        "dead-code-eliminated; check the key slot anchor call in "
+        "crates/rustudio-web/src/main.rs.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+print(f"payload key slot verified at wasm offset {patchable[0]} "
+      f"({len(patchable)} patchable)")
+PY
+grep -q "rustudio_standalone_key_slot_anchor" "$OUT/player.js" || {
+  echo "error: web glue lost the rustudio_standalone_key_slot_anchor" >&2
+  echo "       export; the key slot anchor did not survive wasm-bindgen." >&2
+  exit 1
+}
 ls -lh "$OUT"
 echo "built: $OUT (web-client template: player_bg.wasm + player.js)"
