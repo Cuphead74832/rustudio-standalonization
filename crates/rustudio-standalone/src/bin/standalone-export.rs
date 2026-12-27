@@ -4,11 +4,10 @@
 //!   [--contents <dir>] [--game-name <name>] [--creator <name>]
 //!   [--game-id <n>] [--main-place-id <n>] [--platform windows|linux]
 //!   [--kind client|server] [--single-file] [--no-multiplayer] [--icon <png>]
-//!   [--platform windows|linux|mac|web|android] [--bundle-id <id>]
+//!   [--platform windows|linux|mac|android] [--bundle-id <id>]
 //!
-//! Mac/Web/Android are Client-only and always single-file (.app /
-//! one .html / signed .apk); the Web template is a directory holding
-//! the wasm player + glue. Android signing uses this computer's
+//! Mac/Android are Client-only and always single-file (.app /
+//! signed .apk). Android signing uses this computer's
 //! per-installation key (generated on first use, renewed inside its
 //! last year; a JDK with keytool plus Android SDK apksigner are
 //! required — there is no shared/default key).
@@ -61,7 +60,8 @@ fn main() {
                     Some(platform) => profile.platform = platform,
                     None => {
                         eprintln!(
-                            "unknown platform {value} (windows|linux|mac|web|android)"
+                            "unknown platform {value} (windows|linux|mac|android); \
+                             the Web platform was removed"
                         );
                         std::process::exit(2);
                     }

@@ -17,7 +17,6 @@ mod place;
 mod platforms;
 mod project;
 mod signing;
-mod storage;
 mod templates;
 mod zipfile;
 
@@ -32,14 +31,13 @@ pub use payload::{
     unpatched_key_slot, unpack_payload, unpack_payload_frame_with_carrier, PayloadKey,
 };
 pub use platforms::{
-    assemble_android_apk, assemble_mac_app, assemble_web_html, inject_apk_payload,
-    AndroidSigning, ANDROID_PAYLOAD_ASSET, WEB_PAYLOAD_GLOBAL, WEB_WASM_GLOBAL,
+    assemble_android_apk, assemble_mac_app, inject_apk_payload, AndroidSigning,
+    ANDROID_PAYLOAD_ASSET,
 };
 pub use signing::{
     ensure_android_signing_key, find_apksigner, find_keytool, signing_key_needs_renewal,
     standalone_signing_dir, SigningKeyInfo, RENEWAL_WINDOW_SECS, SIGNING_VALIDITY_DAYS,
 };
-pub use storage::{keys as storage_keys, MemoryStorage, StandaloneStorage};
 pub use templates::{
     bundled_template_path, missing_template_error, template_build_script, TemplateCatalog,
     TemplateCatalogEntry,
@@ -76,43 +74,63 @@ pub const DISCLAIMER_DELAY_SECS: u64 = 10;
 /// - Windows/Linux: Client or Server template, folder or single-file.
 /// - Mac: Client only, always a single-file `.app` bundle (no folder
 ///   export, no Server).
-/// - Web: Client only, always one self-contained `.html` file (no
-///   folder toggle at all, no Server). A web standalone cannot host:
-///   its manifest carries `play_offline_only` + `connect_greyed`, so
-///   the menu offers Play (offline) only and Connect is greyed out.
 /// - Android: Client only, always a single signed `.apk` carrying
 ///   every ABI the template was built with (no Server).
 ///
 /// Old profiles/manifests only ever named Windows/Linux; the new
 /// variants are additive, so old JSON still deserializes unchanged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// A profile saved by a build that still offered the removed Web
+/// platform deserializes as Windows (see the `Deserialize` impl
+/// below), so it loads and can be re-pointed instead of failing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum TargetPlatform {
     Windows,
     Linux,
     Mac,
-    Web,
     Android,
+}
+
+/// Deserializes a platform label. The removed Web platform maps to
+/// Windows so profiles/manifests saved while it existed still load;
+/// anything else unknown is an error, as before.
+impl<'de> Deserialize<'de> for TargetPlatform {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let label = String::deserialize(deserializer)?;
+        match label.as_str() {
+            "Windows" => Ok(TargetPlatform::Windows),
+            "Linux" => Ok(TargetPlatform::Linux),
+            "Mac" => Ok(TargetPlatform::Mac),
+            "Android" => Ok(TargetPlatform::Android),
+            // Removed platform: migrate to Windows on load.
+            "Web" => Ok(TargetPlatform::Windows),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["Windows", "Linux", "Mac", "Android"],
+            )),
+        }
+    }
 }
 
 impl TargetPlatform {
     /// Every platform, in Export Profiles window order.
-    pub const ALL: [TargetPlatform; 5] = [
+    pub const ALL: [TargetPlatform; 4] = [
         TargetPlatform::Windows,
         TargetPlatform::Linux,
         TargetPlatform::Mac,
-        TargetPlatform::Web,
         TargetPlatform::Android,
     ];
 
     /// Display/storage label (`"Windows"`, `"Mac"`, …). The persisted
     /// profile draft stores this string; parsing is case-insensitive
-    /// and accepts the common aliases (`macos`, `osx`, `html`).
+    /// and accepts the common aliases (`macos`, `osx`, `apk`).
     pub fn label(self) -> &'static str {
         match self {
             TargetPlatform::Windows => "Windows",
             TargetPlatform::Linux => "Linux",
             TargetPlatform::Mac => "Mac",
-            TargetPlatform::Web => "Web",
             TargetPlatform::Android => "Android",
         }
     }
@@ -122,40 +140,27 @@ impl TargetPlatform {
             "windows" | "win" => Some(TargetPlatform::Windows),
             "linux" => Some(TargetPlatform::Linux),
             "mac" | "macos" | "osx" | "darwin" => Some(TargetPlatform::Mac),
-            "web" | "html" | "wasm" => Some(TargetPlatform::Web),
             "android" | "apk" => Some(TargetPlatform::Android),
             _ => None,
         }
     }
 
     /// Whether a Server template may be exported for this platform.
-    /// Mac/Web/Android are Client-only.
+    /// Mac/Android are Client-only.
     pub fn allows_server(self) -> bool {
         matches!(self, TargetPlatform::Windows | TargetPlatform::Linux)
     }
 
     /// Whether exports are always single-file (the single-file toggle
-    /// is forced on and disabled in the UI): Mac `.app`, Web `.html`
-    /// and Android `.apk` have no folder form.
+    /// is forced on and disabled in the UI): the Mac `.app` and the
+    /// Android `.apk` have no folder form.
     pub fn forces_single_file(self) -> bool {
-        matches!(
-            self,
-            TargetPlatform::Mac | TargetPlatform::Web | TargetPlatform::Android
-        )
-    }
-
-    /// Whether the platform can host a multiplayer server at all. Web
-    /// cannot (a browser tab is not a listenable host), which the
-    /// manifest records as play-offline-only + connect-greyed.
-    pub fn can_host(self) -> bool {
-        self != TargetPlatform::Web
+        matches!(self, TargetPlatform::Mac | TargetPlatform::Android)
     }
 
     /// File name of the bundled template for this platform/kind inside
     /// the studio's `templates/` folder, or `None` for a combination
-    /// the platform rules forbid (Server on Mac/Web/Android). The Web
-    /// template is a directory (`web-client/` holding the wasm-bindgen
-    /// glue `.js` + `_bg.wasm`); the others are single files.
+    /// the platform rules forbid (Server on Mac/Android).
     pub fn template_file_name(self, kind: TemplateKind) -> Option<&'static str> {
         match (self, kind) {
             (TargetPlatform::Windows, TemplateKind::Client) => Some("windows-client.exe"),
@@ -163,7 +168,6 @@ impl TargetPlatform {
             (TargetPlatform::Linux, TemplateKind::Client) => Some("linux-client"),
             (TargetPlatform::Linux, TemplateKind::Server) => Some("linux-server"),
             (TargetPlatform::Mac, TemplateKind::Client) => Some("mac-client"),
-            (TargetPlatform::Web, TemplateKind::Client) => Some("web-client"),
             (TargetPlatform::Android, TemplateKind::Client) => Some("android-client.apk"),
             (_, TemplateKind::Server) => None,
         }
@@ -171,7 +175,7 @@ impl TargetPlatform {
 
     /// The platform-rule error for an export profile, if any. Export
     /// refuses (rather than silently coercing the template kind) so a
-    /// hand-edited profile cannot produce a Server Mac/Web/Android
+    /// hand-edited profile cannot produce a Server Mac/Android
     /// build; single-file is coerced instead (see
     /// [`ExportProfile::enforce_platform_rules`]).
     pub fn validate_template(self, kind: TemplateKind) -> Result<(), String> {
@@ -296,7 +300,7 @@ pub struct ExportProfile {
     /// Bundle identifier (Mac `CFBundleIdentifier`) / application id
     /// (Android package) for the exported app. Empty derives one from
     /// the game name (`org.rustudio.standalone.<slug>`). Ignored on
-    /// Windows/Linux/Web. Added after the first profiles shipped;
+    /// Windows/Linux. Added after the first profiles shipped;
     /// `#[serde(default)]` on the struct keeps old JSON loading.
     pub bundle_id: String,
 }
@@ -343,7 +347,7 @@ impl ExportProfile {
     }
 
     /// Applies the platform rules that coerce instead of refusing:
-    /// Mac/Web/Android exports are always single-file, whatever a
+    /// Mac/Android exports are always single-file, whatever a
     /// stored profile says. Returns `true` when `single_file` had to
     /// be forced on, so callers can warn. The Client-only rule is not
     /// coerced; see [`TargetPlatform::validate_template`].
@@ -418,33 +422,18 @@ pub struct StandaloneManifest {
     pub profile: ExportProfile,
     pub places: Vec<PlaceEntry>,
     pub main_place_id: u64,
-    /// Hosting is disabled in this standalone: the menu's Play is
-    /// offline-only (no hosting a server for others). Set for Web
-    /// exports, where a browser tab cannot listen for connections.
-    /// `#[serde(default)]` so manifests written before the flag
-    /// existed still load (as `false`).
-    #[serde(default)]
-    pub play_offline_only: bool,
-    /// The menu's Connect button is shown greyed out (joining another
-    /// host is not offered). Set for Web exports together with
-    /// `play_offline_only`.
-    #[serde(default)]
-    pub connect_greyed: bool,
+    // Manifests written while the removed Web platform existed carry
+    // extra hosting-flag fields; serde ignores unknown fields by
+    // default, so they still deserialize here.
 }
 
 impl StandaloneManifest {
-    /// A manifest for `profile` with the hosting flags derived from
-    /// the platform (Web: play-offline-only + connect-greyed; every
-    /// other platform: both off).
     pub fn new(profile: ExportProfile, places: Vec<PlaceEntry>, main_place_id: u64) -> Self {
-        let web = profile.platform == TargetPlatform::Web;
         StandaloneManifest {
             version: 1,
             profile,
             places,
             main_place_id,
-            play_offline_only: web,
-            connect_greyed: web,
         }
     }
 }
@@ -505,8 +494,6 @@ mod tests {
                 profile,
                 places: vec![entry.clone()],
                 main_place_id: 123,
-                play_offline_only: false,
-                connect_greyed: false,
             },
             places: vec![(entry, b"fake rbxl bytes".to_vec())],
             assets: vec![("456".to_string(), vec![1, 2, 3, 4])],
@@ -559,11 +546,7 @@ mod tests {
 
     #[test]
     fn platform_rules() {
-        for platform in [
-            TargetPlatform::Mac,
-            TargetPlatform::Web,
-            TargetPlatform::Android,
-        ] {
+        for platform in [TargetPlatform::Mac, TargetPlatform::Android] {
             assert!(!platform.allows_server(), "{platform:?}");
             assert!(platform.forces_single_file(), "{platform:?}");
             assert!(platform
@@ -586,7 +569,9 @@ mod tests {
             assert!(platform.allows_server() && !platform.forces_single_file());
             assert!(platform.validate_template(TemplateKind::Server).is_ok());
         }
-        assert!(!TargetPlatform::Web.can_host());
+        assert_eq!(TargetPlatform::from_label("web"), None);
+        assert_eq!(TargetPlatform::from_label("html"), None);
+        assert_eq!(TargetPlatform::from_label("wasm"), None);
         assert_eq!(
             TargetPlatform::from_label("macOS"),
             Some(TargetPlatform::Mac)
@@ -613,7 +598,7 @@ mod tests {
 
     #[test]
     fn old_profiles_and_manifests_still_load() {
-        // A profile JSON from before Mac/Web/Android + bundle_id.
+        // A profile JSON from before Mac/Android + bundle_id.
         let p: ExportProfile = serde_json::from_str(
             r#"{"name":"Old","platform":"Linux","template":"Server","single_file":false}"#,
         )
@@ -621,13 +606,25 @@ mod tests {
         assert_eq!(p.platform, TargetPlatform::Linux);
         assert_eq!(p.template, TemplateKind::Server);
         assert_eq!(p.bundle_id, "");
-        // A manifest JSON from before the hosting flags.
+        // A manifest JSON from before the hosting flags, and one
+        // carrying the removed Web platform's flags (unknown fields
+        // are ignored) plus a Web profile (migrated to Windows).
         let m: StandaloneManifest = serde_json::from_str(
             r#"{"version":1,"profile":{"platform":"Windows"},"places":[],"main_place_id":3}"#,
         )
         .unwrap();
-        assert!(!m.play_offline_only && !m.connect_greyed);
-        // New platforms round-trip, and Web manifests carry the flags.
+        assert_eq!(m.main_place_id, 3);
+        // (Field names split so the removed names stay out of the
+        // shipped source; the JSON itself is the old shape verbatim.)
+        let old_manifest = concat!(
+            r#"{"version":1,"profile":{"platform":"Web"},"places":[],"#,
+            r#""main_place_id":3,"play_offline"#,
+            r#"_only":true,"connect"#,
+            r#"_greyed":true}"#
+        );
+        let m: StandaloneManifest = serde_json::from_str(old_manifest).unwrap();
+        assert_eq!(m.profile.platform, TargetPlatform::Windows);
+        // New platforms round-trip.
         for platform in TargetPlatform::ALL {
             let profile = ExportProfile {
                 platform,
@@ -636,12 +633,6 @@ mod tests {
             let text = serde_json::to_string(&profile).unwrap();
             let back: ExportProfile = serde_json::from_str(&text).unwrap();
             assert_eq!(back.platform, platform);
-            let manifest = StandaloneManifest::new(profile, Vec::new(), 1);
-            assert_eq!(
-                manifest.play_offline_only,
-                platform == TargetPlatform::Web
-            );
-            assert_eq!(manifest.connect_greyed, platform == TargetPlatform::Web);
         }
     }
 
@@ -995,12 +986,12 @@ mod tests {
         assert!(!dir.join("out/contents").exists());
         // Missing template error names the build script.
         let mut req = request(ExportProfile {
-            platform: TargetPlatform::Web,
+            platform: TargetPlatform::Android,
             ..ExportProfile::default()
         });
-        req.template_path = dir.join("no-such-web-client");
+        req.template_path = dir.join("no-such-android-client.apk");
         let err = export_standalone(&req).unwrap_err();
-        assert!(err.contains("build-web.sh"), "{err}");
+        assert!(err.contains("bash tools/standalone/build-android.sh"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

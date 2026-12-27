@@ -18,8 +18,7 @@
 //!
 //! Client template: joinscript-style menu (Play / Play Offline / Connect /
 //! Config, in that order; Play and Connect vanish when the profile
-//! disallows multiplayer, and are greyed out on the web platform, where
-//! only Play Offline and Config work). Play hosts a server on the default port and
+//! disallows multiplayer). Play hosts a server on the default port and
 //! joins it locally; Play Offline opens no sockets at all; Connect joins
 //! a standalone server by ip:port; Config edits username/display/UserId
 //! when the profile allows it, persisted beside the exe (read-only
@@ -52,84 +51,34 @@
 //! persisted in the standalone config, so the player keeps the same
 //! identity across launches (a Config edit overrides it).
 
+/// Wasm (web studio play) has no standalone mode: the same surface
+/// as the native module, always inactive.
 #[cfg(target_arch = "wasm32")]
 mod web {
-    //! Web standalone registry: the web shell (`rustudio-web`) owns
-    //! the menu/config/payload boot and registers the established
-    //! identity and the payload's places here, so Play sessions get
-    //! the same identity and offline-teleport destination lookup the
-    //! native shell provides. No hosting/connecting exists on web.
-    use std::sync::{Mutex, OnceLock};
-
     use rustudio_core::doc::Document;
 
     use crate::game::Game;
 
     pub type Identity = (String, String, i64);
 
-    struct WebStandalone {
-        identity: Identity,
-        places: Vec<(u64, String, Vec<u8>)>,
-    }
-
-    static WEB: OnceLock<Mutex<Option<WebStandalone>>> = OnceLock::new();
-
-    fn cell() -> &'static Mutex<Option<WebStandalone>> {
-        WEB.get_or_init(|| Mutex::new(None))
-    }
-
-    /// Enters web standalone mode with the established identity and
-    /// every payload place (place_id, file name, rbxl bytes).
-    pub fn set_web_standalone(identity: Identity, places: Vec<(u64, String, Vec<u8>)>) {
-        *cell().lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(WebStandalone { identity, places });
-    }
-
-    /// Config saved a new identity: Play sessions from now on use it.
-    pub fn set_web_identity(identity: Identity) {
-        if let Some(web) = cell().lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            web.identity = identity;
-        }
-    }
-
     pub fn local_identity() -> Option<Identity> {
-        cell()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|web| web.identity.clone())
+        None
     }
 
     pub fn slot_identity(_game: &Game) -> Option<Identity> {
-        local_identity()
+        None
     }
 
     pub fn is_active() -> bool {
-        cell()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        false
     }
 
-    pub fn place_exists(place_id: u64) -> bool {
-        cell()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|web| web.places.iter().any(|(id, _, _)| *id == place_id))
+    pub fn place_exists(_place_id: u64) -> bool {
+        false
     }
 
-    pub fn place_document(place_id: u64) -> Option<Document> {
-        let (name, bytes) = {
-            let guard = cell().lock().unwrap_or_else(|e| e.into_inner());
-            let (_, name, bytes) = guard
-                .as_ref()?
-                .places
-                .iter()
-                .find(|(id, _, _)| *id == place_id)?;
-            (name.clone(), bytes.clone())
-        };
-        Document::from_place_bytes(&bytes, name).ok()
+    pub fn place_document(_place_id: u64) -> Option<Document> {
+        None
     }
 }
 #[cfg(target_arch = "wasm32")]
@@ -148,7 +97,7 @@ mod imp {
     use rustudio_engine::play_teleport::{Arrival, Request};
     use rustudio_engine::runtime::RunMode;
     use rustudio_engine::standalone::TeleportMode as EngineTeleportMode;
-    use rustudio_standalone::{Payload, TargetPlatform, TemplateKind, TeleportMode};
+    use rustudio_standalone::{Payload, TemplateKind, TeleportMode};
 
     use crate::game::{Game, GameHost};
     use crate::play::network::{tick_host, Network, Peer, PeerLink};
@@ -168,10 +117,8 @@ mod imp {
         user_id: i64,
         /// Generated 10-digit UserId, minted on first startup when the
         /// profile sets no default and persisted here so the identity
-        /// is stable across launches. This config load/save pair
-        /// (`detect` / `save_config`, `standalone-config.json` beside
-        /// the exe) is the persistence point; a web build backs the
-        /// same `Config` with IndexedDB instead of the file.
+        /// is stable across launches (`detect` / `save_config`,
+        /// `standalone-config.json` beside the exe).
         generated_user_id: i64,
         port: u16,
         connect_host: String,
@@ -312,12 +259,6 @@ mod imp {
         config: Mutex<Config>,
         icon_bytes: Option<Vec<u8>>,
         cli_port: Option<u16>,
-        /// Web platform: Play/Connect are greyed out in the menu (no
-        /// sockets in the browser), Play Offline and Config stay.
-        /// Set in `detect` from the profile's platform (web export)
-        /// or the wasm cfg; the web shell can also set it through
-        /// `StandaloneApp::set_web_platform`.
-        web_platform: bool,
     }
 
     static RUNTIME: OnceLock<RwLock<Option<Arc<Runtime>>>> = OnceLock::new();
@@ -710,10 +651,6 @@ mod imp {
             config: Mutex::new(config),
             icon_bytes,
             cli_port,
-            web_platform: profile.platform == TargetPlatform::Web
-                || payload.manifest.play_offline_only
-                || payload.manifest.connect_greyed
-                || cfg!(target_arch = "wasm32"),
         });
         if generated_now {
             save_config(&rt);
@@ -1653,8 +1590,6 @@ mod imp {
         parked_return: Option<Request>,
         /// Host local-moving teleport parked in the manager.
         host_teleport_pending: bool,
-        /// Web platform: Play/Connect greyed out (see Runtime).
-        web_platform: bool,
         /// Leave was chosen in a locally-hosted/offline session: keep
         /// ticking while the session closes gracefully (BindToClose),
         /// then unload to the menu. Guests leave at once (disconnect).
@@ -1665,7 +1600,6 @@ mod imp {
         fn new(rt: Arc<Runtime>) -> Self {
             let cfg = rt.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let identity = config_identity(&rt);
-            let web_platform = rt.web_platform;
             Self {
                 connect_host: if cfg.connect_host.is_empty() {
                     "127.0.0.1".into()
@@ -1699,15 +1633,8 @@ mod imp {
                 parked_notice: None,
                 parked_return: None,
                 host_teleport_pending: false,
-                web_platform,
                 leaving: false,
             }
-        }
-
-        /// Integration point for the web shell / a future web export
-        /// profile: grey out Play and Connect in the menu.
-        pub fn set_web_platform(&mut self, web: bool) {
-            self.web_platform = web;
         }
 
         fn phase_log(&self, phase: &str) {
@@ -1827,10 +1754,6 @@ mod imp {
         }
 
         fn start_host(&mut self, game: &mut Game, host: &mut dyn GameHost) {
-            if self.web_platform {
-                self.notice = Some("Multiplayer is not available in the web version.".into());
-                return;
-            }
             let want_port = self
                 .rt
                 .cli_port
@@ -1891,10 +1814,6 @@ mod imp {
         }
 
         fn start_connect(&mut self, game: &mut Game, host: &mut dyn GameHost) {
-            if self.web_platform {
-                self.notice = Some("Multiplayer is not available in the web version.".into());
-                return;
-            }
             let host_text = self.connect_host.trim().to_string();
             let port: u16 = self.connect_port.trim().parse().unwrap_or(DEFAULT_PORT);
             let addr: SocketAddr = match format!("{host_text}:{port}").parse() {
@@ -2495,8 +2414,7 @@ mod imp {
 
         /// Joinscript-style menu: black background, shared logo.
         /// Buttons in exact order: Play, Play Offline, Connect, Config
-        /// (Play/Connect absent without multiplayer, greyed out and
-        /// disabled on the web platform).
+        /// (Play/Connect absent without multiplayer).
         fn menu_frame(&mut self, game: &mut Game, host: &mut dyn GameHost, ui: &mut egui::Ui) {
             let ctx = ui.ctx().clone();
             let rect = ui.available_rect_before_wrap();
@@ -2506,11 +2424,10 @@ mod imp {
             let name_y = self.draw_logo(ui, rect);
             let mut y = name_y + 92.0;
             let button_w = 320.0_f32.min(rect.width() - 80.0);
-            let web = self.web_platform;
             let button = |ui: &mut egui::Ui, label: &str, y: f32, enabled: bool| -> bool {
                 let r = egui::Rect::from_center_size(egui::pos2(cx, y), egui::vec2(button_w, 46.0));
                 if !enabled {
-                    // Greyed out and not clickable (web Play/Connect).
+                    // Greyed out and not clickable.
                     let painter = ui.painter().clone();
                     painter.rect_filled(r, 8.0, egui::Color32::from_gray(24));
                     painter.rect_stroke(
@@ -2541,7 +2458,7 @@ mod imp {
             match self.screen {
                 Screen::Menu => {
                     if self.rt.allow_multiplayer {
-                        if button(ui, "Play", y, !web) {
+                        if button(ui, "Play", y, true) {
                             self.start_host(game, host);
                         }
                         y += 60.0;
@@ -2551,7 +2468,7 @@ mod imp {
                     }
                     y += 60.0;
                     if self.rt.allow_multiplayer {
-                        if button(ui, "Connect", y, !web) {
+                        if button(ui, "Connect", y, true) {
                             self.screen = Screen::Connect;
                         }
                         y += 60.0;
@@ -2579,7 +2496,7 @@ mod imp {
                     );
                     ui.put(port_rect, egui::TextEdit::singleline(&mut self.connect_port).font(egui::FontId::proportional(18.0)));
                     y += 78.0;
-                    if button(ui, "Connect", y, !web) {
+                    if button(ui, "Connect", y, true) {
                         self.start_connect(game, host);
                     }
                     y += 60.0;
@@ -2849,7 +2766,6 @@ mod imp {
                 config: Mutex::new(cfg),
                 icon_bytes: None,
                 cli_port: None,
-                web_platform: false,
             }
         }
 

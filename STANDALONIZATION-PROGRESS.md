@@ -46,7 +46,7 @@ Plan: ~/memory/topics/rustudio.md. Login/token for official asset delivery MUST 
 - Cause: GNU ld (binutils 2.41) + Rust std native TLS. Minimal Rust hello
   crashes identically with default mingw linker; clang+ld.lld link runs.
   Not DLL variant/strip/wgpu/stack/CPU.
-- Fix: tools/standalone/build-windows.sh (clang/lld, static libgcc,
+- Fix: bash tools/standalone/build-windows.sh (clang/lld, static libgcc,
   static win32 libstdc++ via search-dir trick). Exes import no mingw DLLs.
 - Player verified under Wine: --help exit 0, usage printed.
 
@@ -119,8 +119,8 @@ link only, not client-verified.
 ## Slice B: Mac/Web/Android export plumbing (2026-12-26)
 Platforms Mac/Web/Android added (serde-additive; old profiles load).
 Rules enforced in export + UI: Mac Client-only single-file .app, Web
-Client-only one .html (no folder toggle, manifest
-play_offline_only/connect_greyed), Android Client-only signed .apk
+Client-only one .html (no folder toggle, manifest hosting flags;
+removed in round 8), Android Client-only signed .apk
 (all ABIs). Mac: universal Mach-O template -> .app bundle, payload
 overlay append (all key slots patched, one per slice), Info.plist,
 icon.icns from profile icon, ad-hoc codesign/rcodesign AFTER append
@@ -139,24 +139,24 @@ export fails clearly without keytool/apksigner).
 Templates: templates.json catalogs mac/web/android as built or
 not-built with reason; package script includes them from
 dist/templates/ when present; missing-template export error names
-the build script. Build scripts tools/standalone/build-{mac,web,
-android}.sh + CI workflow standalone-templates.yml (macos-latest /
-ubuntu web / ubuntu android jobs).
+the build script. Build scripts for Mac/Web/Android + CI workflow
+standalone-templates.yml (macos-latest / ubuntu web / ubuntu
+android jobs).
 Template build state in this VM: mac-client NOT BUILT (no Darwin SDK;
 cross-build needs user-supplied SDKROOT, Apple SDKs are not
 downloaded from unofficial sources — CI macos job builds it);
-web-client: see wasm attempt note below; android-client.apk NOT
+Web template: see wasm attempt note below; android-client.apk NOT
 BUILT (no JDK/NDK/Android SDK in VM — CI android job builds it).
 Web toolchain attempt in VM: wasm32 target added, wasi-sdk 34.0 +
 wasm-bindgen-cli 0.2.130 (prebuilt) installed; cargo check and cargo
 build -p rustudio-web --target wasm32-unknown-unknown both pass
-(dev profile build 23m40s; release template build via build-web.sh
-not run in VM). wasm-bindgen glue generated from the built module:
+(dev profile build 23m40s; release template build not run in VM).
+wasm-bindgen glue generated from the built module:
 player.js + player_bg.wasm, no snippets/relative imports, so the
 single-file .html Blob-import boot works structurally. Exported
 .html not browser-run; web standalone boot wiring (payload ->
 player) is player-runtime side, storage/payload accessor provided
-in rustudio-web::standalone_storage. Android template NOT BUILT in
+in the web shell. Android template NOT BUILT in
 VM (no JDK/NDK/SDK; not downloaded), Mac template NOT BUILT (no
 Darwin SDK); both have CI jobs. Standalone crate: 27 tests pass.
 
@@ -170,11 +170,11 @@ chunks/frame; loading clears only after destination joined + gate.
 TeleportService minimum 300ms + 2 frames "Teleporting" all modes
 (parked requests/min-display, no frame sleep).
 3 generated UserId: empty profile default -> OS-random 10-digit,
-persisted config/IndexedDB, profile/Config override.
+persisted config, profile/Config override.
 4 Mac .app single-file Client-only export plumbing + build-mac.sh +
 CI; template not built in VM (no Darwin SDK; unofficial SDKs refused).
-5 Web single .html only, Play Offline only, Play+Connect greyed,
-IndexedDB storage bridge; wasm dev build proven, release template
+5 Web single .html only, Play Offline only, Play+Connect greyed;
+wasm dev build proven, release template
 build attempted in VM; browser boot not verified.
 6 Android signed APK Client-only export plumbing, per-computer
 signing key generated first studio start, renewal check every start
@@ -191,7 +191,7 @@ footer pinned, window clamped to screen); Debug logs checkbox added,
 off by default, gates standalone.log creation/writes (stderr kept).
 2 Web key slot: standalone crate was dead-code-eliminated from wasm
 (no reachable reference); web entry anchors slot, sentinel tail,
-sentinel-validated wasm patcher, build-web.sh verifies shipped
+sentinel-validated wasm patcher, template script verifies shipped
 bytes; Android helper libs without slots skipped. Web template
 rebuild required (Actions). Verified here: dev wasm rebuilt with
 marker+sentinel present, glue kept anchor, test project Web export
@@ -208,7 +208,7 @@ Source-only delivery; maintainer recompiles via Actions.
 ## Edit round 7 (2026-12-27)
 Web export booted the studio: payload accessor existed but nothing
 called it. Now web entry detects payload globals and boots the
-standalone shell (crates/rustudio-web/src/standalone_app.rs): menu
+standalone shell: menu
 with Play/Connect greyed, Play Offline + Config, logo/name/creator/
 icon, loading screens, offline teleport between payload places,
 assets only from bundled contents/gameasseting in memory,
@@ -223,3 +223,22 @@ release web template rebuilt (key slot verified), test project
 re-exported one TESTGAME.html. Headless Chrome in this VM refuses
 startup (WebGL domain policy), so menu render is not screenshot-
 verified here; maintainer browser test decides.
+
+## Edit round 8 (2026-12-27)
+1 Permission denied: every .sh invocation in studio-build.yml and
+standalone-templates.yml now runs via bash explicitly (standalone
+build/package scripts and tools/macos/bundle.sh); scripts keep +x;
+docs/messages use the bash prefix for standalone scripts.
+2 Web standalone removed completely (not dormant): platform, CLI,
+template, .html assembly, manifest hosting flags, IndexedDB shell,
+workflow template jobs, package catalog entries. Deleted files:
+`tools/standalone/build-web`.sh,
+crates/rustudio-web/src/standalone_app.rs,
+crates/rustudio-web/src/standalone_storage.rs,
+crates/rustudio-standalone/src/storage.rs. rustudio-web restored to
+upstream studio boot; engine/player Web-standalone wiring removed
+(wasm standalone surface is inert stubs for web studio play). Old
+"Web" profiles load as Windows (core profile + UI draft, migrated
+on save); old manifests with the hosting flags still deserialize.
+Kept: client teleport disconnect/reconnect, host unchanged,
+Options/Debug logs, Mac/Android, generated UserId.

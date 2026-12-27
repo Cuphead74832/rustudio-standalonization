@@ -1,4 +1,4 @@
-//! Mac / Web / Android export assembly.
+//! Mac / Android export assembly.
 //!
 //! The payload itself is identical on every platform (places,
 //! assets and contents embedded, bytecode scripts, per-session
@@ -16,18 +16,6 @@
 //!   append, and the payload is re-read afterwards to prove the
 //!   signer did not strip the overlay; if it did, the unsigned
 //!   (working) executable is restored and a warning says so.
-//! - **Web**: one self-contained `.html`: the wasm player and its
-//!   wasm-bindgen glue embedded base64, the payload frame embedded
-//!   base64 beside them. A wasm module cannot carry an appended
-//!   frame (trailing bytes fail validation), so the frame travels
-//!   separately and the page hands both to the runtime as
-//!   `window.__RUSTUDIO_STANDALONE_WASM__` (key slot already patched)
-//!   and `window.__RUSTUDIO_STANDALONE_PAYLOAD__` (the frame); the
-//!   runtime opens it with
-//!   [`crate::unpack_payload_frame_with_carrier`]. Serve the file
-//!   from any static webserver (or open it directly); hosting a
-//!   server from it is disabled in the manifest
-//!   (`play_offline_only`/`connect_greyed`).
 //! - **Android**: the template APK (every ABI's native lib inside)
 //!   with the payload frame injected as `assets/standalone-payload.bin`,
 //!   the key slot patched in the main native lib of every ABI
@@ -40,7 +28,6 @@
 
 use crate::payload::{
     embed_payload_in_carrier_bytes, has_key_slot_marker, pack_payload, patch_payload_key_slot,
-    patch_payload_key_slot_in_wasm,
 };
 use crate::zipfile::{read_zip, write_zip, ZipEntry};
 use crate::{ExportProfile, Payload, PayloadKey};
@@ -48,10 +35,6 @@ use std::path::{Path, PathBuf};
 
 /// Asset path of the payload frame inside an exported APK.
 pub const ANDROID_PAYLOAD_ASSET: &str = "assets/standalone-payload.bin";
-/// JS global holding the patched wasm bytes in a Web export.
-pub const WEB_WASM_GLOBAL: &str = "__RUSTUDIO_STANDALONE_WASM__";
-/// JS global holding the payload frame bytes in a Web export.
-pub const WEB_PAYLOAD_GLOBAL: &str = "__RUSTUDIO_STANDALONE_PAYLOAD__";
 
 /// Placeholder application id the Android template APK is built with
 /// (`tools/standalone/build-android.sh`); export rewrites it to the
@@ -71,31 +54,6 @@ fn xml_escape(text: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
-}
-
-fn base64_encode(data: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        out.push(TABLE[(b[0] >> 2) as usize] as char);
-        out.push(TABLE[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(b[2] & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }
 
 // ---------------------------------------------------------------- Mac
@@ -195,7 +153,7 @@ pub fn assemble_mac_app(
     if !is_macho {
         warnings.push(
             "Mac template does not start with a Mach-O magic; exporting anyway \
-             (a real template is built by tools/standalone/build-mac.sh)"
+             (a real template is built by bash tools/standalone/build-mac.sh)"
                 .to_string(),
         );
     }
@@ -311,160 +269,6 @@ pub fn assemble_mac_app(
         ),
     }
     Ok((app, warnings))
-}
-
-// ---------------------------------------------------------------- Web
-
-/// Finds `(wasm, glue_js)` bytes in a Web template: a directory
-/// holding the wasm-bindgen output (`*_bg.wasm` + matching `.js`), or
-/// a `.wasm` file with its glue beside it.
-fn read_web_template(template_path: &Path) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let (wasm_path, js_path) = if template_path.is_dir() {
-        let mut wasm = None;
-        let mut js = None;
-        let entries = std::fs::read_dir(template_path)
-            .map_err(|e| format!("reading {}: {e}", template_path.display()))?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            match path.extension().and_then(|e| e.to_str()) {
-                Some("wasm") => wasm = Some(path),
-                Some("js") => js = Some(path),
-                _ => {}
-            }
-        }
-        match (wasm, js) {
-            (Some(w), Some(j)) => (w, j),
-            _ => {
-                return Err(format!(
-                    "Web template folder {} must contain the wasm player (.wasm) \
-                     and its wasm-bindgen glue (.js); build it with \
-                     tools/standalone/build-web.sh",
-                    template_path.display()
-                ))
-            }
-        }
-    } else {
-        let stem = template_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .trim_end_matches(".wasm")
-            .trim_end_matches("_bg")
-            .to_string();
-        let js = template_path.with_file_name(format!("{stem}.js"));
-        if !js.is_file() {
-            return Err(format!(
-                "Web template {} has no wasm-bindgen glue beside it (expected {}); \
-                 build it with tools/standalone/build-web.sh",
-                template_path.display(),
-                js.display()
-            ));
-        }
-        (template_path.to_path_buf(), js)
-    };
-    let wasm = std::fs::read(&wasm_path)
-        .map_err(|e| format!("reading {}: {e}", wasm_path.display()))?;
-    let glue = std::fs::read(&js_path)
-        .map_err(|e| format!("reading {}: {e}", js_path.display()))?;
-    Ok((wasm, glue))
-}
-
-/// Assembles the single self-contained `.html` Web export. The
-/// manifest inside `payload` must already carry the Web hosting
-/// flags (`StandaloneManifest::new` sets them for Web profiles).
-pub fn assemble_web_html(
-    template_path: &Path,
-    output_dir: &Path,
-    profile: &ExportProfile,
-    payload: &Payload,
-    key: &PayloadKey,
-) -> Result<(PathBuf, Vec<String>), String> {
-    let (mut wasm, glue) = read_web_template(template_path)?;
-    if !wasm.starts_with(b"\0asm") {
-        return Err(format!(
-            "Web template {} is not a wasm module",
-            template_path.display()
-        ));
-    }
-    // Patch the session key into the wasm's key slot; the frame
-    // itself travels separately (see module docs). The wasm finder
-    // requires the slot's sentinel tail: without it the zero shares
-    // may have been trimmed from the data segment and the bytes
-    // after the marker are not provably patchable.
-    patch_payload_key_slot_in_wasm(&mut wasm, key)
-        .map_err(|e| format!("Web template {}: {e}", template_path.display()))?;
-    let frame = pack_payload(payload, Some(key))?;
-
-    let game = if profile.game_name.trim().is_empty() {
-        "Game".to_string()
-    } else {
-        profile.game_name.trim().to_string()
-    };
-    let html = format!(
-        r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
-<title>{title}</title>
-<style>
-  html, body {{ margin: 0; padding: 0; height: 100%; background: #111; overflow: hidden; }}
-  #rustudio_canvas {{ width: 100%; height: 100%; display: block; touch-action: none; }}
-  #loading_overlay {{ position: fixed; inset: 0; display: flex; align-items: center;
-    justify-content: center; color: #ddd; font-family: system-ui, sans-serif; }}
-</style>
-</head>
-<body>
-<canvas id="rustudio_canvas"></canvas>
-<div id="loading_overlay">Loading {title}…</div>
-<script type="module">
-// Single-file Web standalone: wasm player + glue + game payload are
-// embedded base64 below. The payload frame cannot be appended to the
-// wasm module (trailing bytes fail validation), so both byte arrays
-// are handed to the runtime as globals before it starts; the runtime
-// opens the frame against the key slot patched into the wasm.
-// Hosting is disabled for Web standalones (manifest
-// play_offline_only/connect_greyed): Play is offline-only.
-const WASM_B64 = "{wasm_b64}";
-const GLUE_B64 = "{glue_b64}";
-const PAYLOAD_B64 = "{payload_b64}";
-function b64ToBytes(b64) {{
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return bytes;
-}}
-const wasmBytes = b64ToBytes(WASM_B64);
-window.{wasm_global} = wasmBytes;
-window.{payload_global} = b64ToBytes(PAYLOAD_B64);
-const glueUrl = URL.createObjectURL(
-  new Blob([b64ToBytes(GLUE_B64)], {{ type: "text/javascript" }}));
-try {{
-  const glue = await import(glueUrl);
-  const init = glue.default ?? glue.init;
-  if (typeof init !== "function") throw new Error("wasm glue has no init export");
-  await init(wasmBytes);
-}} catch (err) {{
-  document.getElementById("loading_overlay").textContent =
-    "Failed to start: " + err;
-  throw err;
-}}
-</script>
-</body>
-</html>
-"#,
-        title = xml_escape(&game),
-        wasm_b64 = base64_encode(&wasm),
-        glue_b64 = base64_encode(&glue),
-        payload_b64 = base64_encode(&frame),
-        wasm_global = WEB_WASM_GLOBAL,
-        payload_global = WEB_PAYLOAD_GLOBAL,
-    );
-    std::fs::create_dir_all(output_dir)
-        .map_err(|e| format!("creating {}: {e}", output_dir.display()))?;
-    let out = output_dir.join(format!("{game}.html"));
-    std::fs::write(&out, html).map_err(|e| format!("writing {}: {e}", out.display()))?;
-    Ok((out, Vec::new()))
 }
 
 // ------------------------------------------------------------ Android
@@ -752,7 +556,7 @@ pub fn inject_apk_payload(
                 warnings.push(
                     "Android template manifest carries neither the placeholder \
                      package nor label; the APK keeps the template's identity \
-                     (rebuild the template with tools/standalone/build-android.sh)"
+                     (rebuild the template with bash tools/standalone/build-android.sh)"
                         .to_string(),
                 );
             }
@@ -772,7 +576,7 @@ pub fn inject_apk_payload(
         return Err(
             "Android template APK contains no lib/<abi>/*.so native library \
              with a payload key slot; rebuild it with \
-             tools/standalone/build-android.sh"
+             bash tools/standalone/build-android.sh"
                 .to_string(),
         );
     }
@@ -932,7 +736,6 @@ mod tests {
         let exe = app.join("Contents/MacOS/My Game");
         let loaded = crate::read_payload_from_exe(&exe).unwrap().unwrap();
         assert_eq!(loaded.manifest.main_place_id, 7);
-        assert!(!loaded.manifest.play_offline_only);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -956,109 +759,6 @@ mod tests {
             "{warnings:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn web_single_html_assembly() {
-        let dir = temp_dir("web");
-        let template_dir = dir.join("web-client");
-        std::fs::create_dir_all(&template_dir).unwrap();
-        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
-        wasm.extend_from_slice(&crate::payload::unpatched_key_slot_with_sentinel());
-        std::fs::write(template_dir.join("player_bg.wasm"), &wasm).unwrap();
-        std::fs::write(
-            template_dir.join("player.js"),
-            b"export default async function init() {}",
-        )
-        .unwrap();
-        let (profile, payload) = sample_payload(TargetPlatform::Web);
-        assert!(payload.manifest.play_offline_only);
-        assert!(payload.manifest.connect_greyed);
-        let key = PayloadKey::from_bytes([6u8; 32]);
-        let (html_path, _) =
-            assemble_web_html(&template_dir, &dir, &profile, &payload, &key).unwrap();
-        assert_eq!(html_path, dir.join("My Game.html"));
-        let html = std::fs::read_to_string(&html_path).unwrap();
-        assert!(html.contains(WEB_WASM_GLOBAL));
-        assert!(html.contains(WEB_PAYLOAD_GLOBAL));
-        assert!(html.contains("rustudio_canvas"));
-        // Exactly one file was produced beside the template folder.
-        let produced: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name())
-            .collect();
-        assert_eq!(produced.len(), 2, "{produced:?}");
-        // The embedded frame opens against the patched wasm carrier:
-        // extract both base64 blobs the way the page would.
-        let extract = |name: &str| -> Vec<u8> {
-            let start = html.find(&format!("const {name} = \"")).unwrap()
-                + format!("const {name} = \"").len();
-            let end = html[start..].find('"').unwrap() + start;
-            base64_decode(&html[start..end])
-        };
-        let patched_wasm = extract("WASM_B64");
-        let frame = extract("PAYLOAD_B64");
-        let loaded = crate::unpack_payload_frame_with_carrier(&patched_wasm, &frame).unwrap();
-        assert_eq!(loaded.manifest.main_place_id, 7);
-        assert!(loaded.manifest.play_offline_only && loaded.manifest.connect_greyed);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn web_template_without_patchable_slot_fails() {
-        // The shipped-template failure this guards: a wasm whose
-        // entry point never anchored the standalone crate has no
-        // slot at all, and a pre-sentinel slot's shares are not
-        // provably patchable. Both must fail the export with a
-        // rebuild message, never produce an unobfuscated .html.
-        for (tag, slot) in [
-            ("web-noslot", Vec::new()),
-            ("web-nosentinel", crate::unpatched_key_slot().to_vec()),
-        ] {
-            let dir = temp_dir(tag);
-            let template_dir = dir.join("web-client");
-            std::fs::create_dir_all(&template_dir).unwrap();
-            let mut wasm = b"\0asm\x01\0\0\0".to_vec();
-            wasm.extend_from_slice(&slot);
-            wasm.extend_from_slice(b"section-bytes");
-            std::fs::write(template_dir.join("player_bg.wasm"), &wasm).unwrap();
-            std::fs::write(template_dir.join("player.js"), b"export default 1").unwrap();
-            let (profile, payload) = sample_payload(TargetPlatform::Web);
-            let key = PayloadKey::from_bytes([6u8; 32]);
-            let err = assemble_web_html(&template_dir, &dir, &profile, &payload, &key)
-                .unwrap_err();
-            assert!(err.contains("rebuild"), "{tag}: {err}");
-            assert!(!dir.join("My Game.html").exists(), "{tag}");
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-    }
-
-    fn base64_decode(text: &str) -> Vec<u8> {
-        let mut table = [255u8; 256];
-        for (i, c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-            .iter()
-            .enumerate()
-        {
-            table[*c as usize] = i as u8;
-        }
-        let mut out = Vec::new();
-        let bytes: Vec<u8> = text.bytes().filter(|b| *b != b'=').collect();
-        for chunk in bytes.chunks(4) {
-            let v: Vec<u32> = chunk.iter().map(|b| u32::from(table[*b as usize])).collect();
-            let n = (v[0] << 18)
-                | (v[1] << 12)
-                | (v.get(2).copied().unwrap_or(0) << 6)
-                | v.get(3).copied().unwrap_or(0);
-            out.push((n >> 16) as u8);
-            if chunk.len() > 2 {
-                out.push((n >> 8) as u8);
-            }
-            if chunk.len() > 3 {
-                out.push(n as u8);
-            }
-        }
-        out
     }
 
     /// Minimal binary AXML: header + UTF-8 string pool with the
@@ -1212,8 +912,8 @@ mod tests {
     #[test]
     fn apk_main_lib_without_slot_fails() {
         // Helper libs are skipped, but the main lib carrying no
-        // slot (dead-code-eliminated, like the Web template was)
-        // must fail loudly instead of shipping an unopenable APK.
+        // slot (dead-code-eliminated) must fail loudly instead of
+        // shipping an unopenable APK.
         let apk = write_zip(&[
             ZipEntry {
                 name: "AndroidManifest.xml".into(),

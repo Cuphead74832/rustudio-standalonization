@@ -6,16 +6,6 @@
 
 pub mod viewer;
 
-/// Web standalone payload + IndexedDB DataStore/config persistence
-/// (wasm only; the native build has a real filesystem).
-#[cfg(target_arch = "wasm32")]
-pub mod standalone_storage;
-
-/// Web standalone shell (menu / Play Offline / Config) booted when
-/// the page carries an exported payload instead of the studio.
-#[cfg(target_arch = "wasm32")]
-pub mod standalone_app;
-
 use egui::{Color32, RichText};
 use rustudio_core::time::Instant;
 

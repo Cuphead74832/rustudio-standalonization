@@ -4,7 +4,7 @@
 use crate::payload::append_payload_to_exe;
 use crate::place::transform_place_scripts;
 use crate::project::{offline_project_assets_dir, scan_offline_project};
-use crate::platforms::{assemble_android_apk, assemble_mac_app, assemble_web_html};
+use crate::platforms::{assemble_android_apk, assemble_mac_app};
 use crate::{
     missing_template_error, AndroidSigning, ExportProfile, Payload, PayloadKey, PlaceEntry,
     StandaloneManifest, TargetPlatform, TemplateKind,
@@ -158,9 +158,8 @@ fn exe_file_name(profile: &ExportProfile) -> String {
     match profile.platform {
         TargetPlatform::Windows => format!("{name}.exe"),
         TargetPlatform::Linux | TargetPlatform::Mac => name,
-        // Web/Android containers are named by their assemblers; this
-        // is only the base name.
-        TargetPlatform::Web => format!("{name}.html"),
+        // The Android container is named by its assembler; this is
+        // only the base name.
         TargetPlatform::Android => format!("{name}.apk"),
     }
 }
@@ -186,9 +185,7 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// - `<output>/export-manifest.json`: the manifest, for inspection
 ///   (folder exports only; single-file writes just the exe).
 /// - Mac: `<output>/<game name>.app` (Client-only, always
-///   single-file); Web: `<output>/<game name>.html` (one
-///   self-contained file, hosting disabled in the manifest);
-///   Android: `<output>/<game name>.apk` (signed with this
+///   single-file); Android: `<output>/<game name>.apk` (signed with this
 ///   computer's key). See the `platforms` module for the containers
 ///   and [`crate::TargetPlatform`] for the rules.
 ///
@@ -200,7 +197,7 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
     let mut enforced_profile = req.profile.clone();
     let protection_overridden = enforced_profile.enforce_mandatory_protection();
-    // Platform rules: Mac/Web/Android are Client-only (refused, not
+    // Platform rules: Mac/Android are Client-only (refused, not
     // coerced) and always single-file (coerced, with a warning).
     enforced_profile
         .platform
@@ -222,14 +219,7 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
                 .to_string(),
         );
     }
-    // The Web template is a directory (wasm + glue); every other
-    // template is a single file.
-    let template_exists = if profile.platform == TargetPlatform::Web {
-        req.template_path.exists()
-    } else {
-        req.template_path.is_file()
-    };
-    if !template_exists {
+    if !req.template_path.is_file() {
         return Err(format!(
             "{} (looked for {})",
             missing_template_error(profile.platform, profile.template, None),
@@ -371,8 +361,6 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
     let assets_packed = assets.len();
     let mut manifest_profile = profile.clone();
     manifest_profile.main_place_id = main_place_id;
-    // Manifest::new derives the hosting flags from the platform
-    // (Web: play-offline-only + connect-greyed).
     let manifest = StandaloneManifest::new(
         manifest_profile,
         places.iter().map(|(entry, _)| entry.clone()).collect(),
@@ -413,9 +401,9 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
         contents: payload_contents,
         icon: icon_bytes,
     };
-    // Mac/Web/Android containers: same payload, different wrapper.
-    // All three are single-file (enforced above), so assets/contents
-    // are already embedded in the payload.
+    // Mac/Android containers: same payload, different wrapper.
+    // Both are single-file (enforced above), so assets/contents are
+    // already embedded in the payload.
     if profile.platform.forces_single_file() {
         let session_key = req
             .session_key
@@ -423,13 +411,6 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
             .unwrap_or_else(PayloadKey::generate);
         let (exe_path, mut platform_warnings) = match profile.platform {
             TargetPlatform::Mac => assemble_mac_app(
-                &req.template_path,
-                &req.output_dir,
-                profile,
-                &payload,
-                &session_key,
-            )?,
-            TargetPlatform::Web => assemble_web_html(
                 &req.template_path,
                 &req.output_dir,
                 profile,
@@ -445,7 +426,7 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
                 req.android_signing.as_ref(),
             )?,
             TargetPlatform::Windows | TargetPlatform::Linux => {
-                unreachable!("forces_single_file is Mac/Web/Android only")
+                unreachable!("forces_single_file is Mac/Android only")
             }
         };
         warnings.append(&mut platform_warnings);

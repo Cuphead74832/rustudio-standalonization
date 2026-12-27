@@ -224,9 +224,7 @@ thread_local! {
     static TEST_DATASTORE_DIR: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The savefile's name (`universe-<id>.json`, …): the file name on
-/// disk, and the storage key where persistence is key/value instead
-/// of a folder (Web standalone IndexedDB).
+/// The savefile's name (`universe-<id>.json`, …) on disk.
 fn local_datastore_name(lua: &Lua) -> String {
     let universe = PLAY_UNIVERSE.load(std::sync::atomic::Ordering::Relaxed);
     let (place_id, doc_path) = lua
@@ -288,12 +286,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     let universe = PLAY_UNIVERSE.load(std::sync::atomic::Ordering::Relaxed);
     // A pinned savefile folder (offline project / standalone) always
     // means local DataStores, whatever universe the place emulates.
-    // So does installed key/value storage (Web standalone IndexedDB).
     install_mode(
         lua,
-        local_mode_for(universe)
-            || datastore_savefile_dir().is_some()
-            || crate::standalone::has_datastore_storage(),
+        local_mode_for(universe) || datastore_savefile_dir().is_some(),
     )
 }
 fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
@@ -314,29 +309,7 @@ fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
         .load("return function(s) return game:GetService('HttpService'):JSONDecode(s) end")
         .eval::<mlua::Function>()?;
     let persist_path = local_mode.then(|| local_datastore_file(lua)).flatten();
-    // Key/value persistence (Web standalone IndexedDB) wins over the
-    // file path: there is no folder to pin in a browser tab. Same
-    // savefile name as the key, same lazy creation (the local store
-    // only calls save after an actual mutation).
-    let storage_key = (local_mode && crate::standalone::has_datastore_storage())
-        .then(|| local_datastore_name(lua));
-    let (io_load, io_save): (Value, Value) = if let Some(key) = storage_key {
-        let load_key = key.clone();
-        let load_fn = lua.create_function(move |lua, ()| {
-            match crate::standalone::datastore_storage_load(&load_key) {
-                Some(bytes) => Ok(Value::String(lua.create_string(&bytes)?)),
-                None => Ok(Value::Nil),
-            }
-        })?;
-        let save_fn = lua.create_function(move |_, text: String| {
-            let _queue = DATASTORE_WRITE_QUEUE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            crate::standalone::datastore_storage_save(&key, text.as_bytes());
-            Ok(())
-        })?;
-        (Value::Function(load_fn), Value::Function(save_fn))
-    } else if let Some(path) = persist_path {
+    let (io_load, io_save): (Value, Value) = if let Some(path) = persist_path {
         let load_path = path.clone();
         let save_path = path;
         let load_fn = lua.create_function(move |lua, ()| {

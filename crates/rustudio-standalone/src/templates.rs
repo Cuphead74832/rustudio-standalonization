@@ -4,7 +4,7 @@
 //!
 //! Templates are prebuilt per platform by `tools/standalone/build-*.sh`
 //! (or the matching CI job) and packaged beside the studio. A studio
-//! package may legitimately lack some templates (e.g. the Mac/Web/
+//! package may legitimately lack some templates (e.g. the Mac/
 //! Android template was not built for that release): the catalog
 //! lists those as `built: false` with the reason, and exporting for
 //! such a platform fails with a clear message naming the build
@@ -17,12 +17,11 @@ use std::path::{Path, PathBuf};
 /// One `templates.json` row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateCatalogEntry {
-    /// Lowercase platform id: `windows`/`linux`/`mac`/`web`/`android`.
+    /// Lowercase platform id: `windows`/`linux`/`mac`/`android`.
     pub platform: String,
     /// `client` or `server`.
     pub kind: String,
-    /// File (or, for Web, directory) name inside `templates/`.
-    /// Empty when `built` is false.
+    /// File name inside `templates/`. Empty when `built` is false.
     #[serde(default)]
     pub file: String,
     /// Whether this package actually ships the template. Absent in
@@ -85,7 +84,7 @@ impl TemplateCatalog {
             templates,
             note: "Client and Server templates are the same player binary where both \
                    exist; the exported payload profile decides menu vs headless \
-                   server. Mac/Web/Android are Client-only."
+                   server. Mac/Android are Client-only."
                 .to_string(),
         }
     }
@@ -110,11 +109,10 @@ impl TemplateCatalog {
 /// missing-template errors.
 pub fn template_build_script(platform: TargetPlatform) -> &'static str {
     match platform {
-        TargetPlatform::Windows => "tools/standalone/build-windows.sh",
+        TargetPlatform::Windows => "bash tools/standalone/build-windows.sh",
         TargetPlatform::Linux => "cargo build --release -p rustudio-player",
-        TargetPlatform::Mac => "tools/standalone/build-mac.sh",
-        TargetPlatform::Web => "tools/standalone/build-web.sh",
-        TargetPlatform::Android => "tools/standalone/build-android.sh",
+        TargetPlatform::Mac => "bash tools/standalone/build-mac.sh",
+        TargetPlatform::Android => "bash tools/standalone/build-android.sh",
     }
 }
 
@@ -195,8 +193,8 @@ mod tests {
             &["windows-client.exe", "linux-client"],
             "not built for this package",
         );
-        // 2 (Windows) + 2 (Linux) + 1 each Mac/Web/Android.
-        assert_eq!(catalog.templates.len(), 7);
+        // 2 (Windows) + 2 (Linux) + 1 each Mac/Android.
+        assert_eq!(catalog.templates.len(), 6);
         let mac = catalog
             .entry(TargetPlatform::Mac, TemplateKind::Client)
             .unwrap();
@@ -235,10 +233,13 @@ mod tests {
             bundled_template_path(&dir, TargetPlatform::Mac, TemplateKind::Client).unwrap(),
             dir.join("mac-client")
         );
-        let err =
-            bundled_template_path(&dir, TargetPlatform::Web, TemplateKind::Client).unwrap_err();
-        assert!(err.contains("Web Client template is not included"), "{err}");
-        assert!(err.contains("tools/standalone/build-web.sh"), "{err}");
+        let err = bundled_template_path(&dir, TargetPlatform::Android, TemplateKind::Client)
+            .unwrap_err();
+        assert!(
+            err.contains("Android Client template is not included"),
+            "{err}"
+        );
+        assert!(err.contains("bash tools/standalone/build-android.sh"), "{err}");
         assert!(err.contains("template not built"), "{err}");
         // Server on Mac is a platform-rule error, not a missing file.
         let err =

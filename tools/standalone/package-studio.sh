@@ -8,7 +8,7 @@
 #   rustudio.app bundle directory (mac).
 # Templates are read from dist/templates/ (override: EXTRA_TEMPLATES):
 #   windows-client.exe windows-server.exe linux-client linux-server
-#   mac-client web-client/ android-client.apk
+#   mac-client android-client.apk
 # Absent templates are catalogued built:false in templates.json.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -35,12 +35,6 @@ for name in windows-client.exe windows-server.exe linux-client \
     echo "template not built, catalogued as absent: $name"
   fi
 done
-if [ -d "$EXTRA_TEMPLATES/web-client" ]; then
-  cp -r "$EXTRA_TEMPLATES/web-client" "$OUT/templates/web-client"
-  echo "included template: web-client/"
-else
-  echo "template not built, catalogued as absent: web-client/"
-fi
 cp api-dump.json LICENSE README.md CREDITS.md \
    CHANGES-STANDALONIZATION.md STANDALONIZATION-PROGRESS.md "$OUT/"
 [ -d plugins ] && cp -r plugins "$OUT/plugins"
@@ -58,7 +52,6 @@ for platform, kind, file in [
     ("linux", "client", "linux-client"),
     ("linux", "server", "linux-server"),
     ("mac", "client", "mac-client"),
-    ("web", "client", "web-client"),
     ("android", "client", "android-client.apk"),
 ]:
     built = os.path.exists(os.path.join(templates_dir, file))
@@ -72,7 +65,7 @@ catalog = {
     "templates": rows,
     "note": "Client and Server templates are the same player binary where both "
             "exist; the exported payload profile decides menu vs headless "
-            "server. Mac/Web/Android are Client-only.",
+            "server. Mac/Android are Client-only.",
 }
 with open(os.path.join(templates_dir, "templates.json"), "w") as f:
     json.dump(catalog, f, indent=2)

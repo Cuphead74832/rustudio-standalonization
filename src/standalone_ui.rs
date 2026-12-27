@@ -106,7 +106,9 @@ pub struct ProfileDraft {
     pub default_username: String,
     pub default_display_name: String,
     pub icon_path: String,
-    /// "Windows" | "Linux" | "Mac" | "Web" | "Android"
+    /// "Windows" | "Linux" | "Mac" | "Android" (a stored "Web"
+    /// from before that platform was removed migrates to "Windows"
+    /// on load; see `enforce_mandatory_protection`)
     pub platform: String,
     /// Bundle/application id for Mac/Android; blank derives one from
     /// the game name. Absent in old export-profiles.json (serde
@@ -164,6 +166,14 @@ impl Default for ProfileDraft {
     }
 }
 
+/// Whether a stored platform label names the removed Web platform.
+fn is_removed_web_platform(label: &str) -> bool {
+    matches!(
+        label.trim().to_ascii_lowercase().as_str(),
+        "web" | "html" | "wasm"
+    )
+}
+
 impl ProfileDraft {
     /// Forces the mandatory protections on. Returns `true` when a
     /// stored `false` (old `export-profiles.json`) had to be overridden,
@@ -173,10 +183,29 @@ impl ProfileDraft {
         self.embed_places = true;
         self.bytecode_scripts = true;
         self.obfuscate = true;
-        // Platform rules: Mac/Web/Android are Client-only and always
+        // The removed Web platform: a stored "Web"/"html"/"wasm"
+        // profile migrates explicitly to Windows (never silently
+        // kept), its stale Web template path is cleared so the
+        // bundled Windows template is used, and the caller marks
+        // the file dirty / surfaces a notice. Any other unknown
+        // label (hand-edited typo) migrates the same way.
+        if is_removed_web_platform(&self.platform) {
+            self.platform = TargetPlatform::Windows.label().into();
+            if self.template_path.contains(concat!("web", "-client")) {
+                self.template_path.clear();
+            }
+            overridden = true;
+        }
+        // Platform rules: Mac/Android are Client-only and always
         // single-file, whatever a stored/hand-edited profile says.
-        let platform = TargetPlatform::from_label(&self.platform)
-            .unwrap_or(TargetPlatform::Windows);
+        let platform = match TargetPlatform::from_label(&self.platform) {
+            Some(platform) => platform,
+            None => {
+                self.platform = TargetPlatform::Windows.label().into();
+                overridden = true;
+                TargetPlatform::Windows
+            }
+        };
         if !platform.allows_server() && self.template == "Server" {
             self.template = "Client".into();
             overridden = true;
@@ -215,7 +244,7 @@ impl ProfileDraft {
                 TemplateKind::Client
             },
             allow_multiplayer: self.allow_multiplayer,
-            // Mac/Web/Android are always single-file.
+            // Mac/Android are always single-file.
             single_file: self.single_file || self.platform().forces_single_file(),
             bundle_id: self.bundle_id.clone(),
             // Mandatory, no opt-outs (the draft fields are forced true
@@ -474,8 +503,17 @@ impl StandaloneUi {
             // them on and rewrite the file so the stored profiles match
             // what export will actually do.
             let mut migrated = false;
+            let mut web_migrated = false;
             for p in &mut self.profiles {
+                web_migrated |= is_removed_web_platform(&p.platform);
                 migrated |= p.enforce_mandatory_protection();
+            }
+            if web_migrated {
+                self.notice = Some(
+                    "The Web export platform was removed; profile(s) that used it \
+                     were migrated to Windows. Pick another platform if needed."
+                        .into(),
+                );
             }
             if migrated {
                 self.persist();
@@ -1096,8 +1134,19 @@ impl Editor {
                                         p.profiles.push(ProfileDraft::default());
                                     }
                                     let mut migrated = false;
+                                    let mut web_migrated = false;
                                     for draft in &mut p.profiles {
+                                        web_migrated |=
+                                            is_removed_web_platform(&draft.platform);
                                         migrated |= draft.enforce_mandatory_protection();
+                                    }
+                                    if web_migrated {
+                                        self.standalone.notice = Some(
+                                            "The Web export platform was removed; \
+                                             profile(s) that used it were migrated \
+                                             to Windows."
+                                                .into(),
+                                        );
                                     }
                                     self.standalone.selected =
                                         p.selected.min(p.profiles.len() - 1);
@@ -1519,17 +1568,7 @@ impl Editor {
                     .min(40.0);
                 let body_h = (avail.y - (60.0 + offline_h + notice_h)).clamp(300.0, 620.0);
                 let right_w = (avail.x - 174.0).max(360.0);
-                // The Web single-file note wraps to two lines in a
-                // narrow pane, so it needs a taller Options reserve.
-                let web_note_extra = if right_w < 560.0
-                    && self.standalone.profiles[self.standalone.selected].platform()
-                        == TargetPlatform::Web
-                {
-                    18.0
-                } else {
-                    0.0
-                };
-                let fields_h = (body_h - 176.0 - web_note_extra).clamp(170.0, 470.0);
+                let fields_h = (body_h - 176.0).clamp(170.0, 470.0);
                 ui.horizontal_top(|ui| {
                     // Profile list
                     ui.vertical(|ui| {
@@ -1695,7 +1734,7 @@ impl Editor {
                                                     }
                                                 });
                                             ui.end_row();
-                                            // Mac/Web/Android are Client-only:
+                                            // Mac/Android are Client-only:
                                             // no Server choice is offered.
                                             let platform = p.platform();
                                             if !platform.allows_server() && p.template == "Server" {
@@ -1754,17 +1793,8 @@ impl Editor {
                             .checkbox(&mut p.allow_multiplayer, "Allow multiplayer")
                             .changed();
                         // Mac/Android: single-file toggle forced on and
-                        // disabled. Web: no folder toggle at all (always
-                        // one .html file).
+                        // disabled.
                         match p.platform() {
-                            TargetPlatform::Web => {
-                                ui.add(
-                                    egui::Label::new(
-                                        "Single .html file (hosting disabled: Play offline only, Connect greyed)",
-                                    )
-                                    .wrap(),
-                                );
-                            }
                             TargetPlatform::Mac => {
                                 ui.add_enabled(
                                     false,
@@ -1910,7 +1940,7 @@ impl Editor {
         }
         let draft = self.standalone.profiles[self.standalone.selected].clone();
         // Bundled templates live in templates/ beside the studio exe
-        // (windows-client.exe, linux-server, mac-client, web-client/,
+        // (windows-client.exe, linux-server, mac-client,
         // android-client.apk, catalogued in templates.json); an
         // explicit template path overrides them. A template this
         // package did not build reports its recorded reason plus the
@@ -2524,9 +2554,9 @@ mod tests {
         assert_eq!(profile.platform, TargetPlatform::Linux);
         assert_eq!(profile.template, TemplateKind::Server);
 
-        // Mac/Web/Android drafts: Server coerced to Client and
+        // Mac/Android drafts: Server coerced to Client and
         // single-file forced on load/migration and at conversion.
-        for platform in ["Mac", "Web", "Android"] {
+        for platform in ["Mac", "Android"] {
             let mut draft: ProfileDraft = serde_json::from_str(&format!(
                 r#"{{"platform":"{platform}","template":"Server","single_file":false}}"#
             ))
@@ -2538,6 +2568,29 @@ mod tests {
             assert_eq!(profile.template, TemplateKind::Client);
             assert!(profile.single_file);
         }
+
+        // A draft saved while the Web platform existed loads and
+        // migrates to Windows (rewritten on save), keeping its
+        // Client template and single-file setting.
+        let mut draft: ProfileDraft = serde_json::from_str(concat!(
+            r#"{"platform":"Web","template":"Client","single_file":true,"#,
+            r#""template_path":"templates/web"#,
+            r#"-client"}"#
+        ))
+        .unwrap();
+        assert!(draft.enforce_mandatory_protection());
+        assert_eq!(draft.platform, "Windows");
+        assert_eq!(draft.template_path, "", "stale Web template path cleared");
+        for alias in ["html", "wasm", " web "] {
+            let mut draft: ProfileDraft =
+                serde_json::from_str(&format!(r#"{{"platform":"{alias}"}}"#)).unwrap();
+            assert!(draft.enforce_mandatory_protection(), "{alias}");
+            assert_eq!(draft.platform, "Windows", "{alias}");
+        }
+        let profile = draft.to_export_profile();
+        assert_eq!(profile.platform, TargetPlatform::Windows);
+        assert_eq!(profile.template, TemplateKind::Client);
+        assert!(profile.single_file);
     }
 
     #[test]

@@ -22,21 +22,20 @@ Modifications in this fork, for personal game preservation:
   tolerant), `IsStudio()` false, no internet fetching.
 - Local Team Create: host/join a session from the home page over TCP
   (whole-place sync).
-- Mac/Web/Android export targets (Client-only, always single-file):
+- Mac/Android export targets (Client-only, always single-file):
   Mac `.app` bundle (universal template, payload overlay, ad-hoc
-  signing after append), Web single self-contained `.html` (wasm +
-  glue + payload embedded, hosting disabled in the manifest,
-  IndexedDB DataStore/config persistence), Android signed `.apk`
+  signing after append), Android signed `.apk`
   (all ABIs, payload asset injection, per-computer signing key
   generated on first studio start and auto-renewed; no shared key).
-  Template build scripts in `tools/standalone/build-{mac,web,
-  android}.sh`, CI in `.github/workflows/standalone-templates.yml`;
+  Template build scripts in `bash tools/standalone/build-mac.sh` /
+  `bash tools/standalone/build-android.sh`, CI in
+  `.github/workflows/standalone-templates.yml`;
   `templates/templates.json` catalogs templates a package did not
   build, with the reason.
 
 Windows build fix (2026-12-25): Windows exes must be linked with
 clang + ld.lld and a static mingw runtime
-(`tools/standalone/build-windows.sh`). Linking with the default mingw
+(`bash tools/standalone/build-windows.sh`). Linking with the default mingw
 gcc/GNU ld (binutils 2.41) produced exes that crashed with 0xC0000005 in
 `std::rt::lang_start_internal` (native TLS) before main. The shipped
 Windows studio/templates import no libstdc++/libgcc/libwinpthread DLLs.
@@ -126,8 +125,8 @@ Edit round 2 (2026-12-26, the test report):
   generates a persistent OS-random 10-digit UserId on standalone
   startup (config/IndexedDB), unless Config or the profile sets one.
   Mac (single-file .app, Client only), Web (single-file .html only,
-  Play Offline only with Connect greyed, IndexedDB saves, no Server)
-  and Android (signed APK, no Server, per-computer signing key
+  Play Offline only with Connect greyed, no Server; removed in
+  round 8) and Android (signed APK, no Server, per-computer signing key
   generated on first studio start with automatic renewal checks)
   export platforms added with build scripts and a CI template
   workflow; templates not built for a package are catalogued absent
@@ -140,8 +139,8 @@ Edit round 2 (2026-12-26, the test report):
   dead-code-eliminated from the wasm because nothing reachable
   referenced it; the web entry now anchors the slot, the slot
   carries a sentinel tail, the exporter patches only
-  sentinel-validated wasm slots, and build-web.sh verifies the
-  shipped bytes (template rebuild required). Android exporter no
+  sentinel-validated wasm slots, and the Web template build script
+  verified the shipped bytes. Android exporter no
   longer tries to patch slotless helper libs. Client teleport is
   now disconnect/reconnect (client only; host teleport unchanged):
   the guest disconnects (full unload guaranteed), shows the
@@ -150,7 +149,8 @@ Edit round 2 (2026-12-26, the test report):
   that instance, creating it if needed, with teleport arrival data
   carried across. Failure returns to the menu with a message.
 
-- Edit round 7: Web standalone boot wiring. An exported .html now
+- Edit round 7 (superseded by round 8): Web standalone boot wiring.
+  An exported .html then
   boots the standalone player shell instead of the studio: the web
   entry detects the embedded payload and runs the menu (Play and
   Connect greyed out, Play Offline and Config working, same logo /
@@ -162,5 +162,35 @@ Edit round 2 (2026-12-26, the test report):
   persisted in IndexedDB under the same savefile names as on disk,
   lazily created on first write. A payload that fails to decode
   shows a standalone error screen and never falls back to the
-  studio; the plain web editor page (no payload) boots as before.
-  Web template rebuild required for the fix to reach exports.
+  studio; the plain web editor page (no payload) booted as before.
+
+- Edit round 8: permission-denied fix + Web standalone removed.
+  Every workflow invocation of a shell script in
+  `.github/workflows/studio-build.yml` and
+  `.github/workflows/standalone-templates.yml` now runs through
+  `bash` explicitly (including `bash tools/macos/bundle.sh` and
+  `bash tools/standalone/package-studio.sh`), so a checkout that
+  loses the executable bit no longer fails with "Permission
+  denied"; the scripts keep their executable bit, and standalone
+  script commands in docs/messages use the `bash` prefix too.
+  The Web standalone export target is removed completely, not
+  left dormant: no Web platform in the export profiles or CLI
+  (`--platform web` is a clear error), no `web-client` template,
+  no `tools/standalone/build-web.sh`, no single-file `.html`
+  assembly, no IndexedDB standalone storage, and the manifest
+  hosting flags (`play_offline_only` / `connect_greyed`) are gone
+  (old manifests carrying them still load; serde ignores the
+  unknown fields). A saved profile whose platform is "Web" loads
+  as Windows instead of failing, in both the export profile JSON
+  and the Export Profiles window draft (migrated on save), so it
+  can be re-pointed at a remaining platform. The upstream web
+  studio (browser editor) is untouched and boots exactly as
+  before. Client teleport disconnect/reconnect, host teleport,
+  Options/Debug logs, Mac/Android targets and the generated
+  UserId are unchanged.
+  Deleted files: `tools/standalone/build-web.sh`,
+  `crates/rustudio-web/src/standalone_app.rs`,
+  `crates/rustudio-web/src/standalone_storage.rs`,
+  `crates/rustudio-standalone/src/storage.rs` (the key/value
+  storage trait only the Web shell used). The Web template jobs
+  were also removed from both workflows above.
