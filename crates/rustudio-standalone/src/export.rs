@@ -483,6 +483,24 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
             ));
         }
     }
+    // Every Windows export (client and server): reserve a 64 MiB
+    // main-thread stack in the PE header. The PE default is 1 MiB,
+    // and a host routing a client's teleport reconnect creates the
+    // destination place instance (place parse + session start)
+    // nested inside its frame tick — on a 1 MiB stack that
+    // overflows and the host process just closes, while the client
+    // only sees the connection drop. Templates built by the local
+    // clang route already reserve this at link time, but templates
+    // built natively (MSVC in CI) do not, so the exporter enforces
+    // it on the shipped exe whatever route built the template.
+    if profile.platform == TargetPlatform::Windows {
+        if let Err(e) = patch_pe_stack_reserve(&exe_path, WINDOWS_STACK_RESERVE) {
+            warnings.push(format!(
+                "could not reserve a large main-thread stack in the exe ({e}); \
+                 hosting teleports may crash on Windows"
+            ));
+        }
+    }
     // Runtime DLLs shipped beside the template (mingw libstdc++ etc.)
     // travel with the exported game — except single-file, which must
     // stay one file (current templates link statically and need none).
@@ -583,12 +601,76 @@ fn patch_pe_subsystem_console(exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
+
+/// Main-thread stack reserve written into every Windows export.
+const WINDOWS_STACK_RESERVE: u64 = 64 * 1024 * 1024;
+
+/// Raises a PE exe's `SizeOfStackReserve` to at least `reserve`
+/// bytes in place (never lowers a larger existing reserve). The
+/// field sits 72 bytes into the optional header in both PE32
+/// (u32) and PE32+ (u64). Header-only: icon resource and appended
+/// payload are untouched.
+fn patch_pe_stack_reserve(exe: &Path, reserve: u64) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(exe)
+        .map_err(|e| format!("opening {}: {e}", exe.display()))?;
+    let mut dos = [0u8; 0x40];
+    file.read_exact(&mut dos)
+        .map_err(|e| format!("reading DOS header: {e}"))?;
+    if &dos[0..2] != b"MZ" {
+        return Err("not a PE executable (no MZ header)".into());
+    }
+    let pe_offset = u32::from_le_bytes(dos[0x3c..0x40].try_into().unwrap()) as u64;
+    let mut header = [0u8; 24 + 80];
+    file.seek(SeekFrom::Start(pe_offset))
+        .map_err(|e| format!("seeking to PE header: {e}"))?;
+    file.read_exact(&mut header)
+        .map_err(|e| format!("reading PE header: {e}"))?;
+    if &header[0..4] != b"PE\0\0" {
+        return Err("not a PE executable (no PE signature)".into());
+    }
+    let optional_magic = u16::from_le_bytes(header[24..26].try_into().unwrap());
+    let field = pe_offset + 24 + 72;
+    match optional_magic {
+        0x20b => {
+            let current = u64::from_le_bytes(header[24 + 72..24 + 80].try_into().unwrap());
+            if current < reserve {
+                file.seek(SeekFrom::Start(field))
+                    .map_err(|e| format!("seeking to stack reserve field: {e}"))?;
+                file.write_all(&reserve.to_le_bytes())
+                    .map_err(|e| format!("writing stack reserve field: {e}"))?;
+            }
+        }
+        0x10b => {
+            let current =
+                u32::from_le_bytes(header[24 + 72..24 + 76].try_into().unwrap()) as u64;
+            if current < reserve {
+                let value = u32::try_from(reserve)
+                    .map_err(|_| "stack reserve does not fit a PE32 header".to_string())?;
+                file.seek(SeekFrom::Start(field))
+                    .map_err(|e| format!("seeking to stack reserve field: {e}"))?;
+                file.write_all(&value.to_le_bytes())
+                    .map_err(|e| format!("writing stack reserve field: {e}"))?;
+            }
+        }
+        _ => {
+            return Err(format!(
+                "unknown PE optional header magic {optional_magic:#x}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod subsystem_tests {
     use super::*;
 
     fn fake_pe(subsystem: u16) -> Vec<u8> {
-        let mut bytes = vec![0u8; 0x80 + 24 + 70];
+        let mut bytes = vec![0u8; 0x80 + 24 + 80];
         bytes[0..2].copy_from_slice(b"MZ");
         bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
         bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
@@ -624,6 +706,47 @@ mod subsystem_tests {
         let exe = dir.join("not-pe.exe");
         std::fs::write(&exe, vec![0u8; 256]).unwrap();
         assert!(patch_pe_subsystem_console(&exe).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn raises_stack_reserve_to_64_mib_and_never_lowers_it() {
+        let dir = std::env::temp_dir().join(format!("rustudio-stack-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("client.exe");
+        // PE32+ template with the 1 MiB PE-default reserve (what a
+        // natively built template ships): a host routing a client
+        // teleport reconnect overflows that stack and closes.
+        let mut bytes = fake_pe(2);
+        bytes[0x80 + 24 + 72..0x80 + 24 + 80]
+            .copy_from_slice(&(1024u64 * 1024).to_le_bytes());
+        std::fs::write(&exe, &bytes).unwrap();
+        patch_pe_stack_reserve(&exe, WINDOWS_STACK_RESERVE).unwrap();
+        let out = std::fs::read(&exe).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(out[0x80 + 24 + 72..0x80 + 24 + 80].try_into().unwrap()),
+            WINDOWS_STACK_RESERVE
+        );
+        // Subsystem and everything else untouched.
+        assert_eq!(&out[..0x80 + 24 + 72], &bytes[..0x80 + 24 + 72]);
+        // A larger existing reserve is kept.
+        let big = WINDOWS_STACK_RESERVE * 2;
+        let mut bytes = fake_pe(2);
+        bytes[0x80 + 24 + 72..0x80 + 24 + 80].copy_from_slice(&big.to_le_bytes());
+        std::fs::write(&exe, &bytes).unwrap();
+        patch_pe_stack_reserve(&exe, WINDOWS_STACK_RESERVE).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), bytes);
+        // PE32 (u32 field) is raised too.
+        let mut bytes = fake_pe(2);
+        bytes[0x80 + 24..0x80 + 26].copy_from_slice(&0x10bu16.to_le_bytes());
+        bytes[0x80 + 24 + 72..0x80 + 24 + 76]
+            .copy_from_slice(&(1024u32 * 1024).to_le_bytes());
+        std::fs::write(&exe, &bytes).unwrap();
+        patch_pe_stack_reserve(&exe, WINDOWS_STACK_RESERVE).unwrap();
+        let out = std::fs::read(&exe).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(out[0x80 + 24 + 72..0x80 + 24 + 76].try_into().unwrap()) as u64,
+            WINDOWS_STACK_RESERVE
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

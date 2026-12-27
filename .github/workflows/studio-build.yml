@@ -49,6 +49,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build Windows player template (native MSVC)
         shell: bash
+        # /STACK: 64 MiB main-thread stack reserve (PE default is
+        # 1 MiB). A host routing a client teleport reconnect
+        # creates the destination place instance nested in its
+        # frame tick; on 1 MiB that overflows and the host closes.
+        # The exporter also patches this into every Windows export.
+        env:
+          RUSTFLAGS: -C link-arg=/STACK:67108864
         run: |
           cargo build --release --locked -p rustudio-player
           mkdir -p dist/templates
@@ -152,6 +159,8 @@ jobs:
           path: dist/templates
       - name: Build Windows studio (native MSVC)
         shell: bash
+        env:
+          RUSTFLAGS: -C link-arg=/STACK:67108864
         run: cargo build --release --locked -p rustudio
       - name: Package studio with templates
         shell: bash

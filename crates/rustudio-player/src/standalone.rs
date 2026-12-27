@@ -241,6 +241,30 @@ mod imp {
         }
     }
 
+    /// Runs a host teleport/join step with panic containment: a
+    /// panic while routing a client's teleport reconnect (or
+    /// processing a teleport) must not close the host/server —
+    /// the client would only see the connection drop. The step is
+    /// logged with its phase so a Debug-logs run names where it
+    /// died; the host keeps ticking for everyone else.
+    fn contain_host_panic<T>(rt: &Runtime, phase: &str, step: impl FnOnce() -> T) -> Option<T> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)) {
+            Ok(value) => Some(value),
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|m| m.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".into());
+                teleport_log(
+                    rt,
+                    &format!("host survived panic during {phase}: {msg}"),
+                );
+                None
+            }
+        }
+    }
+
     struct Runtime {
         game_name: String,
         creator: String,
@@ -942,6 +966,12 @@ mod imp {
                                 members: None,
                             }));
                         }
+                        teleport_log(
+                            rt,
+                            &format!(
+                                "join routing: preparing destination instance for place {target}"
+                            ),
+                        );
                         let dest = if target == rt.main_place_id {
                             self.ensure_main(rt, host)
                         } else {
@@ -1065,7 +1095,12 @@ mod imp {
             shift: bool,
             release_parked: bool,
         ) {
-            self.accept_new(rt, rendered, host);
+            // Join routing creates destination instances for client
+            // teleport reconnects nested in this tick; contain any
+            // panic there so the host/server stays up.
+            contain_host_panic(rt, "join routing (client teleport reconnect)", || {
+                self.accept_new(rt, rendered, host);
+            });
             self.poll_limbo(rt, rendered, host);
             let mut requests: Vec<(u64, Request)> = Vec::new();
             let ids: Vec<u64> = self.instances.iter().map(|i| i.id).collect();
@@ -1148,7 +1183,12 @@ mod imp {
                 }
             }
             for (src_id, req) in to_process {
-                self.process_teleport(rt, rendered, host, src_id, req);
+                let place_id = req.place_id;
+                contain_host_panic(
+                    rt,
+                    &format!("teleport processing (place {place_id})"),
+                    || self.process_teleport(rt, rendered, host, src_id, req),
+                );
             }
             rustudio_engine::play_teleport::set_in_flight(!self.pending_teleports.is_empty());
             self.unload_empty(rt, host);
@@ -1458,6 +1498,28 @@ mod imp {
             } else {
                 self.hosted_place(req.place_id, src_id)
             };
+            // Guest-only teleport: notify the guests FIRST, before
+            // creating the destination instance. Creating it nests a
+            // whole place load + session start in this tick; doing
+            // that before sending the instruction meant a crash
+            // there closed the host with the client never told to
+            // disconnect/reconnect — it just lost the connection
+            // with no Teleporting screen. The instruction is queued
+            // reliably and flushed on peer drop, so the client gets
+            // the memo, disconnects, shows Teleporting, and
+            // reconnects declaring the target place; the destination
+            // instance is then created below (kept alive for the
+            // reconnect) or, failing that, by join routing when the
+            // hello arrives.
+            if !local_moving && !peer_movers.is_empty() {
+                for peer_id in peer_movers {
+                    self.move_peer(rendered, host, src_id, peer_id, src_id, req, false);
+                }
+                if existing.is_none() {
+                    let _ = self.create_instance(rt, req.place_id, host, false);
+                }
+                return;
+            }
             let dest_id = match existing {
                 Some(id) => id,
                 None => {
@@ -2793,6 +2855,19 @@ mod imp {
                 icon_bytes: None,
                 cli_port: None,
             }
+        }
+
+        #[test]
+        fn host_survives_panic_in_teleport_processing() {
+            let rt = runtime(true, Config::default());
+            // A panic while processing a client's teleport must not
+            // close the host/server.
+            let contained: Option<()> = contain_host_panic(&rt, "teleport processing", || {
+                panic!("simulated teleport crash");
+            });
+            assert!(contained.is_none());
+            // And normal steps still run and return their value.
+            assert_eq!(contain_host_panic(&rt, "teleport processing", || 7), Some(7));
         }
 
         #[test]

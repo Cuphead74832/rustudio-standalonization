@@ -665,6 +665,29 @@ fn read_frames(
     }
 }
 
+/// Export Profiles window sizes for a screen of `screen_w`x`screen_h`:
+/// (default, min, max). Compact — the content (16 field rows, the
+/// pinned Options block, footer) is about 610px tall, so the max
+/// height stays near it: egui persists window size across sessions,
+/// and an oversized persisted window is exactly what left a giant
+/// blank area under Options. Everything clamps inside the screen
+/// (with a margin) so the window always fits, small displays
+/// included; the fields area scrolls when height is short.
+fn export_profiles_sizes(screen_w: f32, screen_h: f32) -> ([f32; 2], [f32; 2], [f32; 2]) {
+    let fit_w = (screen_w - 24.0).max(320.0);
+    let fit_h = (screen_h - 24.0).max(320.0);
+    let default_size = [840.0_f32.min(fit_w), 650.0_f32.min(fit_h)];
+    let min_size = [
+        640.0_f32.min(default_size[0]),
+        460.0_f32.min(default_size[1]),
+    ];
+    let max_size = [
+        900.0_f32.min(fit_w).max(min_size[0]),
+        680.0_f32.min(fit_h).max(min_size[1]),
+    ];
+    (default_size, min_size, max_size)
+}
+
 impl Editor {
     // ------------------------------------------------------------ actions
 
@@ -1510,22 +1533,14 @@ impl Editor {
         let mut do_export = false;
         let mut pick: Option<crate::file_dialog::Purpose> = None;
         let busy = self.standalone.export_rx.is_some();
-        // Default/min/max clamped to the screen so the window (and its
-        // footer) never starts off-screen on a small display. The old
-        // 740x580 default left the Options checkboxes below the fold.
+        // Compact and clamped to the screen. The max size matters as
+        // much as the default: egui persists the window size, so a
+        // window grown (or left over from an older, taller layout)
+        // stays huge with a giant blank area under Options unless
+        // max_size forces it back down. Content is ~610px tall
+        // (fields + Options + footer); 680 leaves no blank sea.
         let screen = ctx.content_rect().size();
-        let default_size = [
-            820.0_f32.min((screen.x - 32.0).max(560.0)),
-            720.0_f32.min((screen.y - 32.0).max(460.0)),
-        ];
-        let min_size = [
-            660.0_f32.min(default_size[0]),
-            520.0_f32.min(default_size[1]),
-        ];
-        let max_size = [
-            1020.0_f32.min((screen.x - 8.0).max(min_size[0])),
-            880.0_f32.min((screen.y - 8.0).max(min_size[1])),
-        ];
+        let (default_size, min_size, max_size) = export_profiles_sizes(screen.x, screen.y);
         egui::Window::new("Export Profiles")
             .collapsible(false)
             .resizable(true)
@@ -1566,9 +1581,13 @@ impl Editor {
                     * 15.0
                     + 6.0)
                     .min(40.0);
-                let body_h = (avail.y - (60.0 + offline_h + notice_h)).clamp(300.0, 620.0);
-                let right_w = (avail.x - 174.0).max(360.0);
-                let fields_h = (body_h - 176.0).clamp(170.0, 470.0);
+                let body_h = (avail.y - (60.0 + offline_h + notice_h)).clamp(240.0, 560.0);
+                let right_w = (avail.x - 174.0).max(340.0);
+                // Fields scroll inside what is left after the pinned
+                // Options block (~160px) — never taller than the
+                // 16 field rows themselves (~385px), so no blank
+                // space is reserved under them.
+                let fields_h = (body_h - 168.0).clamp(130.0, 385.0);
                 ui.horizontal_top(|ui| {
                     // Profile list
                     ui.vertical(|ui| {
@@ -1578,8 +1597,8 @@ impl Editor {
                             self.standalone.profiles.iter().map(|p| p.name.clone()).collect();
                         egui::ScrollArea::vertical()
                             .id_salt("export_profile_list")
-                            .max_height((body_h - 140.0).clamp(80.0, 480.0))
-                            .auto_shrink([false, false])
+                            .max_height((body_h - 140.0).clamp(80.0, 420.0))
+                            .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 for (i, name) in names.iter().enumerate() {
                                     if ui
@@ -1654,14 +1673,14 @@ impl Editor {
                         egui::ScrollArea::vertical()
                             .id_salt("export_profile_fields_scroll")
                             .max_height(fields_h)
-                            .auto_shrink([false, false])
+                            .auto_shrink([false, true])
                             .scroll_bar_visibility(
                                 egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
                             )
                             .show(ui, |ui| {
                                 ui.vertical(|ui| {
                                     // 155px label column + spacing + scrollbar.
-                                    let field_w = (right_w - 181.0).clamp(190.0, 470.0);
+                                    let field_w = (right_w - 181.0).clamp(170.0, 560.0);
                                     egui::Grid::new("export_profile_fields")
                                         .num_columns(2)
                                         .spacing([10.0, 3.0])
@@ -2540,7 +2559,7 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{unique_duplicate_profile_name, ProfileDraft};
+    use super::{export_profiles_sizes, unique_duplicate_profile_name, ProfileDraft};
     use rustudio_standalone::{TargetPlatform, TemplateKind};
 
     #[test]
@@ -2631,5 +2650,23 @@ mod tests {
             unique_duplicate_profile_name("  ", &["Profile copy"]),
             "Profile copy 2"
         );
+    }
+    #[test]
+    fn export_profiles_window_fits_screen_without_blank_sea() {
+        for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0), (800.0, 600.0), (640.0, 480.0)] {
+            let (default, min, max) = export_profiles_sizes(w, h);
+            for axis in 0..2 {
+                let screen = [w, h][axis];
+                assert!(min[axis] <= default[axis], "{w}x{h} axis {axis}");
+                assert!(default[axis] <= max[axis], "{w}x{h} axis {axis}");
+                assert!(max[axis] <= screen - 24.0, "max must fit {w}x{h} axis {axis}");
+            }
+            // No giant blank area: even fully grown, the window stays
+            // near the ~610px content height.
+            assert!(max[1] <= 680.0, "max height {max:?} for {w}x{h}");
+        }
+        // Default screen: fields + Options + footer fit un-scrolled.
+        let (default, _, _) = export_profiles_sizes(1920.0, 1080.0);
+        assert_eq!(default, [840.0, 650.0]);
     }
 }
