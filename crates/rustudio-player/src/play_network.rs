@@ -2892,25 +2892,15 @@ impl Guest {
                 tp.load_local,
                 tp.failed.is_some()
             ));
-            if tp.failed.is_none() && !tp.load_local {
-                rustudio_engine::play_teleport::set_arrival(Some(
-                    rustudio_engine::play_teleport::Arrival {
-                        source_place_id: tp.source_place_id,
-                        source_universe_id: rustudio_engine::standalone::game_id(),
-                        data_json: tp.data_json.clone(),
-                        members: None,
-                    },
-                ));
-                if game.play.is_some() {
-                    game.stop_play_now(host);
-                }
-                // Full unload of the old place before the destination
-                // snapshot joins: scene, terrain/grass, lighting/sky,
-                // GUIs, sounds (stale grass from the previous rbxl
-                // survived a teleport without this).
-                game.reset_place_caches_for_teleport();
-                self.reset_for_rejoin();
-            }
+            // Do NOT tear down here. This runs inside the guest tick,
+            // mid-frame, before the Teleporting screen exists:
+            // stopping the session / resetting GPU caches inline
+            // froze the client on Windows right after this log line
+            // (the app never reached its notice handler, so it never
+            // disconnected or reconnected). The app owns the staged
+            // full disconnect -> unload -> reconnect on later frames,
+            // with the loading screen up and each step phase-logged.
+            let _ = (game, host);
             self.teleport_notice = Some(tp);
             return Ok(());
         }
@@ -3676,6 +3666,12 @@ impl Guest {
         }
         self.last_recv_drain_ms = recv_start.elapsed().as_secs_f64() * 1000.0;
         self.last_host_msgs_drained = host_msgs_drained;
+        if self.teleport_notice.is_some() {
+            // Teleport notice stored: stop simulating/sending in the
+            // old place at once. The app disconnects fully, unloads,
+            // and reconnects declaring the destination place.
+            return Ok(false);
+        }
         if self.is_early() {
             self.tick_early(game, host, dt);
             return Ok(false);
@@ -9625,13 +9621,19 @@ mod parallel_solo_parity_tests {
             })
             .expect("send teleport");
             let link = peer.into_link();
-            // Guest consumes the teleport instruction: session dropped.
+            // Guest consumes the teleport instruction: notice stored
+            // only — teardown is the app's staged disconnect/unload
+            // on later frames (inline teardown froze the client).
             let kb = PlayKeyboard::unfocused();
             pair.guest
                 .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, 1.0 / 60.0, true)
                 .expect("guest teleport tick");
-            assert!(pair.guest_game.play.is_none(), "old session unloaded on teleport");
             assert!(pair.guest.teleport_notice.take().is_some(), "teleport notice delivered");
+            // App staged unload, as StandaloneApp does next frame.
+            pair.guest_game.stop_play_now(&mut ());
+            pair.guest_game.reset_place_caches_for_teleport();
+            pair.guest.reset_for_rejoin();
+            assert!(pair.guest_game.play.is_none(), "old session unloaded on teleport");
             // Destination instance: fresh slot, same link, normal join.
             let mut dest = dest_host(marker);
             let slot = dest.add_play_slot(&mut (), true).unwrap_or_else(|| panic!("dest slot for {marker}, client_count {:?}", dest.play.as_ref().map(|s| s.client_count)));
@@ -9689,6 +9691,8 @@ mod parallel_solo_parity_tests {
             .expect("disconnect after the memo is the teleport, not an error");
         let notice = pair.guest.teleport_notice.take().expect("teleport notice delivered");
         assert_eq!(notice.place_id, 222);
+        // Notice only: the app unloads staged on later frames.
+        pair.guest_game.stop_play_now(&mut ());
         assert!(pair.guest_game.play.is_none(), "old session unloaded on teleport");
     }
 

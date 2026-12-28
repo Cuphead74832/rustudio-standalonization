@@ -1813,6 +1813,63 @@ mod imp {
         GuestLocal,
     }
 
+    /// Which single path a connected guest's teleport notice takes.
+    /// Exactly one path ever runs for a move: the guest
+    /// disconnect/unload/reconnect path and the host/local
+    /// load-in-place path must never both fire.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GuestTeleportPath {
+        /// Disconnect fully, unload, reconnect to the remembered
+        /// address declaring the destination place.
+        Reconnect,
+        /// LocalTeleport mode only: load the place locally, keep
+        /// the connection for the return.
+        Local,
+        Failed,
+        /// A guest teleport is already in flight: this notice is a
+        /// duplicate/second path and is suppressed.
+        Suppress,
+    }
+
+    fn guest_teleport_path(
+        mode: TeleportMode,
+        load_local: bool,
+        failed: bool,
+        in_flight: bool,
+    ) -> GuestTeleportPath {
+        if in_flight {
+            return GuestTeleportPath::Suppress;
+        }
+        if failed {
+            return GuestTeleportPath::Failed;
+        }
+        if mode == TeleportMode::LocalTeleport && load_local {
+            return GuestTeleportPath::Local;
+        }
+        // MultiInstance / HostTeleportsAll (and any stray load_local
+        // notice outside LocalTeleport mode): reconnect only. The
+        // host/local path is suppressed for this move.
+        GuestTeleportPath::Reconnect
+    }
+
+    enum ReconnectStage {
+        /// Next frame (Teleporting screen already drawn): drop the
+        /// link, unload the session, then start connecting.
+        DisconnectUnload,
+        /// Connecting on a worker thread; poll, never block the UI.
+        Connecting(std::sync::mpsc::Receiver<Result<Network, String>>),
+    }
+
+    struct PendingReconnect {
+        place_id: u64,
+        source_place_id: u64,
+        data_json: Option<String>,
+        reserved: bool,
+        addr: SocketAddr,
+        stage: ReconnectStage,
+        deadline: Instant,
+    }
+
     pub struct StandaloneApp {
         rt: Arc<Runtime>,
         screen: Screen,
@@ -1858,6 +1915,13 @@ mod imp {
         parked_return: Option<Request>,
         /// Host local-moving teleport parked in the manager.
         host_teleport_pending: bool,
+        /// Destination place of the guest teleport currently being
+        /// handled, if any. Guards mutual exclusion: while set, no
+        /// second guest notice, parked request, or host/local
+        /// teleport path may fire for another move.
+        guest_teleport_in_flight: Option<u64>,
+        /// Staged guest disconnect/unload/reconnect in progress.
+        pending_reconnect: Option<PendingReconnect>,
         /// Leave was chosen in a locally-hosted/offline session: keep
         /// ticking while the session closes gracefully (BindToClose),
         /// then unload to the menu. Guests leave at once (disconnect).
@@ -1901,6 +1965,8 @@ mod imp {
                 parked_notice: None,
                 parked_return: None,
                 host_teleport_pending: false,
+                guest_teleport_in_flight: None,
+                pending_reconnect: None,
                 leaving: false,
             }
         }
@@ -1936,6 +2002,8 @@ mod imp {
 
         /// Failure/leave: every parked teleport is dropped.
         fn clear_teleport_pending(&mut self) {
+            self.pending_reconnect = None;
+            self.guest_teleport_in_flight = None;
             self.parked_guest_request = None;
             self.parked_notice = None;
             self.parked_return = None;
@@ -2254,6 +2322,13 @@ mod imp {
                 self.to_menu(game, host);
                 return;
             }
+            if self.pending_reconnect.is_some() {
+                // Staged guest teleport: Teleporting screen is up;
+                // disconnect/unload/connect without ever blocking
+                // the frame loop on the old session or the network.
+                self.advance_pending_reconnect(game, host);
+                return;
+            }
             match self.kind {
                 Kind::Offline => {
                     let step = game.play_step(dt);
@@ -2374,6 +2449,10 @@ mod imp {
                                     return;
                                 }
                             } else {
+                                self.phase_log(&format!(
+                                    "guest disconnected (place {}): {e}",
+                                    self.guest_place_id
+                                ));
                                 self.notice = Some(format!("Disconnected: {e}"));
                                 self.to_menu(game, host);
                                 return;
@@ -2400,6 +2479,9 @@ mod imp {
                         // Destination joined and the minimum display
                         // has passed: only now may loading clear.
                         rustudio_engine::play_teleport::set_in_flight(false);
+                        if self.guest_teleport_in_flight.take().is_some() {
+                            self.phase_log("guest teleport complete: joined destination");
+                        }
                         self.clear_loading("destination joined");
                     }
                     game.drain_play_clients_for_render(None);
@@ -2474,12 +2556,15 @@ mod imp {
             }
         }
 
-        /// Client teleport by disconnect/reconnect: drop the current
-        /// connection and session (guaranteeing the old place fully
-        /// unloads), keep the Teleporting screen up, and reconnect to
-        /// the same server declaring the destination place in the
-        /// hello handshake so the host routes the fresh join to that
-        /// instance. Failure returns to the menu with a message.
+        /// Client teleport by full disconnect/reconnect, staged
+        /// across frames so the UI never freezes: this call only
+        /// raises the Teleporting screen and arms the state machine
+        /// (exactly one guest teleport in flight — a second call is
+        /// suppressed). Later frames drop the link fully (like
+        /// leaving), unload the old place, and reconnect on a
+        /// worker thread to the remembered address declaring the
+        /// destination place in the hello. Failure returns to the
+        /// menu with a message, never a freeze.
         fn reconnect_to_place(
             &mut self,
             game: &mut Game,
@@ -2489,6 +2574,12 @@ mod imp {
             data_json: Option<String>,
             reserved: bool,
         ) {
+            if let Some(in_flight) = self.guest_teleport_in_flight {
+                self.phase_log(&format!(
+                    "guest teleport to place {place_id} suppressed: teleport to place {in_flight} already in flight (exactly one path runs)"
+                ));
+                return;
+            }
             self.show_loading("Teleporting", TELEPORT_MIN_LOADING);
             rustudio_engine::play_teleport::set_in_flight(true);
             self.join_pending = true;
@@ -2498,50 +2589,142 @@ mod imp {
                 self.to_menu(game, host);
                 return;
             };
+            self.guest_teleport_in_flight = Some(place_id);
             self.phase_log(&format!(
-                "client teleport: disconnecting from place {source_place_id}, reconnecting to {addr} declaring place {place_id}"
+                "guest teleport path: disconnect/unload/reconnect (place {source_place_id} -> {place_id} via {addr}); host/local teleport path suppressed for this move"
             ));
-            // Disconnect first: dropping the guest link and stopping
-            // the session unloads everything from the old place.
-            self.guest = None;
-            if game.is_playing() {
-                game.stop_play(host);
-            }
-            rustudio_engine::play_teleport::set_arrival(Some(Arrival {
-                source_place_id,
-                source_universe_id: self.rt.game_id,
-                data_json: data_json.clone(),
-                members: None,
-            }));
-            if !self.reset_doc(game, place_id) {
-                self.notice = Some(format!("Place {place_id} is missing from the standalone."));
-                self.to_menu(game, host);
-                return;
-            }
-            let identity = config_identity(&self.rt);
-            match Network::connect_standalone_to(
-                addr,
-                bearer_key(&self.rt),
-                identity,
+            self.pending_reconnect = Some(PendingReconnect {
                 place_id,
                 source_place_id,
                 data_json,
                 reserved,
-            ) {
-                Ok(network) => {
-                    self.guest = Some(network);
-                    self.guest_place_id = place_id;
-                    self.kind = Kind::Guest;
-                    self.screen = Screen::InGame;
-                    self.join_armed = true;
+                addr,
+                stage: ReconnectStage::DisconnectUnload,
+                deadline: Instant::now() + Duration::from_secs(30),
+            });
+        }
+
+        /// One staged step of a guest disconnect/reconnect per frame.
+        fn advance_pending_reconnect(&mut self, game: &mut Game, host: &mut dyn GameHost) {
+            let Some(mut pending) = self.pending_reconnect.take() else {
+                return;
+            };
+            match pending.stage {
+                ReconnectStage::DisconnectUnload => {
                     self.phase_log(&format!(
-                        "client teleport: reconnected, waiting for destination join (place {place_id})"
+                        "guest teleport: disconnecting fully from {} (place {})",
+                        pending.addr, pending.source_place_id
                     ));
+                    // Disconnect first, like leaving: dropping the
+                    // guest link closes the connection; nothing of
+                    // the old session stays connected.
+                    self.guest = None;
+                    self.phase_log("guest teleport: disconnected");
+                    if game.is_playing() {
+                        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            game.stop_play_now(host);
+                        }));
+                        if stopped.is_err() {
+                            self.phase_log(
+                                "guest teleport: unload panicked; returning to menu instead of freezing",
+                            );
+                            self.notice =
+                                Some("Teleport failed: could not unload the previous place.".into());
+                            self.to_menu(game, host);
+                            return;
+                        }
+                    }
+                    game.reset_place_caches_for_teleport();
+                    rustudio_engine::play_teleport::set_arrival(Some(Arrival {
+                        source_place_id: pending.source_place_id,
+                        source_universe_id: self.rt.game_id,
+                        data_json: pending.data_json.clone(),
+                        members: None,
+                    }));
+                    if !self.reset_doc(game, pending.place_id) {
+                        self.notice =
+                            Some(format!("Place {} is missing from the standalone.", pending.place_id));
+                        self.to_menu(game, host);
+                        return;
+                    }
+                    self.phase_log(&format!(
+                        "guest teleport: unloaded; reconnecting to {} declaring place {}",
+                        pending.addr, pending.place_id
+                    ));
+                    let addr = pending.addr;
+                    let key = bearer_key(&self.rt);
+                    let identity = config_identity(&self.rt);
+                    let (place_id, source, data_json, reserved) = (
+                        pending.place_id,
+                        pending.source_place_id,
+                        pending.data_json.clone(),
+                        pending.reserved,
+                    );
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let spawned = std::thread::Builder::new()
+                        .name("guest-teleport-reconnect".into())
+                        .spawn(move || {
+                            let result = Network::connect_standalone_to(
+                                addr, key, identity, place_id, source, data_json, reserved,
+                            );
+                            let _ = tx.send(result);
+                        });
+                    match spawned {
+                        Ok(_) => {
+                            pending.stage = ReconnectStage::Connecting(rx);
+                            pending.deadline = Instant::now() + Duration::from_secs(20);
+                            self.pending_reconnect = Some(pending);
+                        }
+                        Err(e) => {
+                            self.notice =
+                                Some(format!("Teleport failed: could not reconnect to {addr}: {e}"));
+                            self.to_menu(game, host);
+                        }
+                    }
                 }
-                Err(e) => {
-                    self.notice = Some(format!("Teleport failed: could not reconnect to {addr}: {e}"));
-                    self.to_menu(game, host);
-                }
+                ReconnectStage::Connecting(rx) => match rx.try_recv() {
+                    Ok(Ok(network)) => {
+                        self.guest = Some(network);
+                        self.guest_place_id = pending.place_id;
+                        self.kind = Kind::Guest;
+                        self.screen = Screen::InGame;
+                        self.join_armed = true;
+                        self.phase_log(&format!(
+                            "guest teleport: reconnected to {}, hello sent declaring place {}; waiting for destination join",
+                            pending.addr, pending.place_id
+                        ));
+                    }
+                    Ok(Err(e)) => {
+                        self.notice = Some(format!(
+                            "Teleport failed: could not reconnect to {}: {e}",
+                            pending.addr
+                        ));
+                        self.to_menu(game, host);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        if Instant::now() >= pending.deadline {
+                            self.phase_log(&format!(
+                                "guest teleport: reconnect to {} timed out; returning to menu",
+                                pending.addr
+                            ));
+                            self.notice = Some(format!(
+                                "Teleport failed: reconnect to {} timed out.",
+                                pending.addr
+                            ));
+                            self.to_menu(game, host);
+                        } else {
+                            pending.stage = ReconnectStage::Connecting(rx);
+                            self.pending_reconnect = Some(pending);
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.notice = Some(format!(
+                            "Teleport failed: could not reconnect to {}.",
+                            pending.addr
+                        ));
+                        self.to_menu(game, host);
+                    }
+                },
             }
         }
 
@@ -2557,49 +2740,90 @@ mod imp {
                 tp.load_local,
                 tp.failed.is_some()
             ));
-            // A notice supersedes any client request still parked
-            // behind the loading screen: forwarding it now would
-            // teleport again out of the destination.
-            self.parked_guest_request = None;
-            if let Some(msg) = &tp.failed {
-                // Failure clears every parked/pending teleport.
-                self.clear_teleport_pending();
-                self.clear_loading("teleport failed");
-                self.notice = Some(format!("Teleport failed: {msg}"));
-                game.error(format!("TeleportInitFailed: {msg}"));
+            let path = guest_teleport_path(
+                self.rt.teleport_mode,
+                tp.load_local,
+                tp.failed.is_some(),
+                self.guest_teleport_in_flight.is_some(),
+            );
+            if path == GuestTeleportPath::Suppress {
+                self.phase_log(&format!(
+                    "guest teleport notice to place {} suppressed: another guest teleport is already in flight; exactly one path runs",
+                    tp.place_id
+                ));
                 return;
             }
-            if tp.load_local {
-                // Park the notice behind the loading screen; the
-                // local place loads once the gate opens (the old
-                // session keeps ticking meanwhile, connection in
-                // limbo on the host).
-                self.show_loading("Teleporting", TELEPORT_MIN_LOADING);
-                self.join_pending = true;
-                self.join_armed = false;
-                self.parked_notice = Some(tp);
-            } else {
-                // Server-initiated (or our forwarded request):
-                // disconnect and reconnect declaring the destination
-                // place in the hello. The disconnect guarantees the
-                // old place fully unloads; the Teleporting screen
-                // stays up until the destination joins and the
-                // minimum display has passed.
-                let source = if tp.source_place_id != 0 {
-                    tp.source_place_id
-                } else {
-                    self.guest_place_id
-                };
-                self.reconnect_to_place(
-                    game,
-                    host,
-                    tp.place_id,
-                    source,
-                    tp.data_json.clone(),
-                    tp.reserved,
-                );
+            // Exactly one path: every other parked/host/local route
+            // for this move is cancelled before the chosen path runs.
+            let mut suppressed: Vec<&str> = Vec::new();
+            if self.parked_guest_request.take().is_some() {
+                suppressed.push("parked guest request");
+            }
+            if self.parked_notice.take().is_some() {
+                suppressed.push("parked local notice");
+            }
+            if self.parked_return.take().is_some() {
+                suppressed.push("parked local return");
+            }
+            if rustudio_engine::play_teleport::peek_request().is_some() {
+                rustudio_engine::play_teleport::clear_request();
+                suppressed.push("local teleport request");
+            }
+            if let Some(manager) = self.manager.as_mut() {
+                if manager.has_pending_local_teleport() {
+                    manager.cancel_pending_teleports();
+                    suppressed.push("host local teleport");
+                }
+            }
+            if !suppressed.is_empty() {
+                self.phase_log(&format!(
+                    "guest teleport: suppressed other path(s) for this move: {}",
+                    suppressed.join(", ")
+                ));
+            }
+            match path {
+                GuestTeleportPath::Suppress => unreachable!(),
+                GuestTeleportPath::Failed => {
+                    let msg = tp.failed.clone().unwrap_or_default();
+                    self.clear_teleport_pending();
+                    self.clear_loading("teleport failed");
+                    self.notice = Some(format!("Teleport failed: {msg}"));
+                    game.error(format!("TeleportInitFailed: {msg}"));
+                }
+                GuestTeleportPath::Local => {
+                    self.phase_log(&format!(
+                        "guest teleport path: local load (LocalTeleport mode, place {}); disconnect/reconnect path suppressed for this move",
+                        tp.place_id
+                    ));
+                    self.guest_teleport_in_flight = Some(tp.place_id);
+                    self.show_loading("Teleporting", TELEPORT_MIN_LOADING);
+                    self.join_pending = true;
+                    self.join_armed = false;
+                    self.parked_notice = Some(tp);
+                }
+                GuestTeleportPath::Reconnect => {
+                    if tp.load_local {
+                        self.phase_log(
+                            "guest teleport: load_local notice outside LocalTeleport mode; host/local path suppressed, using disconnect/reconnect",
+                        );
+                    }
+                    let source = if tp.source_place_id != 0 {
+                        tp.source_place_id
+                    } else {
+                        self.guest_place_id
+                    };
+                    self.reconnect_to_place(
+                        game,
+                        host,
+                        tp.place_id,
+                        source,
+                        tp.data_json.clone(),
+                        tp.reserved,
+                    );
+                }
             }
         }
+
 
         /// LocalTeleport: load the place locally; the connection
         /// stays open in limbo for the return. Runs only after the
@@ -2624,6 +2848,7 @@ mod imp {
                 game.start_play(RunMode::Play, host, false, self.live_ids(tp.place_id));
                 self.kind = Kind::GuestLocal;
                 rustudio_engine::play_teleport::set_in_flight(false);
+                self.guest_teleport_in_flight = None;
                 self.clear_loading("local teleport place loaded");
                 self.phase_log(&format!("local teleport place {} loaded", tp.place_id));
             } else {
@@ -3069,6 +3294,49 @@ mod imp {
                 config: Mutex::new(cfg),
                 icon_bytes: None,
                 cli_port: None,
+            }
+        }
+
+        #[test]
+        fn guest_teleport_paths_are_mutually_exclusive() {
+            use GuestTeleportPath::*;
+            // Connected guest, default mode: disconnect/reconnect
+            // only — even a stray load_local (host/local) notice
+            // cannot also load locally.
+            assert_eq!(
+                guest_teleport_path(TeleportMode::MultiInstance, false, false, false),
+                Reconnect
+            );
+            assert_eq!(
+                guest_teleport_path(TeleportMode::MultiInstance, true, false, false),
+                Reconnect
+            );
+            assert_eq!(
+                guest_teleport_path(TeleportMode::HostTeleportsAll, true, false, false),
+                Reconnect
+            );
+            // LocalTeleport mode with load_local: local only.
+            assert_eq!(
+                guest_teleport_path(TeleportMode::LocalTeleport, true, false, false),
+                Local
+            );
+            // Failure surfaces, no path runs.
+            assert_eq!(
+                guest_teleport_path(TeleportMode::MultiInstance, false, true, false),
+                Failed
+            );
+            // Already in flight: every second notice/path is
+            // suppressed, whatever it asks for — both never fire.
+            for mode in [
+                TeleportMode::MultiInstance,
+                TeleportMode::LocalTeleport,
+                TeleportMode::HostTeleportsAll,
+            ] {
+                for load_local in [false, true] {
+                    for failed in [false, true] {
+                        assert_eq!(guest_teleport_path(mode, load_local, failed, true), Suppress);
+                    }
+                }
             }
         }
 

@@ -8521,9 +8521,12 @@ impl Game {
         let Some(s) = self.play.as_mut() else { return };
         let Some(pending) = s.pending_frame.as_mut() else { return };
         if let Some(job) = pending.job.take() {
-            let (physics, ready) = job.join();
-            s.physics.0 = Some(physics);
-            pending.ready = Some(ready);
+            // Bounded: stopping (leave/teleport unload) must never
+            // freeze on a wedged physics job.
+            if let Some((physics, ready)) = job.join_timeout(std::time::Duration::from_secs(2)) {
+                s.physics.0 = Some(physics);
+                pending.ready = Some(ready);
+            }
         }
     }
 

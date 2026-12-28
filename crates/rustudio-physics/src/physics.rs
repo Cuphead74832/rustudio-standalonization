@@ -1693,6 +1693,18 @@ impl PhysicsJob {
         Self::finish_join(start, result)
     }
 
+    /// Bounded join for teardown: hurry the job, wait at most
+    /// `timeout`, and abandon it (its output is dropped when it
+    /// finishes alone) rather than freezing the caller forever.
+    pub fn join_timeout(self, timeout: std::time::Duration) -> Option<(Box<Physics>, PhysicsFrame)> {
+        self.hurry();
+        let start = rustudio_core::time::Instant::now();
+        match self.result.recv_timeout(timeout) {
+            Ok(result) => Some(Self::finish_join(start, result)),
+            Err(_) => None,
+        }
+    }
+
     fn finish_join(
         start: rustudio_core::time::Instant,
         result: std::thread::Result<PhysicsJobOutput>,

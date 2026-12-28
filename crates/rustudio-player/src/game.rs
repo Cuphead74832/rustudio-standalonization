@@ -1122,8 +1122,12 @@ impl Game {
     }
 
     fn reset_place_caches_inner(&mut self, force_renderer: bool) {
-        rustudio_render::render_thread::wait();
-        if force_renderer || self.play.is_none() {
+        // Bounded: a wedged render job must not freeze place unload
+        // (guest teleport) forever; CPU caches still clear and the
+        // renderer rebuilds on later frames.
+        let render_done =
+            rustudio_render::render_thread::wait_timeout(std::time::Duration::from_secs(2));
+        if render_done && (force_renderer || self.play.is_none()) {
             if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
                 renderer.reset_for_new_place(rs);
             }

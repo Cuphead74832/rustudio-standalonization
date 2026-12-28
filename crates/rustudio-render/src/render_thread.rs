@@ -208,14 +208,43 @@ pub fn perform(queue: &wgpu::Queue, encoders: Vec<wgpu::CommandEncoder>, after: 
 /// then submits anything still held (a `finish` no `perform` followed).
 /// A job's panic is raised again here.
 pub fn wait() {
+    wait_inner(None);
+}
+
+/// Like [`wait`] but bounded: false when the render thread did not
+/// finish in time (its jobs keep running; a later `wait` joins them).
+/// Teardown paths use this so a wedged GPU job can never freeze the
+/// window forever (guest teleport unload on Windows).
+pub fn wait_timeout(timeout: std::time::Duration) -> bool {
+    wait_inner(Some(timeout))
+}
+
+fn wait_inner(timeout: Option<std::time::Duration>) -> bool {
     let sent = SENT.load(Ordering::Acquire);
     // (`sent` is 0 until a job went to the thread: no thread made here)
     if let Some(t) = (sent > 0).then(|| THREAD.as_ref()).flatten() {
         let mut d = t.done.lock().unwrap_or_else(|e| e.into_inner());
         if d.count < sent {
             let _w = rustudio_core::bench::scope("render_thread_wait");
+            let deadline = timeout.map(|t| std::time::Instant::now() + t);
             while d.count < sent {
-                d = t.cv.wait(d).unwrap_or_else(|e| e.into_inner());
+                match deadline {
+                    Some(deadline) => {
+                        let Some(left) = deadline.checked_duration_since(std::time::Instant::now())
+                        else {
+                            return false;
+                        };
+                        let (guard, timed_out) =
+                            t.cv.wait_timeout(d, left).unwrap_or_else(|e| e.into_inner());
+                        d = guard;
+                        if timed_out.timed_out() && d.count < sent {
+                            return false;
+                        }
+                    }
+                    None => {
+                        d = t.cv.wait(d).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
             }
         }
         let (ms, jobs) = std::mem::take(&mut d.perform);
@@ -240,6 +269,7 @@ pub fn wait() {
     if let Some(owner) = owner {
         submit_with_held(&owner, Vec::new(), None);
     }
+    true
 }
 
 /// Worker threads that call into the GPU device off the render thread (the
