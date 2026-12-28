@@ -259,6 +259,13 @@ pub struct ExportProfile {
     /// log file. Phase lines still go to stderr either way.
     #[serde(default)]
     pub debug_logs: bool,
+    /// Re-crawl referenced assets as part of an export. Off by
+    /// default: export packs the assets already crawled into the
+    /// project. When on, export first re-crawls (ids already in the
+    /// project are skipped by the export crawl). Absent in old
+    /// profiles/manifests, hence `#[serde(default)]` (false).
+    #[serde(default)]
+    pub recrawl_on_export: bool,
     /// Embed assets and contents in the exe payload instead of writing a
     /// `contents/` folder beside it. DataStores still live beside the exe.
     pub single_file: bool,
@@ -322,6 +329,7 @@ impl Default for ExportProfile {
             allow_config_identity: true,
             allow_multiplayer: true,
             debug_logs: false,
+            recrawl_on_export: false,
             single_file: false,
             embed_places: true,
             bytecode_scripts: true,
@@ -531,6 +539,7 @@ mod tests {
     fn profile_defaults() {
         let p = ExportProfile::default();
         assert!(p.embed_places && p.bytecode_scripts && p.obfuscate && p.allow_multiplayer);
+        assert!(!p.recrawl_on_export, "re-crawl on export is off by default");
         assert_eq!(p.teleport_mode, TeleportMode::MultiInstance);
         assert_eq!(TeleportMode::default(), TeleportMode::MultiInstance);
     }
@@ -618,6 +627,14 @@ mod tests {
         assert_eq!(p.platform, TargetPlatform::Linux);
         assert_eq!(p.template, TemplateKind::Server);
         assert_eq!(p.bundle_id, "");
+        assert!(!p.recrawl_on_export, "old profile without the field loads as off");
+        // The opt-in round-trips through serialization.
+        let p: ExportProfile =
+            serde_json::from_str(r#"{"recrawl_on_export":true}"#).unwrap();
+        assert!(p.recrawl_on_export);
+        let back: ExportProfile =
+            serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert!(back.recrawl_on_export);
         // A manifest JSON from before the hosting flags, and one
         // carrying the removed Web platform's flags (unknown fields
         // are ignored) plus a Web profile (migrated to Windows).

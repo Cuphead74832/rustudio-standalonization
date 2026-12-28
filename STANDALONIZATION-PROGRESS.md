@@ -4,16 +4,16 @@ Base: 560adf00 (main). Fork: the standalonization fork.
 Plan: ~/memory/topics/rustudio.md. Login/token for official asset delivery MUST stay.
 
 ## Slices
-0. Cross-compile spike (mingw windows-gnu player+studio) — pending mingw install; baseline cargo check -p rustudio-player running.
-1. Payload core (rustudio-standalone crate) — in progress.
-2. Export system + profiles + disclaimer — in progress.
-3. Offline Projects / Project Tree / main scene / Asset Server — in progress.
-4. Publish/Save removal (login/token kept), Rojo removal — in progress.
-5. Standalone runtime menu/Play/Offline/Connect/Config — in progress.
-6. TeleportService solo + multi-instance (mode 3 default) — in progress.
-7. Local Team Create host/join — in progress.
-8. Packaging Windows build + templates + source — pending.
-9. Verification with place.rbxl, screenshots, hashes — pending.
+0. Cross-compile spike (mingw windows-gnu player+studio) - pending mingw install; baseline cargo check -p rustudio-player running.
+1. Payload core (rustudio-standalone crate) - in progress.
+2. Export system + profiles + disclaimer - in progress.
+3. Offline Projects / Project Tree / main scene / Asset Server - in progress.
+4. Publish/Save removal (login/token kept), Rojo removal - in progress.
+5. Standalone runtime menu/Play/Offline/Connect/Config - in progress.
+6. TeleportService solo + multi-instance (mode 3 default) - in progress.
+7. Local Team Create host/join - in progress.
+8. Packaging Windows build + templates + source - pending.
+9. Verification with place.rbxl, screenshots, hashes - pending.
 
 ## Deviations / gaps
 (to fill)
@@ -144,9 +144,9 @@ standalone-templates.yml (macos-latest / ubuntu web / ubuntu
 android jobs).
 Template build state in this VM: mac-client NOT BUILT (no Darwin SDK;
 cross-build needs user-supplied SDKROOT, Apple SDKs are not
-downloaded from unofficial sources — CI macos job builds it);
+downloaded from unofficial sources - CI macos job builds it);
 Web template: see wasm attempt note below; android-client.apk NOT
-BUILT (no JDK/NDK/Android SDK in VM — CI android job builds it).
+BUILT (no JDK/NDK/Android SDK in VM - CI android job builds it).
 Web toolchain attempt in VM: wasm32 target added, wasi-sdk 34.0 +
 wasm-bindgen-cli 0.2.130 (prebuilt) installed; cargo check and cargo
 build -p rustudio-web --target wasm32-unknown-unknown both pass
@@ -220,7 +220,7 @@ generated 10-digit UserId persistence. Payload decode error ->
 standalone error screen, never studio; no payload -> studio as
 before. Evidence: wasm + native checks green, standalone 31 tests,
 release web template rebuilt (key slot verified), test project
-re-exported one TESTGAME.html. Headless Chrome in this VM refuses
+re-exported one example .html. Headless Chrome in this VM refuses
 startup (WebGL domain policy), so menu render is not screenshot-
 verified here; maintainer browser test decides.
 
@@ -246,7 +246,7 @@ Options/Debug logs, Mac/Android, generated UserId.
 ## Slice A: Android Integer portability + dispatch-only workflows (2026-12-27)
 1. `crates/rustudio-player/src/play.rs:10298`: `Value::Integer(seq as i64)`
    (compile error where mlua `Integer` is i32, e.g. 32-bit Android) replaced
-   with `rustudio_engine::lua_int(seq as i64)` — Integer when it fits in
+   with `rustudio_engine::lua_int(seq as i64)` - Integer when it fits in
    `mlua::Integer`, Number (f64) fallback, so the Luau sequence comparison
    stays exact instead of truncating. Same helper already used in this file.
    Audit of every `Value::Integer(...)` construction with a cast/variable

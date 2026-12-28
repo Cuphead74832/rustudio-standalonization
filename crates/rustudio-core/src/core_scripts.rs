@@ -92,6 +92,29 @@ fn intern_bytecode_in(map: &mut BytecodeInternMap, bytes: &[u8]) -> Bytecode {
     arc
 }
 
+/// The patch in the in-memory Studio bundle, when bundled there: a
+/// single-file standalone serves its whole contents folder (the patch
+/// included) from `studio_vfs` with nothing on disk, so the path is
+/// the virtual VFS root joined with [`PATCH`], which [`read`] and
+/// [`fill_cache`] resolve back into the bundle.
+fn vfs_patch_path() -> Option<PathBuf> {
+    (crate::studio_vfs::read_studio(PATCH).is_some() || crate::studio_vfs::has_core_patch())
+        .then(|| PathBuf::from(crate::studio_vfs::VFS_STUDIO_ROOT).join(PATCH))
+}
+
+/// True when `path` names the patch inside the in-memory bundle
+/// ([`vfs_patch_path`], or the web build's `vfs://` spelling).
+fn is_vfs_patch_path(path: &Path) -> bool {
+    path == Path::new("vfs://DataModelPatch.rbxm")
+        || crate::studio_vfs::vfs_rel(path).is_some_and(|rel| rel.eq_ignore_ascii_case(PATCH))
+}
+
+/// The bundled patch bytes, when the in-memory bundle carries them.
+fn vfs_patch_bytes() -> Option<Arc<Vec<u8>>> {
+    crate::studio_vfs::read_studio(PATCH)
+        .or_else(|| crate::studio_vfs::with_core_patch(|bytes| Arc::new(bytes.to_vec())))
+}
+
 /// The patch file of the Studio install default_scripts reads, when there.
 pub fn patch_path() -> Option<PathBuf> {
     #[cfg(target_arch = "wasm32")]
@@ -106,9 +129,30 @@ pub fn patch_path() -> Option<PathBuf> {
         return None;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    crate::default_scripts::studio_dir()
-        .map(|d| d.join(PATCH))
-        .filter(|p| p.is_file())
+    {
+        // Bundled contents first: a single-file standalone's patch is
+        // only in memory, and a folder standalone's shipped
+        // `contents/` beside the exe is the version it was exported
+        // with — neither may fall back to whatever Studio install
+        // this machine happens to have (or to none, which is what
+        // dropped single-file exports to the built-in UI: the VFS
+        // root joined with PATCH is not a file on disk).
+        if let Some(path) = vfs_patch_path() {
+            return Some(path);
+        }
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        if let Some(exe_dir) = exe_dir {
+            let bundled = exe_dir.join("contents").join(PATCH);
+            if bundled.is_file() {
+                return Some(bundled);
+            }
+        }
+        crate::default_scripts::studio_dir()
+            .map(|d| d.join(PATCH))
+            .filter(|p| p.is_file())
+    }
 }
 
 /// Studio's BuiltInPlugins/Optimized_Embedded_Signature directory, when present
@@ -241,9 +285,16 @@ pub fn install_cached(doc: &mut Document, path: &Path) -> Result<(Installed, boo
 /// whether it was.
 #[cfg(not(target_arch = "wasm32"))]
 fn fill_cache(cache: &mut Option<CachedPatch>, path: &Path) -> Result<bool, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mtime = meta.modified().ok();
-    let len = meta.len();
+    // The in-memory bundle has no file to stat: its identity is the
+    // bundled byte length (a different bundle is a different process).
+    let (mtime, len) = if is_vfs_patch_path(path) {
+        let bytes = vfs_patch_bytes()
+            .ok_or_else(|| format!("{}: not in the bundled contents", path.display()))?;
+        (None, bytes.len() as u64)
+    } else {
+        let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        (meta.modified().ok(), meta.len())
+    };
     let hit = cache.as_ref().is_some_and(|c| c.path == path && c.mtime == mtime && c.len == len);
     if !hit {
         let Patch { mut dom, bytecode } = read(path)?;
@@ -277,6 +328,16 @@ pub fn prefetch(path: PathBuf) {
 }
 
 pub fn read(path: &Path) -> Result<Patch, String> {
+    if is_vfs_patch_path(path) {
+        let bytes = vfs_patch_bytes()
+            .ok_or_else(|| format!("{}: not in the bundled contents", path.display()))?;
+        return decode(&bytes);
+    }
+    // Other bundle files (a single-file standalone's contents) read
+    // from memory the same way; disk paths are untouched.
+    if let Some(bytes) = crate::studio_vfs::read_vfs_path(path) {
+        return decode(&bytes);
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     decode(&bytes)
 }
@@ -742,9 +803,34 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// A single-file standalone's patch exists only in the in-memory
+    /// contents bundle: patch_path must find it there (the VFS root
+    /// is not a file on disk) and install_cached must decode it from
+    /// memory, or the client falls back to the built-in UI.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn bundled_patch_installs_from_memory() {
+        crate::studio_vfs::insert_studio_file(PATCH, tiny_patch()).unwrap();
+        let path = patch_path().expect("bundled patch must be found");
+        assert!(is_vfs_patch_path(&path), "expected the VFS patch path, got {}", path.display());
+        assert!(!path.is_file(), "the bundled patch is memory-only");
+        let mut d = Document::empty();
+        let (installed, _) = install_cached(&mut d, &path).unwrap();
+        assert!(installed.scripts.contains_key("StarterScript"));
+        assert!(installed.scripts.contains_key("CoreScripts/ExperienceChatMain"));
+        assert_eq!(installed.modules.len(), 2);
+        // Second install reuses the decoded cache.
+        let mut d2 = Document::empty();
+        let (_, hit) = install_cached(&mut d2, &path).unwrap();
+        assert!(hit);
+    }
+
     #[test]
     fn studio_patch_has_the_core_scripts() {
         let Some(path) = patch_path() else { return }; // no Studio install on this machine
+        if is_vfs_patch_path(&path) {
+            return; // the bundled-patch test's tiny patch, not a Studio install
+        }
         let patch = read(&path).unwrap();
         let mut d = Document::empty();
         let installed = install(&mut d, patch).unwrap();
@@ -809,6 +895,9 @@ mod tests {
     #[test]
     fn cached_install_reuses_decoded_patch() {
         let Some(path) = patch_path() else { return };
+        if is_vfs_patch_path(&path) {
+            return; // covered by bundled_patch_installs_from_memory
+        }
         let t0 = crate::time::Instant::now();
         let mut d1 = Document::empty();
         let (i1, hit1) = install_cached(&mut d1, &path).unwrap();

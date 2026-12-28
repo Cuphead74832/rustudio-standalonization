@@ -79,7 +79,6 @@ pub struct ProfileDraft {
     pub game_name: String,
     pub creator: String,
     pub game_id: String,
-    pub main_place_id: String,
     pub default_user_id: String,
     pub default_username: String,
     pub default_display_name: String,
@@ -94,6 +93,7 @@ pub struct ProfileDraft {
     pub obfuscate: bool,
     pub allow_config_identity: bool,
     pub debug_logs: bool,
+    pub recrawl_on_export: bool,
     pub teleport_mode: String,
     pub template_path: String,
     pub output_dir: String,
@@ -107,7 +107,6 @@ impl Default for ProfileDraft {
             game_name: String::new(),
             creator: String::new(),
             game_id: String::new(),
-            main_place_id: String::new(),
             default_user_id: String::new(),
             default_username: String::new(),
             default_display_name: String::new(),
@@ -122,6 +121,7 @@ impl Default for ProfileDraft {
             obfuscate: true,
             allow_config_identity: true,
             debug_logs: false,
+            recrawl_on_export: false,
             teleport_mode: "MultiInstance".into(),
             template_path: String::new(),
             output_dir: String::new(),
@@ -212,7 +212,7 @@ impl Canvas {
     }
 }
 
-fn render(ctx: &egui::Context, output: egui::FullOutput, w: u32, h: u32, bg: [u8; 4]) -> Canvas {
+fn render(ctx: &egui::Context, mut output: egui::FullOutput, w: u32, h: u32, bg: [u8; 4]) -> Canvas {
     // Texture deltas must be applied before tessellation consumers
     // sample them; keep a persistent map across frames via a static.
     use std::sync::Mutex;
@@ -241,6 +241,7 @@ fn render(ctx: &egui::Context, output: egui::FullOutput, w: u32, h: u32, bg: [u8
         }
       }
     }
+    output.textures_delta.clear();
     let ppp = output.pixels_per_point;
     let primitives = ctx.tessellate(output.shapes, ppp);
     let mut canvas = Canvas::new(w, h, bg);
@@ -283,10 +284,9 @@ fn render(ctx: &egui::Context, output: egui::FullOutput, w: u32, h: u32, bg: [u8
 
 fn realistic_profiles() -> Vec<ProfileDraft> {
     let mut win = ProfileDraft::default();
-    win.game_name = "TESTGAME".into();
+    win.game_name = "EXAMPLEGAME".into();
     win.creator = "ME".into();
     win.game_id = "123".into();
-    win.main_place_id = "1".into();
     win.default_user_id = "1".into();
     win.default_username = "YES".into();
     win.default_display_name = "NO".into();
@@ -356,6 +356,7 @@ fn run_scenario(out_dir: &str, scenario: &str, w: u32, h: u32) -> bool {
                 &mut selected,
                 Some(&offline),
                 None,
+                false,
                 false,
             );
         });
@@ -431,13 +432,13 @@ mod tests {
             assert!(size[1] <= h - 40.0, "height must fit {w}x{h}: {size:?}");
             assert!(size[1] <= 646.0, "height {size:?} for {w}x{h}");
             let fields = export_profiles_fields_height(size[1], 0.0, 0.0);
-            assert!(fields + 268.0 <= size[1] + 0.5, "{w}x{h} fields {fields}");
+            assert!(fields + 362.0 <= size[1] + 0.5, "{w}x{h} fields {fields}");
             assert!(fields >= 56.0, "{w}x{h} fields {fields}");
         }
         assert_eq!(export_profiles_size(1920.0, 1080.0), [840.0, 646.0]);
-        assert_eq!(export_profiles_fields_height(646.0, 0.0, 0.0), 378.0);
+        assert_eq!(export_profiles_fields_height(646.0, 0.0, 0.0), 284.0);
         assert_eq!(export_profiles_size(800.0, 600.0), [760.0, 560.0]);
-        assert_eq!(export_profiles_fields_height(560.0, 15.0, 0.0), 277.0);
-        assert_eq!(export_profiles_fields_height(560.0, 15.0, 52.0), 225.0);
+        assert_eq!(export_profiles_fields_height(560.0, 15.0, 0.0), 183.0);
+        assert_eq!(export_profiles_fields_height(560.0, 15.0, 52.0), 131.0);
     }
 }

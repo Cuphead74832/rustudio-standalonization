@@ -197,6 +197,44 @@ pub fn datastore_savefile_dir() -> Option<std::path::PathBuf> {
 /// the same temporary file and corrupting or losing each other's data.
 static DATASTORE_WRITE_QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Temporal DataStores for an unpublished place played in the studio:
+/// the same JSON text a savefile would hold, kept in a process-global
+/// map instead of on disk. It survives stopping and restarting Play
+/// within the studio process and is gone when the studio closes, so the
+/// next launch starts empty; nothing is ever written to disk. Keyed by
+/// place identity ([`local_datastore_name`], resolved when a store is
+/// actually read or written, since the document is not entered yet when
+/// a runtime installs this domain), so two different unpublished places
+/// open in one studio session never see each other's data.
+static TEMPORAL_DATASTORES: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn temporal_datastore_load(key: &str) -> Option<String> {
+    TEMPORAL_DATASTORES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .cloned()
+}
+
+fn temporal_datastore_save(key: String, text: String) {
+    TEMPORAL_DATASTORES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, text);
+}
+
+/// Simulates closing the studio (the map dies with the process) so a
+/// test can prove the next launch starts empty.
+#[cfg(test)]
+fn clear_temporal_datastores() {
+    TEMPORAL_DATASTORES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 
 /// Whether this Play keeps DataStores, MemoryStores and Messaging in memory.
 /// A published place other than the scratch experience does, unless either:
@@ -285,13 +323,29 @@ fn local_datastore_file(_lua: &Lua) -> Option<std::path::PathBuf> {
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     let universe = PLAY_UNIVERSE.load(std::sync::atomic::Ordering::Relaxed);
     // A pinned savefile folder (offline project / standalone) always
-    // means local DataStores, whatever universe the place emulates.
-    install_mode(
-        lua,
-        local_mode_for(universe) || datastore_savefile_dir().is_some(),
-    )
+    // means local DataStores on disk, whatever universe the place
+    // emulates.
+    let local_mode = local_mode_for(universe) || datastore_savefile_dir().is_some();
+    // An unpublished place in the studio (no universe, no offline
+    // project savefile) gets a temporal in-memory DataStore instead of
+    // the publish error: every call works, the data survives Play
+    // restarts within this studio process, and it is deleted when the
+    // studio closes without anything reaching disk. A standalone never
+    // takes this path (it pins its savefile folder; if that pin were
+    // missing its behaviour stays exactly as before), and a published
+    // place keeps the live/local decision above.
+    let temporal = universe == 0 && !local_mode && !crate::standalone::is_standalone();
+    install_mode_ex(lua, local_mode, temporal)
 }
 fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
+    install_mode_ex(lua, local_mode, false)
+}
+/// `temporal` routes only DataStores to the local implementation backed
+/// by [`TEMPORAL_DATASTORES`]; MemoryStores, Messaging and Config keep
+/// whatever `local_mode` says, so their unpublished behaviour is
+/// unchanged.
+fn install_mode_ex(lua: &Lua, local_mode: bool, temporal: bool) -> mlua::Result<()> {
+    let datastore_local = local_mode || temporal;
     lua.set_app_data(State::default());
     lua.set_app_data(budget::Budget::default());
     let create = lua.create_function(|lua, class: String| {
@@ -309,7 +363,24 @@ fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
         .load("return function(s) return game:GetService('HttpService'):JSONDecode(s) end")
         .eval::<mlua::Function>()?;
     let persist_path = local_mode.then(|| local_datastore_file(lua)).flatten();
-    let (io_load, io_save): (Value, Value) = if let Some(path) = persist_path {
+    let (io_load, io_save): (Value, Value) = if temporal {
+        // Like a savefile in memory: the local store loads, refreshes
+        // and persists its JSON text through these, so several runtimes
+        // of one place (and successive Play sessions) share one database
+        // exactly as they would through the file, minus the file. The
+        // key is resolved per call from the entered document.
+        let load_fn = lua.create_function(|lua, ()| {
+            match temporal_datastore_load(&local_datastore_name(lua)) {
+                Some(text) => Ok(Value::String(lua.create_string(&text)?)),
+                None => Ok(Value::Nil),
+            }
+        })?;
+        let save_fn = lua.create_function(|lua, text: String| {
+            temporal_datastore_save(local_datastore_name(lua), text);
+            Ok(true)
+        })?;
+        (Value::Function(load_fn), Value::Function(save_fn))
+    } else if let Some(path) = persist_path {
         let load_path = path.clone();
         let save_path = path;
         let load_fn = lua.create_function(move |lua, ()| {
@@ -341,6 +412,28 @@ fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
                             std::fs::create_dir_all(parent)?;
                         }
                     }
+                    // A savefile that failed to load (corrupt/truncated)
+                    // is moved aside once, never silently clobbered by
+                    // the first write of a fresh empty database.
+                    if let Ok(existing) = std::fs::read_to_string(&save_path) {
+                        if !existing.trim().is_empty()
+                            && serde_json::from_str::<serde_json::Value>(&existing)
+                                .map(|v| !v.is_object())
+                                .unwrap_or(true)
+                        {
+                            let backup = save_path.with_extension(format!(
+                                "json.corrupt.{}.{seq}",
+                                std::process::id()
+                            ));
+                            let _ = std::fs::rename(&save_path, &backup);
+                            eprintln!(
+                                "rustudio: DataStore savefile {} could not be read; \
+                                 moved it to {} and started fresh",
+                                save_path.display(),
+                                backup.display()
+                            );
+                        }
+                    }
                     let tmp = save_path
                         .with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
                     std::fs::write(&tmp, text.as_bytes())?;
@@ -352,18 +445,28 @@ fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
                         }
                     }
                 };
-                if let Err(e) = write() {
-                    // Read-only location (a DVD, a locked folder): say so
-                    // and keep running; data lives in memory this run.
-                    eprintln!(
-                        "rustudio: could not write DataStore savefile {}: {e} \
-                         (continuing without saving)",
-                        save_path.display()
-                    );
+                match write() {
+                    Ok(()) => return Ok(true),
+                    Err(e) => {
+                        // Read-only location (a DVD, a locked folder):
+                        // say so once and keep running; data lives in
+                        // memory this run. The false return tells the
+                        // store not to reload over its in-memory writes.
+                        static WARNED: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            eprintln!(
+                                "rustudio: could not write DataStore savefile {}: {e} \
+                                 (continuing without saving)",
+                                save_path.display()
+                            );
+                        }
+                        return Ok(false);
+                    }
                 }
             }
             let _ = (&save_path, text);
-            Ok(())
+            Ok(true)
         })?;
         (Value::Function(load_fn), Value::Function(save_fn))
     } else {
@@ -376,7 +479,16 @@ fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
     )?;
     lua.load(local::SOURCE)
         .set_name("=rustudio.data.local")
-        .call::<()>((local_mode, create.clone(), key_props, io_load, io_save, encode.clone(), decode))?;
+        .call::<()>((
+            datastore_local,
+            create.clone(),
+            key_props,
+            io_load,
+            io_save,
+            encode.clone(),
+            decode,
+            temporal,
+        ))?;
     let register =
         lua.create_function(
             |lua,
@@ -435,7 +547,9 @@ fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
     lua.load(config::SOURCE)
         .set_name("=rustudio.data.config")
         .call::<()>((local_mode, create, properties, fire, report, server, none))?;
-    store::install(lua, local_mode)?;
+    // Temporal counts as local here so the cloud chunk stays out and
+    // cannot overwrite the local store's methods with publish errors.
+    store::install(lua, datastore_local)?;
     memory_backend::install(lua, local_mode)?;
     messaging::install_backend(lua, messaging_local)?;
     Ok(())
@@ -618,6 +732,144 @@ shared.__snapshot_done=true
         assert!(e.to_string().contains("backend is not implemented"));
     }
 
+    /// An unpublished place in the studio (universe 0, no pinned
+    /// savefile) gets a temporal in-memory DataStore: no publish error,
+    /// the full local API surface, data shared across Play sessions in
+    /// the same process, nothing on disk, empty again once the studio
+    /// process's map is gone, and no leakage into a different place.
+    #[test]
+    fn unpublished_studio_datastore_is_temporal_in_memory() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::doc::Document;
+        use crate::runtime::{RunMode, Runtime};
+
+        PLAY_UNIVERSE.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(datastore_savefile_dir().is_none());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustudio_ds_temporal_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let place_path = tmp_dir.join("temporal-place");
+        let other_path = tmp_dir.join("other-place");
+
+        // One Play session: a fresh Runtime, installed through the same
+        // `install` the studio path uses (Runtime::new already ran it;
+        // running it again pins the mode for this test).
+        let run_session = |path: &std::path::Path, src: &str| -> Vec<String> {
+            let mut d = Document::new_place();
+            d.path = Some(path.to_path_buf());
+            let parent = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+            let script = d.dom.insert(
+                parent,
+                InstanceBuilder::new("Script")
+                    .with_name("DSTemporal")
+                    .with_property("Source", src.to_string()),
+            );
+            let rt = Runtime::new().unwrap();
+            rt.enter(World::new(d, RunMode::Run));
+            rt.bind_globals().unwrap();
+            install(&rt.lua).unwrap();
+            rt.run_script(script);
+            for _ in 0..200 {
+                rt.step(0.05);
+            }
+            let done = rt
+                .lua
+                .globals()
+                .get::<Table>("shared")
+                .unwrap()
+                .get::<Option<bool>>("ds_ok")
+                .unwrap_or(None);
+            let out = rt.world_mut().unwrap().output.clone();
+            assert_eq!(done, Some(true), "datastore script failed: {out:?}");
+            out.into_iter().map(|(_, t)| t).collect()
+        };
+
+        // Play 1: every call works unpublished, across scopes, ordered,
+        // versions, listing and the global store.
+        let out = run_session(&place_path, r#"
+            assert(game.PlaceId == 0)
+            local dss = game:GetService("DataStoreService")
+            local ds = dss:GetDataStore("Temporal")
+            assert(ds:GetAsync("profile") == nil)
+            local v1 = ds:SetAsync("profile", { gold = 10 })
+            assert(type(v1) == "string")
+            assert(ds:UpdateAsync("profile", function(old) return { gold = old.gold + 5 } end).gold == 15)
+            assert(ds:IncrementAsync("counter", 3) == 3)
+            ds:SetAsync("temp", 1)
+            assert(ds:RemoveAsync("temp") == 1 and ds:GetAsync("temp") == nil)
+            dss:GetDataStore("Temporal", "alt"):SetAsync("profile", { gold = 99 })
+            local opts = Instance.new("DataStoreOptions")
+            opts.AllScopes = true
+            assert(dss:GetDataStore("Temporal", nil, opts):GetAsync("alt/profile").gold == 99)
+            local ods = dss:GetOrderedDataStore("TemporalScores")
+            ods:SetAsync("a", 10)
+            ods:SetAsync("b", 30)
+            local rows = ods:GetSortedAsync(false, 10):GetCurrentPage()
+            assert(#rows == 2 and rows[1].key == "b" and rows[2].key == "a")
+            assert(dss:GetGlobalDataStore():SetAsync("g", 7) ~= nil)
+            local names = {}
+            for _, info in ipairs(dss:ListDataStoresAsync("", 10):GetCurrentPage()) do
+                names[info.DataStoreName] = true
+            end
+            assert(names.Temporal)
+            local versions = ds:ListVersionsAsync("profile", Enum.SortDirection.Descending, 0, 0, 10):GetCurrentPage()
+            assert(#versions == 2 and versions[1].Version ~= v1)
+            assert(ds:GetVersionAsync("profile", v1).gold == 10)
+            -- MemoryStore behaviour is unchanged: still unpublished there
+            -- (the handle opens; using it errors).
+            local hash = game:GetService("MemoryStoreService"):GetHashMap("x")
+            local ok, err = pcall(function() return hash:GetAsync("k") end)
+            assert(not ok and string.find(tostring(err), "publish this place", 1, true))
+            shared.ds_ok = true
+        "#);
+        assert!(
+            out.iter().any(|t| t.contains("kept in memory for this studio session only")),
+            "temporal warning should say where the data lives: {out:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&tmp_dir).unwrap().count(),
+            0,
+            "temporal DataStores must not write anything to disk"
+        );
+
+        // Play 2 in the same studio process: the data is still there.
+        run_session(&place_path, r#"
+            local dss = game:GetService("DataStoreService")
+            assert(dss:GetDataStore("Temporal"):GetAsync("profile").gold == 15)
+            assert(dss:GetDataStore("Temporal", "alt"):GetAsync("profile").gold == 99)
+            assert(dss:GetDataStore("Temporal"):GetAsync("counter") == 3)
+            assert(dss:GetOrderedDataStore("TemporalScores"):GetAsync("b") == 30)
+            assert(dss:GetGlobalDataStore():GetAsync("g") == 7)
+            shared.ds_ok = true
+        "#);
+
+        // A different unpublished place in the same studio sees none of it.
+        run_session(&other_path, r#"
+            local dss = game:GetService("DataStoreService")
+            assert(dss:GetDataStore("Temporal"):GetAsync("profile") == nil)
+            shared.ds_ok = true
+        "#);
+
+        // Studio closed and reopened (the process-global map is gone):
+        // fresh and empty, still no publish error, still nothing on disk.
+        clear_temporal_datastores();
+        run_session(&place_path, r#"
+            local dss = game:GetService("DataStoreService")
+            assert(dss:GetDataStore("Temporal"):GetAsync("profile") == nil)
+            assert(dss:GetOrderedDataStore("TemporalScores"):GetAsync("b") == nil)
+            shared.ds_ok = true
+        "#);
+        assert_eq!(std::fs::read_dir(&tmp_dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
     #[test]
     fn studio_access_to_apis_controls_local_mode() {
         use rustudio_core::experience_security::{self, ExperienceSecurity};
@@ -676,7 +928,7 @@ shared.__snapshot_done=true
             rt.bind_globals().unwrap();
             install_mode(&rt.lua, true).unwrap();
             rt.run_script(script);
-            for _ in 0..30 {
+            for _ in 0..400 {
                 rt.step(0.05);
             }
             let done = rt
@@ -820,4 +1072,176 @@ shared.__snapshot_done=true
         TEST_DATASTORE_DIR.with(|c| *c.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+    /// Async methods must yield: a caller that queues a request, starts
+    /// it, and only waits for the completion signal if it has not already
+    /// finished (a common queue pattern) otherwise sees every successful
+    /// read as a failure and retries it. Also covers the generic API
+    /// surface end to end: tables, scope, ordered, update nil-abort,
+    /// increment, OnUpdate, lazy savefile creation, corrupt-savefile
+    /// backup, and persistence across a fresh runtime.
+    #[test]
+    fn local_async_yields_and_api_surface() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::doc::Document;
+        use crate::runtime::{RunMode, Runtime};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustudio_ds_yield_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        TEST_DATASTORE_DIR.with(|c| *c.borrow_mut() = Some(tmp_dir.clone()));
+
+        let run_session = |src: &str| {
+            let mut d = Document::new_place();
+            let parent = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+            let script = d.dom.insert(
+                parent,
+                InstanceBuilder::new("Script")
+                    .with_name("DSYield")
+                    .with_property("Source", src.to_string()),
+            );
+            let rt = Runtime::new().unwrap();
+            rt.enter(World::new(d, RunMode::Run));
+            rt.bind_globals().unwrap();
+            install_mode(&rt.lua, true).unwrap();
+            rt.run_script(script);
+            for _ in 0..200 {
+                rt.step(0.05);
+            }
+            let done = rt
+                .lua
+                .globals()
+                .get::<Table>("shared")
+                .unwrap()
+                .get::<Option<bool>>("ds_ok")
+                .unwrap_or(None);
+            let out = rt.world_mut().unwrap().output.clone();
+            assert_eq!(done, Some(true), "datastore script failed: {out:?}");
+        };
+
+        // Read-only session: no savefile may be created by reads.
+        run_session(r#"
+            local ds = game:GetService("DataStoreService"):GetDataStore("YieldStore")
+            assert(ds:GetAsync("missing") == nil)
+            shared.ds_ok = true
+        "#);
+        assert_eq!(
+            std::fs::read_dir(&tmp_dir).unwrap().count(),
+            0,
+            "reading must not create a savefile"
+        );
+
+        run_session(r#"
+            local dss = game:GetService("DataStoreService")
+            local ds = dss:GetDataStore("YieldStore")
+            local scoped = dss:GetDataStore("YieldStore", "alt")
+            ds:SetAsync("profile", { arr = { 1, 2, 3 }, nested = { x = "y" }, flag = false })
+            scoped:SetAsync("profile", { arr = { 9 } })
+
+            -- The queue pattern: start the request, wait only if unfinished.
+            local function queue(fn)
+                local item = { Finished = false }
+                local ev = Instance.new("BindableEvent")
+                task.spawn(function()
+                    local ok, ret = pcall(fn)
+                    item.Finished = true
+                    ev:Fire(ok, ret)
+                end)
+                if not item.Finished then return ev.Event:Wait() end
+                return nil
+            end
+            local ok, value = queue(function() return ds:GetAsync("profile") end)
+            assert(ok == true and value.arr[2] == 2 and value.nested.x == "y" and value.flag == false)
+            assert(scoped:GetAsync("profile").arr[1] == 9)
+
+            -- A spawned read resumes after the spawner continues.
+            local order = {}
+            task.spawn(function()
+                local v = ds:GetAsync("profile")
+                table.insert(order, "got")
+            end)
+            table.insert(order, "spawned")
+            task.wait(0.2)
+            assert(order[1] == "spawned" and order[2] == "got")
+
+            -- UpdateAsync: nil transform aborts without writing.
+            local aborted = ds:UpdateAsync("counter", function(old) return nil end)
+            assert(aborted == nil and ds:GetAsync("counter") == nil)
+            assert(ds:UpdateAsync("counter", function(old) return (old or 0) + 5 end) == 5)
+            assert(ds:IncrementAsync("counter", 2) == 7)
+            assert(ds:RemoveAsync("counter") == 7)
+            assert(ds:GetAsync("counter") == nil)
+
+            -- Ordered store + BatchGetAsync; GetSortedAsync is ordered-only.
+            local ods = dss:GetOrderedDataStore("YieldScores")
+            ods:SetAsync("a", 10)
+            ods:SetAsync("b", 30)
+            assert(ods:IncrementAsync("a", 5) == 15)
+            local batch = ods:BatchGetAsync({ "a", "b", "missing" })
+            assert(batch.a.value == 15 and batch.b.value == 30 and batch.missing == nil)
+            assert(not pcall(function() return ds:GetSortedAsync(true, 10) end))
+
+            -- OnUpdate: initial value, then changes; connection returns at once.
+            local seen = {}
+            local conn = ds:OnUpdate("profile", function(v) table.insert(seen, v) end)
+            task.wait(0.2)
+            assert(#seen == 1 and seen[1].nested.x == "y")
+            ds:SetAsync("profile", { arr = { 4 }, nested = { x = "z" }, flag = true })
+            task.wait(0.2)
+            assert(#seen == 2 and seen[2].nested.x == "z")
+            conn:Disconnect()
+            shared.ds_ok = true
+        "#);
+        let savefiles: Vec<_> = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(savefiles.len(), 1, "first write creates exactly one savefile");
+        let savefile = savefiles[0].path();
+
+        // Fresh runtime: values survive the restart, scope included.
+        run_session(r#"
+            local dss = game:GetService("DataStoreService")
+            local v = dss:GetDataStore("YieldStore"):GetAsync("profile")
+            assert(v.arr[1] == 4 and v.nested.x == "z" and v.flag == true)
+            assert(dss:GetDataStore("YieldStore", "alt"):GetAsync("profile").arr[1] == 9)
+            assert(dss:GetOrderedDataStore("YieldScores"):GetAsync("b") == 30)
+            shared.ds_ok = true
+        "#);
+
+        // Corrupt savefile: reads yield an empty store without touching
+        // the file; the first write moves it aside instead of clobbering.
+        std::fs::write(&savefile, b"not json {").unwrap();
+        run_session(r#"
+            local ds = game:GetService("DataStoreService"):GetDataStore("YieldStore")
+            assert(ds:GetAsync("profile") == nil)
+            ds:SetAsync("fresh", 1)
+            assert(ds:GetAsync("fresh") == 1)
+            shared.ds_ok = true
+        "#);
+        let names: Vec<String> = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().any(|n| n.contains(".corrupt.")),
+            "corrupt savefile should be backed up, got {names:?}"
+        );
+        assert!(
+            std::fs::read_to_string(&savefile)
+                .map(|t| t.contains("fresh"))
+                .unwrap_or(false)
+        );
+
+        TEST_DATASTORE_DIR.with(|c| *c.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
 }

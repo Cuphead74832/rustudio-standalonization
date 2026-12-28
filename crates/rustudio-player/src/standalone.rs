@@ -24,9 +24,12 @@
 //! when the profile allows it, persisted beside the exe (read-only
 //! tolerant). Leaving a game returns to the menu.
 //!
-//! Server template: no menu, headless, main place server starts at once
-//! on `--port` (default [`DEFAULT_PORT`]), console log lines on stdout,
-//! stdin lines run as server Luau (`quit`/`stop` shuts down).
+//! Server template: no menu, headless, listening on `--port`
+//! (default [`DEFAULT_PORT`]) with no place instance running until
+//! the first join/teleport creates one on demand (the main place
+//! included: an empty instance unloads like any other), console
+//! log lines on stdout, stdin lines run as server Luau in the
+//! main instance when one is running (`quit`/`stop` shuts down).
 //!
 //! TeleportService: solo/offline unloads and loads the sibling
 //! `<PlaceId>.rbxl` from the payload with a loading screen. Multiplayer
@@ -990,6 +993,10 @@ mod imp {
             let game = new_instance_game(rt, place_id, host, solo)?;
             let id = self.next_id;
             self.next_id += 1;
+            teleport_log(
+                rt,
+                &format!("instance created on demand: place {place_id} instance {id}"),
+            );
             self.instances.push(Instance {
                 id,
                 place_id,
@@ -997,7 +1004,12 @@ mod imp {
                 peers: Vec::new(),
                 local: solo,
                 solo_local: false,
-                keep_until: Some(Instant::now() + Duration::from_secs(60)),
+                // No idle keep-alive: the join/teleport that asked
+                // for this instance puts a player in it this same
+                // tick, and once nobody is in it, it unloads like
+                // every other empty instance (main included). The
+                // reconnect grace in move_all is the only keep.
+                keep_until: None,
             });
             Some(id)
         }
@@ -1121,8 +1133,16 @@ mod imp {
                 match self.limbo[i].peer.poll_hello() {
                     Ok(Some(identity)) => {
                         let limbo = self.limbo.remove(i);
+                        // The place it left may have unloaded while
+                        // empty; recreate that place on demand for
+                        // the return, not the main place.
                         let dest = self
                             .hosted_place(limbo.from_place, u64::MAX)
+                            .or_else(|| {
+                                (limbo.from_place != 0 && place_exists(limbo.from_place))
+                                    .then(|| self.create_instance(rt, limbo.from_place, host, false))
+                                    .flatten()
+                            })
                             .or_else(|| self.ensure_main(rt, host));
                         if let Some(dest) = dest {
                             self.add_peer_to(dest, rendered, host, limbo.peer, Some(identity));
@@ -1369,18 +1389,30 @@ mod imp {
                     .and_then(|g| g.play.as_ref())
                     .map(|s| s.client_count)
                     .unwrap_or(0);
-                // Empty instances unload, except a server template's main
-                // place (it runs with zero players, like a real server)
-                // and the rendered instance.
-                let keep = inst.id == self.rendered_id
-                    || inst.local
-                    || clients > 0
-                    || inst.keep_until.is_some_and(|until| Instant::now() < until)
-                    || (!self.has_local && inst.place_id == rt.main_place_id && !inst.solo_local);
-                if keep {
+                // Empty instances unload — the main place too. It
+                // does not fire up or stay running with nobody in
+                // it; the next join/teleport recreates it on
+                // demand. Only the rendered instance (the local
+                // player's own Game), a local solo copy, an
+                // occupied instance, and a teleport destination
+                // inside its reconnect grace stay.
+                let unload = instance_should_unload(
+                    self.is_rendered(i),
+                    inst.local,
+                    clients,
+                    inst.keep_until.is_some_and(|until| Instant::now() < until),
+                );
+                if !unload {
                     i += 1;
                 } else {
                     let mut inst = self.instances.remove(i);
+                    teleport_log(
+                        rt,
+                        &format!(
+                            "instance unloaded: place {} instance {} (empty)",
+                            inst.place_id, inst.id
+                        ),
+                    );
                     if let Some(mut game) = inst.game.take() {
                         game.stop_play(host);
                     }
@@ -1494,6 +1526,7 @@ mod imp {
         /// place in its hello, joining `dest_id` as a fresh join.
         fn move_peer(
             &mut self,
+            rt: &Runtime,
             rendered: &mut Game,
             host: &mut dyn GameHost,
             src_id: u64,
@@ -1516,26 +1549,50 @@ mod imp {
                 load_local,
                 failed: None,
             });
-            // Remove its slot from the source instance.
-            let remove_from = |game: &mut Game, host: &mut dyn GameHost| {
+            // Remove its slot from the source instance: player and
+            // character rig leave with it (remove_play_client), so
+            // no frozen clone rig stays behind at the teleport
+            // brick when the guest later rejoins this place. The
+            // rendered Game is only the source when this instance
+            // really is the rendered one (Client hosting); a
+            // Server main instance also carries `rendered_id` but
+            // its Game lives in the instance and `rendered` is a
+            // dummy — removing from the dummy removed nothing and
+            // left the clone rig/player/slot behind.
+            let src_place = self.instances[src_idx].place_id;
+            let remove_from = |game: &mut Game, host: &mut dyn GameHost| -> bool {
                 let slot = game
                     .play
                     .as_ref()
                     .and_then(|s| s.client_ids.iter().position(|&id| id == peer_id));
-                if let Some(slot) = slot {
-                    game.remove_play_client(slot, host);
+                match slot {
+                    Some(slot) => game.remove_play_client(slot, host),
+                    None => false,
                 }
             };
-            if src_id == self.rendered_id {
-                remove_from(rendered, host);
+            let cleaned = if self.is_rendered(src_idx) {
+                remove_from(rendered, host)
             } else if let Some(idx) = self.instance(src_id) {
-                if let Some(mut game) = self.instances[idx].game.take() {
-                    remove_from(&mut game, host);
-                    if let Some(idx2) = self.instance(src_id) {
-                        self.instances[idx2].game = Some(game);
+                match self.instances[idx].game.take() {
+                    Some(mut game) => {
+                        let cleaned = remove_from(&mut game, host);
+                        if let Some(idx2) = self.instance(src_id) {
+                            self.instances[idx2].game = Some(game);
+                        }
+                        cleaned
                     }
+                    None => false,
                 }
-            }
+            } else {
+                false
+            };
+            teleport_log(
+                rt,
+                &format!(
+                    "teleport cleanup: guest peer {peer_id} slot/player/rig {} from place {src_place} instance {src_id}",
+                    if cleaned { "removed" } else { "NOT FOUND" }
+                ),
+            );
             if load_local {
                 self.limbo.push(Limbo {
                     peer,
@@ -1611,7 +1668,7 @@ mod imp {
                 }
                 EngineTeleportMode::LocalTeleport if !src_solo => {
                     for peer_id in peer_movers {
-                        self.move_peer(rendered, host, src_id, peer_id, src_id, &req, true);
+                        self.move_peer(rt, rendered, host, src_id, peer_id, src_id, &req, true);
                     }
                     if local_moving {
                         self.move_local(rt, rendered, host, &req, None, Some(req.place_id));
@@ -1680,7 +1737,7 @@ mod imp {
             // saw a bare disconnect, no Teleporting screen.
             let guest_movers = !peer_movers.is_empty();
             for peer_id in peer_movers {
-                self.move_peer(rendered, host, src_id, peer_id, src_id, req, false);
+                self.move_peer(rt, rendered, host, src_id, peer_id, src_id, req, false);
             }
             if !local_moving {
                 // Guest-only: do NOT create the destination here at
@@ -1732,7 +1789,9 @@ mod imp {
                         peers: Vec::new(),
                         local: false,
                         solo_local: false,
-                        keep_until: Some(Instant::now() + Duration::from_secs(60)),
+                        // The local player swaps into it below;
+                        // no idle keep-alive once it empties.
+                        keep_until: None,
                     });
                     id
                 }
@@ -1852,6 +1911,49 @@ mod imp {
         GuestTeleportPath::Reconnect
     }
 
+    /// The exact main-menu bottom text after a kick.
+    fn kick_menu_notice(reason: &str) -> String {
+        format!("You have been kicked: {reason}")
+    }
+
+    /// Only a connected guest auto-leaves on kick. The host and
+    /// Play Offline keep the in-place disconnect dialog (the host
+    /// is also exempt from force-close), and a GuestLocal solo
+    /// copy is a local place like offline: a server kick issued
+    /// while it is away lands when it returns to the connection.
+    fn guest_kick_auto_leave(kind: Kind, has_kick: bool) -> bool {
+        has_kick && kind == Kind::Guest
+    }
+
+    /// Whether an instance with nobody in it unloads. The rendered
+    /// instance (the local player's own Game) and a local solo
+    /// copy stay; every other empty instance unloads, the main
+    /// place included — a Server main instance carries its Game
+    /// in the instance, so it is not "rendered" and unloads when
+    /// its last guest leaves/teleports, then recreates on demand
+    /// at the next join/teleport. `keep_until_future` is the
+    /// teleport-destination grace while guests reconnect.
+    fn instance_should_unload(
+        is_rendered: bool,
+        local: bool,
+        clients: usize,
+        keep_until_future: bool,
+    ) -> bool {
+        !is_rendered && !local && clients == 0 && !keep_until_future
+    }
+
+    enum KickStage {
+        /// Next frame (Leaving screen already drawn): drop the link.
+        Disconnect,
+        /// Next frame: unload the session fully, back to the menu.
+        Unload,
+    }
+
+    struct PendingKick {
+        reason: String,
+        stage: KickStage,
+    }
+
     enum ReconnectStage {
         /// Next frame (Teleporting screen already drawn): drop the
         /// link, unload the session, then start connecting.
@@ -1922,6 +2024,10 @@ mod imp {
         guest_teleport_in_flight: Option<u64>,
         /// Staged guest disconnect/unload/reconnect in progress.
         pending_reconnect: Option<PendingReconnect>,
+        /// Staged guest kick leave in progress (disconnect, then
+        /// unload to the menu). Mutually exclusive with every
+        /// teleport path: starting it cancels them all.
+        pending_kick: Option<PendingKick>,
         /// Leave was chosen in a locally-hosted/offline session: keep
         /// ticking while the session closes gracefully (BindToClose),
         /// then unload to the menu. Guests leave at once (disconnect).
@@ -1967,6 +2073,7 @@ mod imp {
                 host_teleport_pending: false,
                 guest_teleport_in_flight: None,
                 pending_reconnect: None,
+                pending_kick: None,
                 leaving: false,
             }
         }
@@ -2003,6 +2110,7 @@ mod imp {
         /// Failure/leave: every parked teleport is dropped.
         fn clear_teleport_pending(&mut self) {
             self.pending_reconnect = None;
+            self.pending_kick = None;
             self.guest_teleport_in_flight = None;
             self.parked_guest_request = None;
             self.parked_notice = None;
@@ -2288,6 +2396,18 @@ mod imp {
             // leave, server BindToClose callbacks run to their deadline),
             // then unload to the main menu once the session has ended —
             // never leave the stopped session's edit document on screen.
+            // A kicked connected guest leaves automatically, staged
+            // like the teleport teardown. This runs before Leave,
+            // session-end, and every teleport path: the kick wins
+            // and no teleport for the same move may also fire.
+            if self.pending_kick.is_some() {
+                self.advance_pending_kick(game, host);
+                return;
+            }
+            if let Some(reason) = self.take_guest_kick(game) {
+                self.start_kick_leave(reason);
+                return;
+            }
             if self.leaving {
                 if !game.is_playing() {
                     self.to_menu(game, host);
@@ -2438,6 +2558,13 @@ mod imp {
                         .map(|guest| guest.tick(game, host, ctx, step, shift));
                     match result {
                         Some(Err(e)) => {
+                            // A kick delivered in the same tick the
+                            // link dropped supersedes both the
+                            // disconnect and any teleport notice.
+                            if let Some(reason) = self.take_guest_kick(game) {
+                                self.start_kick_leave(reason);
+                                return;
+                            }
                             // A teleport notice delivered in the same
                             // tick the link dropped supersedes the
                             // disconnect: it IS the teleport.
@@ -2459,6 +2586,12 @@ mod imp {
                             }
                         }
                         _ => {}
+                    }
+                    // A kick delivered this tick leaves at once,
+                    // before any teleport notice for the same move.
+                    if let Some(reason) = self.take_guest_kick(game) {
+                        self.start_kick_leave(reason);
+                        return;
                     }
                     // Drain the teleport notice BEFORE any loading-clear
                     // check: the old order cleared loading because the
@@ -2553,6 +2686,96 @@ mod imp {
                 && !rustudio_engine::play_teleport::in_flight()
             {
                 self.clear_loading("teleport failed or finished");
+            }
+        }
+
+        /// A kick reason waiting for this connected guest, if any:
+        /// the host's kick instruction, or a kick the guest's own
+        /// session already recorded (a client-side Kick, or one
+        /// that rode the join snapshot into the dialog state).
+        fn take_guest_kick(&mut self, game: &Game) -> Option<String> {
+            if !guest_kick_auto_leave(self.kind, true) {
+                return None;
+            }
+            if let Some(reason) = self.guest.as_mut().and_then(|g| g.take_kick_notice()) {
+                return Some(reason);
+            }
+            game.play.as_ref().and_then(|s| s.game.kicked.clone())
+        }
+
+        /// Connected guest kicked: leave automatically, staged
+        /// across frames like the teleport teardown so the UI
+        /// never freezes (Leaving screen first, then disconnect,
+        /// then full unload to the main menu). Every teleport
+        /// path is cancelled first — a kick and a teleport for
+        /// the same move never both run; the kick wins.
+        fn start_kick_leave(&mut self, reason: String) {
+            let suppressed_teleport = self.guest_teleport_in_flight.is_some()
+                || self.pending_reconnect.is_some()
+                || self.parked_guest_request.is_some()
+                || self.parked_notice.is_some()
+                || self.parked_return.is_some();
+            self.clear_teleport_pending();
+            if let Some(guest) = self.guest.as_mut() {
+                // A queued teleport notice for this move is dropped.
+                let _ = guest.take_teleport_notice();
+            }
+            rustudio_engine::play_teleport::clear_request();
+            self.leaving = false;
+            self.show_loading("Leaving", Duration::ZERO);
+            self.phase_log(&format!(
+                "kick: leaving to main menu (reason: {reason}){}",
+                if suppressed_teleport {
+                    "; teleport path suppressed for this move"
+                } else {
+                    ""
+                }
+            ));
+            self.pending_kick = Some(PendingKick {
+                reason,
+                stage: KickStage::Disconnect,
+            });
+        }
+
+        /// One staged step of a guest kick leave per frame.
+        fn advance_pending_kick(&mut self, game: &mut Game, host: &mut dyn GameHost) {
+            let Some(pending) = self.pending_kick.take() else {
+                return;
+            };
+            match pending.stage {
+                KickStage::Disconnect => {
+                    self.phase_log("kick: disconnecting fully");
+                    // Disconnect first, like Leaving: dropping the
+                    // guest link closes the connection.
+                    self.guest = None;
+                    self.phase_log("kick: disconnected");
+                    self.pending_kick = Some(PendingKick {
+                        reason: pending.reason,
+                        stage: KickStage::Unload,
+                    });
+                }
+                KickStage::Unload => {
+                    self.phase_log("kick: unloading session");
+                    if game.is_playing() {
+                        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            game.stop_play_now(host);
+                        }));
+                        if stopped.is_err() {
+                            self.phase_log(
+                                "kick: unload panicked; returning to menu instead of freezing",
+                            );
+                        }
+                    }
+                    game.reset_place_caches_for_teleport();
+                    // Fully back to the standalone main menu, same
+                    // as Leaving, with the exact bottom text.
+                    self.to_menu(game, host);
+                    self.notice = Some(kick_menu_notice(&pending.reason));
+                    self.phase_log(&format!(
+                        "kick: back at main menu: {}",
+                        kick_menu_notice(&pending.reason)
+                    ));
+                }
             }
         }
 
@@ -3132,9 +3355,12 @@ mod imp {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
         }
 
-        /// Server template: headless main-place server, immediately.
-        /// Console lines go to stdout; stdin lines run as server Luau,
-        /// `quit`/`stop` shuts down (BindToClose runs).
+        /// Server template: headless listener, immediately; place
+        /// instances (main included) start on demand at the first
+        /// join/teleport and unload when empty. Console lines go
+        /// to stdout; stdin lines run as server Luau in the main
+        /// instance while one is running, `quit`/`stop` shuts
+        /// down (BindToClose runs).
         pub fn run_server(&mut self) -> i32 {
             let rt = self.rt.clone();
             let port = rt
@@ -3152,12 +3378,16 @@ mod imp {
                 }
             };
             let mut host = ();
-            let Some(main_game) = new_instance_game(&rt, rt.main_place_id, &mut host, false) else {
-                eprintln!("{}: main place {} is missing or failed to start", rt.game_name, rt.main_place_id);
+            if !place_exists(rt.main_place_id) {
+                eprintln!("{}: main place {} is missing", rt.game_name, rt.main_place_id);
                 return 1;
-            };
+            }
             println!("Starting {} server on port {} (UDP)", rt.game_name, listener.addr().port());
             println!("Place {} (GameId {}), teleport mode: MultiInstance", rt.main_place_id, rt.game_id);
+            println!(
+                "No place instance running yet: place {} starts on first join/teleport and unloads when empty",
+                rt.main_place_id
+            );
             println!(
                 "Players join from the client standalone: Connect, this machine's IP, port {}",
                 listener.addr().port()
@@ -3166,18 +3396,12 @@ mod imp {
             let _ = std::io::stdout().flush();
             let mut manager = HostManager {
                 listener,
-                instances: vec![Instance {
-                    id: 1,
-                    place_id: rt.main_place_id,
-                    game: Some(main_game),
-                    peers: Vec::new(),
-                    local: false,
-                    solo_local: false,
-                    keep_until: None,
-                }],
+                // Empty at startup: instances are created on
+                // demand by join routing / teleport, main included.
+                instances: Vec::new(),
                 limbo: Vec::new(),
-                next_id: 2,
-                rendered_id: 1,
+                next_id: 1,
+                rendered_id: 0,
                 has_local: false,
                 port,
                 pending_teleports: Vec::new(),
@@ -3236,16 +3460,24 @@ mod imp {
                             }
                         }
                     } else if !line.is_empty() && closing_since.is_none() {
-                        if let Some(inst) = manager
+                        // A console line does not fire up an empty
+                        // main instance: instances start on join/
+                        // teleport only.
+                        match manager
                             .instances
                             .iter_mut()
                             .find(|i| i.place_id == rt.main_place_id && !i.solo_local)
+                            .and_then(|inst| inst.game.as_mut())
                         {
-                            if let Some(game) = inst.game.as_mut() {
+                            Some(game) => {
                                 if let Some(err) = game.run_luau(rustudio_engine::runtime::Side::Server, &line) {
                                     println!("{err}");
                                 }
                             }
+                            None => println!(
+                                "No main instance running (place {} starts on first join/teleport); command not run",
+                                rt.main_place_id
+                            ),
                         }
                     }
                 }
@@ -3338,6 +3570,35 @@ mod imp {
                     }
                 }
             }
+        }
+
+        #[test]
+        fn kick_menu_notice_and_auto_leave_scope() {
+            assert_eq!(
+                kick_menu_notice("Come back later"),
+                "You have been kicked: Come back later"
+            );
+            assert_eq!(kick_menu_notice(""), "You have been kicked: ");
+            // Only a connected guest auto-leaves; host, offline,
+            // and a local solo copy keep the dialog.
+            assert!(guest_kick_auto_leave(Kind::Guest, true));
+            for kind in [Kind::None, Kind::Offline, Kind::Host, Kind::GuestLocal] {
+                assert!(!guest_kick_auto_leave(kind, true));
+            }
+            assert!(!guest_kick_auto_leave(Kind::Guest, false));
+        }
+
+        #[test]
+        fn empty_instances_unload_main_included() {
+            // Server main: carries its Game in the instance, so it
+            // is not rendered; empty means unload.
+            assert!(instance_should_unload(false, false, 0, false));
+            // Occupied, rendered (local player's own), local solo,
+            // and reconnect-grace instances stay.
+            assert!(!instance_should_unload(false, false, 1, false));
+            assert!(!instance_should_unload(true, false, 0, false));
+            assert!(!instance_should_unload(false, true, 0, false));
+            assert!(!instance_should_unload(false, false, 0, true));
         }
 
         #[test]
@@ -3614,6 +3875,70 @@ mod imp {
                         });
                         assert_eq!(notice.place_id, to);
                         assert!(notice.failed.is_none());
+                        // Teleport cleanup: no clone rig/player/slot
+                        // left in the source place (the Server main
+                        // instance used to keep all three), and an
+                        // emptied source instance unloads (main
+                        // included) instead of staying running.
+                        {
+                            let src = manager
+                                .instances
+                                .iter()
+                                .find(|i| i.place_id == from && !i.solo_local);
+                            match src {
+                                None => assert!(
+                                    !(has_local && from == 1),
+                                    "host's rendered main instance must stay (cycle {cycle})"
+                                ),
+                                Some(inst) => {
+                                    let doc = if inst.game.is_none() {
+                                        &rendered.doc
+                                    } else {
+                                        &inst.game.as_ref().expect("source game").doc
+                                    };
+                                    let players = doc
+                                        .find_child(doc.dom.root_ref(), "Players")
+                                        .map(|ps| {
+                                            doc.dom
+                                                .get_by_ref(ps)
+                                                .map(|inst| inst.children().to_vec())
+                                                .unwrap_or_default()
+                                                .into_iter()
+                                                .filter(|c| {
+                                                    doc.dom
+                                                        .get_by_ref(*c)
+                                                        .is_some_and(|i| i.name == "Guest")
+                                                })
+                                                .count()
+                                        })
+                                        .unwrap_or(0);
+                                    assert_eq!(
+                                        players, 0,
+                                        "guest player left behind in place {from} (has_local={has_local}, cycle {cycle})"
+                                    );
+                                    let rigs = doc
+                                        .workspace()
+                                        .map(|ws| {
+                                            doc.dom
+                                                .get_by_ref(ws)
+                                                .map(|inst| inst.children().to_vec())
+                                                .unwrap_or_default()
+                                                .into_iter()
+                                                .filter(|c| {
+                                                    doc.dom
+                                                        .get_by_ref(*c)
+                                                        .is_some_and(|i| i.name == "Guest")
+                                                })
+                                                .count()
+                                        })
+                                        .unwrap_or(0);
+                                    assert_eq!(
+                                        rigs, 0,
+                                        "clone rig left behind in place {from} (has_local={has_local}, cycle {cycle})"
+                                    );
+                                }
+                            }
+                        }
                         // Client teleport: disconnect, reconnect
                         // declaring the destination (fresh local
                         // link here; QUIC in the shipped path).
@@ -3629,6 +3954,69 @@ mod imp {
                             to,
                             from,
                         );
+                    }
+                }
+                // Server-side kick of the connected guest (single
+                // guest on a Server manager included): the guest
+                // is actually told the reason, then leaves; the
+                // host removes its slot/player/rig and an emptied
+                // main instance unloads.
+                {
+                    let code = "local ps=game:GetService('Players'):GetPlayers() \
+                                local g=nil for _,p in ipairs(ps) do if p.UserId==999 then g=p end end \
+                                assert(g,'guest player present') g:Kick('Come back later')";
+                    let idx = manager
+                        .instances
+                        .iter()
+                        .position(|i| i.place_id == 1 && !i.solo_local)
+                        .expect("main instance");
+                    let err = if manager.is_rendered(idx) {
+                        rendered.run_luau(rustudio_engine::runtime::Side::Server, code)
+                    } else {
+                        manager.instances[idx]
+                            .game
+                            .as_mut()
+                            .expect("main game")
+                            .run_luau(rustudio_engine::runtime::Side::Server, code)
+                    };
+                    assert_eq!(err, None, "kick script (has_local={has_local})");
+                    let mut kick = None;
+                    for _ in 0..600 {
+                        manager.tick(&rt, &mut rendered, &mut (), &ctx, 1.0 / 60.0, false, true);
+                        if let Some(net) = guest_net.as_mut() {
+                            let _ = net.tick(&mut guest_game, &mut (), &ctx, 1.0 / 60.0, false);
+                            if let Some(reason) = net.take_kick_notice() {
+                                kick = Some(reason);
+                                break;
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        kick.as_deref(),
+                        Some("Come back later"),
+                        "guest told the kick reason (has_local={has_local})"
+                    );
+                    // The guest leaves on receipt (the app's staged
+                    // disconnect); the host cleans up behind it.
+                    guest_net = None;
+                    if guest_game.is_playing() {
+                        guest_game.stop_play(&mut ());
+                    }
+                    for _ in 0..120 {
+                        manager.tick(&rt, &mut rendered, &mut (), &ctx, 1.0 / 60.0, false, true);
+                    }
+                    let main = manager
+                        .instances
+                        .iter()
+                        .find(|i| i.place_id == 1 && !i.solo_local);
+                    if has_local {
+                        // Host's rendered main stays, guest gone.
+                        let inst = main.expect("host main instance stays");
+                        assert!(inst.peers.is_empty(), "kicked guest peer removed");
+                    } else {
+                        // Empty Server main unloads; it recreates on
+                        // the next join/teleport.
+                        assert!(main.is_none(), "empty Server main instance unloaded");
                     }
                 }
                 manager.shutdown(&mut rendered, &mut ());

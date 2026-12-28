@@ -211,8 +211,17 @@ pub fn load() -> String {
         let mut current = CURRENT.write().unwrap_or_else(|e| e.into_inner());
         load_from(&mut current, &file, &override_file(), SystemTime::now())
     };
-    if refresh {
+    // A standalone never fetches: its CoreScripts run on the kept
+    // copy (or their own defaults), with no background refresh.
+    let offline = crate::assets::standalone_offline_dir().is_some()
+        || std::env::var_os("RUSTUDIO_NO_STUDIO_FETCH").is_some();
+    if refresh && !offline {
         spawn_background_refresh(file);
+    }
+    if offline && refresh {
+        return message
+            .replace("fetching in background", "offline")
+            .replace("refreshing in background", "offline");
     }
     message
 }

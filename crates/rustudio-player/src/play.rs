@@ -4033,8 +4033,20 @@ impl Game {
         // 1. Unload client plugins and stop departing client's audio.
         self.with_side(Side::Client, |rt, _, _| host.unload_plugins(rt));
         self.stop_active_client_sounds();
-        // 2. CharacterRemoving + destroy character on server.
-        if let Some(model) = char_model {
+        // 2. CharacterRemoving + destroy character on server. The
+        // rig the Player currently points at goes too when it is
+        // not the tracked character model (a script-assigned
+        // character): leaving it behind froze a clone rig in the
+        // place after a teleport disconnect.
+        let pointed_rig = if player.is_some() && self.doc.exists(player) {
+            match self.doc.prop(player, "Character") {
+                Some(Variant::Ref(m)) if m.is_some() && Some(m) != char_model => Some(m),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        for model in [char_model, pointed_rig].into_iter().flatten() {
             if self.doc.exists(model) {
                 self.fire_character_removing(model);
                 if player.is_some() && self.doc.exists(player) {

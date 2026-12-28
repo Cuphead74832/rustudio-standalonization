@@ -387,7 +387,7 @@ local function path(s,key,suffix)
 end
 local notify
 local function get(s,key,force,extra)
- local c=s.cache[key];if not force and not extra and c and now()-c.time<4 then return copy(c.value),c.info end
+ local c=s.cache[key];if not force and not extra and c and now()-c.time<4 then task.wait();return copy(c.value),c.info end
  local r=checked(net('GET',path(s,key)..(extra or'')),true);if not r then if not extra then s.cache[key]={time=now()};if notify then notify(s,key,nil)end end;return nil end
  local value=decode(r.body);local i=not s.ordered and info(r.headers)or nil;if not extra then s.cache[key]={value=copy(value),info=i,time=now(),usn=value==nil and''or(r.headers.usn or r.body)};if notify then notify(s,key,value)end end;return value,i
 end

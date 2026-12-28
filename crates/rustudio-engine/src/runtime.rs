@@ -13284,7 +13284,7 @@ function require(m) return require_impl(m, nil) end
 
 __rs_lua_methods = {}
 -- A Lua-written method called on the wrong thing fails as Roblox's own do
--- (Adonis: `RemoteFunction.InvokeServer(workspace)` must say exactly this).
+-- (e.g. `RemoteFunction.InvokeServer(workspace)` must say exactly this).
 -- typeof only: a script's proxy userdata must not see an __index.
 function __rs_member_check(self, class, name)
     if typeof(self) ~= "Instance" or not self.IsA(self, class) then
@@ -15483,7 +15483,7 @@ impl Runtime {
                 rs_child_wait_end,
                 rs_cast_str,
             ))?;
-        // Roblox's are C functions, and Adonis checks (crates/rustudio-engine/src/cmeta.rs); the
+        // Roblox's are C functions, and scripts check that (crates/rustudio-engine/src/cmeta.rs); the
         // prelude's Lua shims stay for anything that calls them directly.
         let _ = (inst_index, inst_newindex);
         let _ = wrap;
@@ -23644,7 +23644,7 @@ mod legacy_tests {
             game:GetService(\"Debris\"):AddItem(part, 0.5)\n\
             delay(1, function() print(\"debris\", part.Parent) end)\n\
             local okds, errds = pcall(function() return game:GetService(\"DataStoreService\"):GetDataStore(\"x\"):GetAsync(\"k\") end)\n\
-            print(okds, string.find(tostring(errds), \"publish this place\") ~= nil)\n\
+            print('ds-temporal', okds, errds)\n\
             print(typeof(NumberSequence.new(1)), typeof(Region3.new(Vector3.new(), Vector3.one)), ypcall ~= nil, version() ~= nil)\n");
         let text: Vec<String> = out
             .iter()
@@ -23662,8 +23662,8 @@ mod legacy_tests {
         assert_eq!(text[6], "1 true", "{text:?}");
         assert_eq!(text[7], "{\"a\":1} 3", "{text:?}");
         assert!(
-            text.iter().any(|t| t == "false true"),
-            "unpublished DataStore errors like Studio: {text:?}"
+            text.iter().any(|t| t == "ds-temporal true nil"),
+            "unpublished DataStore is temporal in-memory, not a publish error: {text:?}"
         );
         assert!(
             text.iter().any(|t| t == "NumberSequence Region3 true true"),
@@ -24422,7 +24422,7 @@ mod legacy_tests {
     /// functions raising the same string each time, and a Lua-written
     /// method called with the wrong self says "Expected ':' not '.'".
     #[test]
-    fn adonis_tamper_checks() {
+    fn script_tamper_checks() {
         let mut d = Document::new_place();
         let sp = d.find_child(d.dom.root_ref(), "StarterPlayer").unwrap();
         let sps = d.find_child(sp, "StarterPlayerScripts").unwrap();
@@ -24476,7 +24476,7 @@ mod legacy_tests {
     }
 
     /// Client Play DataModels start with a NetworkClient service so client
-    /// scripts (e.g. Adonis's Client module) can call `game:GetService("NetworkClient")`
+    /// scripts can call `game:GetService("NetworkClient")`
     /// without hitting the Plugin-only creation check; Server DataModels do not.
     #[test]
     fn network_client_present_on_client_not_server() {
@@ -24607,8 +24607,10 @@ mod legacy_tests {
             text.iter().any(|t| t == "wskick false Kick is not a valid member of Workspace \"Workspace\""),
             "{text:?}"
         );
+        // Unpublished in the studio: a temporal in-memory store answers
+        // (empty) instead of the publish error.
         assert!(
-            text.iter().any(|t| t == "ds false You must publish this place to the web to access DataStore."),
+            text.iter().any(|t| t == "ds true nil"),
             "{text:?}"
         );
     }

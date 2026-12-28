@@ -48,6 +48,29 @@ const GUEST_RECV_BUDGET: Duration = Duration::from_millis(4);
 /// (each chunk is up to `wire::JOIN_CHUNK_INSTANCES` instances). Extra
 /// chunks stay queued (one may sit in `Guest::pending_host_msg`).
 const GUEST_JOIN_CHUNKS_PER_FRAME: usize = 4;
+/// Standalone host kick enforcement: a kicked guest that is still
+/// present this long after the server-side kick has its connection
+/// closed by the host, with no further reason sent.
+pub(crate) const KICK_FORCE_CLOSE_AFTER: Duration = Duration::from_secs(5);
+/// How often the kick instruction is resent (datagram + reliable)
+/// while waiting for the guest to leave, so one lost or
+/// backlog-delayed frame cannot strand it in the place.
+const KICK_RESEND_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Whether a kicked player must be force-closed now: only a
+/// non-host player whose slot is still present once the grace
+/// period since the server-side kick has elapsed. The host player
+/// is never force-closed by its own server's kick.
+pub(crate) fn kick_force_close_due(
+    is_host: bool,
+    still_present: bool,
+    kicked_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    !is_host
+        && still_present
+        && kicked_at.is_some_and(|at| now.saturating_duration_since(at) >= KICK_FORCE_CLOSE_AFTER)
+}
 
 /// Standalone phase diagnostics are opt-in (export profile Debug
 /// logs, or `--debug-logs`): off means nothing is printed and no
@@ -426,6 +449,17 @@ pub(crate) struct Peer {
     last_sent_server_frame: Option<u64>,
     /// The guest has been told that its player was kicked.
     kick_sent: bool,
+    /// Standalone kick enforcement: the server-side kick reason and
+    /// when it was first seen for this peer. The guest is expected
+    /// to leave on receipt; if its slot is still present
+    /// [`KICK_FORCE_CLOSE_AFTER`] later the host closes the link
+    /// with no further reason. Peers are always guests (the local
+    /// host player has no peer), so the host is exempt by
+    /// construction; [`kick_force_close_due`] also takes the host
+    /// flag explicitly so the exemption is testable.
+    kick_reason: Option<String>,
+    kick_at: Option<Instant>,
+    kick_last_sent: Option<Instant>,
     /// The host's clock at the last publish, and its last step.
     host_time: f64,
     host_step: f32,
@@ -558,6 +592,9 @@ impl Peer {
             deferred_schemas: Vec::new(),
             last_sent_server_frame: None,
             kick_sent: false,
+            kick_reason: None,
+            kick_at: None,
+            kick_last_sent: None,
             host_time: 0.0,
             host_step: 0.0,
             standalone_identity: None,
@@ -700,6 +737,71 @@ impl Peer {
 
     pub(crate) fn teleport_memo_queued(&self) -> bool {
         self.teleport_memo_queued
+    }
+
+    /// Sends the kick instruction on its own frame, datagram lane
+    /// first (bypassing replication backlog on the ordered stream,
+    /// the same reason teleport instructions travel that way) plus
+    /// the reliable copy. This deliberately does not ride the
+    /// replication publish: publish early-returns while a join is
+    /// pending or the player's replica mapping is gone, and a
+    /// single-guest Server instance has no second client whose
+    /// publish could carry it — the kick simply never landed.
+    fn send_kick(&mut self, reason: &str) {
+        let mut update = Update::empty();
+        update.kicked = Some(reason.to_string());
+        self.link.send_update_datagram(&update);
+        match self.link.send_update(update) {
+            Ok(()) => self.kick_sent = true,
+            Err(e) => guest_phase_log(&format!(
+                "kick: instruction not yet queued for peer {} ({e}); will resend",
+                self.id
+            )),
+        }
+        self.kick_last_sent = Some(Instant::now());
+    }
+
+    /// Records a server-side kick of this guest (first sighting
+    /// only) and tells the guest at once. Starts the force-close
+    /// timer. Returns true when this call started enforcement.
+    pub(crate) fn note_kick(&mut self, reason: &str) -> bool {
+        if self.kick_at.is_some() {
+            return false;
+        }
+        self.kick_reason = Some(reason.to_string());
+        self.kick_at = Some(Instant::now());
+        guest_phase_log(&format!(
+            "kick: guest peer {} kicked (reason: {reason}); guest told, force-close in 5s if still present",
+            self.id
+        ));
+        self.send_kick(reason);
+        true
+    }
+
+    /// One enforcement step for a kicked peer whose slot is still
+    /// present: resends the instruction until the guest leaves, and
+    /// reports true once the grace period has elapsed and the host
+    /// must close the connection (no further reason). A peer is
+    /// never the host player, so `is_host` is false here.
+    pub(crate) fn poll_kick_enforcement(&mut self) -> bool {
+        let Some(reason) = self.kick_reason.clone() else {
+            return false;
+        };
+        let now = Instant::now();
+        if kick_force_close_due(false, true, self.kick_at, now) {
+            guest_phase_log(&format!(
+                "kick: force-closing peer {} after 5s (still present, not host)",
+                self.id
+            ));
+            return true;
+        }
+        if self
+            .kick_last_sent
+            .is_none_or(|at| now.saturating_duration_since(at) >= KICK_RESEND_INTERVAL)
+        {
+            self.send_kick(&reason);
+        }
+        false
     }
 
     /// Polls a limbo peer (LocalTeleport: guest is in a local place, the
@@ -1285,6 +1387,10 @@ pub(crate) struct Guest {
     /// A standalone teleport instruction from the host, for the app
     /// (loading screen / local load / failure notice).
     teleport_notice: Option<wire::StandaloneTeleport>,
+    /// A standalone kick instruction from the host, for the app
+    /// (leave + unload to the main menu with the reason). First
+    /// copy wins; the host resends until the guest leaves.
+    kick_notice: Option<String>,
     /// Last teleport instruction acted on, retained after the app
     /// drains the notice so resent duplicates (host resends until
     /// acked) are acked again, not acted on twice. Cleared when a
@@ -1354,6 +1460,7 @@ impl Guest {
             last_host_msgs_drained: 0,
             last_call_host_wake: None,
             teleport_notice: None,
+            kick_notice: None,
             last_teleport: None,
             join_chunks: 0,
             join_started: None,
@@ -1401,6 +1508,7 @@ impl Guest {
         self.last_call_host_wake = None;
         self.join_chunks = 0;
         self.join_started = None;
+        self.kick_notice = None;
         // pending_host_msg is kept: it can only hold a deferred
         // destination join chunk, never stale old-place traffic.
     }
@@ -1525,6 +1633,16 @@ impl Network {
     pub(crate) fn take_teleport_notice(&mut self) -> Option<wire::StandaloneTeleport> {
         match self {
             Network::Guest(guest) => guest.teleport_notice.take(),
+            Network::Host(..) => None,
+        }
+    }
+
+    /// Standalone guest: the host's kick instruction, if any. The
+    /// app checks this before any teleport notice: a kick wins
+    /// over a teleport for the same move (mutual exclusion).
+    pub(crate) fn take_kick_notice(&mut self) -> Option<String> {
+        match self {
+            Network::Guest(guest) => guest.kick_notice.take(),
             Network::Host(..) => None,
         }
     }
@@ -1667,6 +1785,41 @@ pub(crate) fn tick_host(
             };
             game.server_front();
             game.swap_client(slot);
+            // Standalone kick enforcement (Server and Client
+            // hosting alike; this runs for every hosted instance):
+            // a server-side kick of this guest starts the 5 s
+            // timer and tells the guest on its own frame, resent
+            // until it leaves. Still present after 5 s: close the
+            // connection with no further reason and remove the
+            // slot/player/rig. The local host player has no peer,
+            // so it can never be force-closed this way.
+            if rustudio_engine::standalone::is_standalone() {
+                if let Some(reason) = game
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.game.kicked.clone())
+                {
+                    peer.note_kick(&reason);
+                }
+                if peer.poll_kick_enforcement() {
+                    {
+                        let Game { doc, play, .. } = game;
+                        if let Some(s) = play.as_mut() {
+                            peer.bodies.release(s);
+                            if s.client_count <= 1 {
+                                s.physics.clear_remote_client_link(doc);
+                            }
+                        }
+                    }
+                    game.shown_front();
+                    game.info(format!(
+                        "Play peer {} force-closed after kick (still present after 5s)",
+                        peer.id
+                    ));
+                    game.remove_play_client(slot, host);
+                    return false;
+                }
+            }
             let result = if publish {
                 let schemas = input::schemas(game, &mut peer.sent_fields);
                 let ack = peer.targets.capture(game);
@@ -2862,7 +3015,30 @@ impl Guest {
         }
     }
 
+    /// Stores a standalone kick instruction for the app (first copy
+    /// wins; the host resends until the guest leaves). Do NOT tear
+    /// down here, for the same reason as the teleport notice
+    /// below: the app owns the staged leave/unload on later
+    /// frames, with the Leaving screen up.
+    fn note_kick_notice(&mut self, reason: String) {
+        if self.kick_notice.is_none() {
+            guest_phase_log(&format!("kick notice received (reason: {reason})"));
+            self.kick_notice = Some(reason);
+        }
+    }
+
     fn deliver(&mut self, game: &mut Game, host: &mut dyn GameHost, mut frame: Update) -> Result<(), String> {
+        // Standalone kick: checked before any teleport notice in
+        // the same frame — a kick wins over a teleport for the
+        // same move, and the app suppresses the teleport path.
+        // (Outside standalone the kick rides finish_deliver into
+        // the disconnect dialog, as before.)
+        if rustudio_engine::standalone::is_standalone() {
+            if let Some(reason) = frame.kicked.take() {
+                self.note_kick_notice(reason);
+                return Ok(());
+            }
+        }
         // Standalone teleport: the host sends this alone, then (for an
         // instance move) a fresh join snapshot on the same connection.
         // Drop the current session and reset to a fresh guest so the
@@ -2993,6 +3169,20 @@ impl Guest {
             // Fresh join landed: a later teleport to the same place
             // is a new instruction, not a resent duplicate.
             self.last_teleport = None;
+            // A kick that rode the join snapshot itself still
+            // counts; only a stale one from the previous place is
+            // dropped, and that was cleared on rejoin reset.
+            if frame.kicked.is_none() {
+                self.kick_notice = None;
+            }
+        }
+        // Standalone kick riding a join/welcome frame (the plain
+        // update path intercepts it in `deliver`): hand it to the
+        // app instead of the disconnect dialog.
+        if rustudio_engine::standalone::is_standalone() {
+            if let Some(reason) = frame.kicked.take() {
+                self.note_kick_notice(reason);
+            }
         }
         self.bodies.deliver_with_mirror(game.play.as_mut().unwrap(), &game.doc, frame.bodies);
         let player = game.play.as_ref().unwrap().player;
@@ -3564,7 +3754,7 @@ impl Guest {
             let msg = match self.next_host_msg() {
                 Ok(Some(msg)) => msg,
                 Ok(None) => break,
-                Err(_) if self.teleport_notice.is_some() => break,
+                Err(_) if self.teleport_notice.is_some() || self.kick_notice.is_some() => break,
                 Err(e) => return Err(e),
             };
             if self.is_join_chunk(&msg) {
@@ -3648,7 +3838,7 @@ impl Guest {
                 // above; reporting this as a disconnect error made
                 // the app return to the menu before draining the
                 // notice — no Teleporting screen, no reconnect.
-                Err(_) if self.teleport_notice.is_some() => break,
+                Err(_) if self.teleport_notice.is_some() || self.kick_notice.is_some() => break,
                 Err(e) => return Err(e),
             };
             if self.is_join_chunk(&msg) {
@@ -3666,6 +3856,12 @@ impl Guest {
         }
         self.last_recv_drain_ms = recv_start.elapsed().as_secs_f64() * 1000.0;
         self.last_host_msgs_drained = host_msgs_drained;
+        if self.kick_notice.is_some() {
+            // Kick notice stored: stop simulating/sending in the
+            // place at once. The app leaves and unloads to the
+            // main menu with the reason; no teleport path may run.
+            return Ok(false);
+        }
         if self.teleport_notice.is_some() {
             // Teleport notice stored: stop simulating/sending in the
             // old place at once. The app disconnects fully, unloads,
@@ -8123,6 +8319,63 @@ mod parallel_solo_parity_tests {
         assert!(update_is_empty(&update));
         update.kicked = Some("Come back later".into());
         assert!(!update_is_empty(&update));
+    }
+
+    #[test]
+    fn kick_force_close_timer_and_host_exemption() {
+        let t0 = Instant::now();
+        // Not kicked: never due.
+        assert!(!kick_force_close_due(false, true, None, t0 + Duration::from_secs(60)));
+        // Grace period: not due before 5 s, due at 5 s.
+        assert!(!kick_force_close_due(
+            false,
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(4_999)
+        ));
+        assert!(kick_force_close_due(
+            false,
+            true,
+            Some(t0),
+            t0 + Duration::from_secs(5)
+        ));
+        // Already left: nothing to force-close.
+        assert!(!kick_force_close_due(
+            false,
+            false,
+            Some(t0),
+            t0 + Duration::from_secs(60)
+        ));
+        // The host player is exempt however long it stays.
+        assert!(!kick_force_close_due(
+            true,
+            true,
+            Some(t0),
+            t0 + Duration::from_secs(60)
+        ));
+    }
+
+    #[test]
+    fn kick_instruction_is_sent_and_resent_until_guest_leaves() {
+        let (peer_link, guest_link) = local_pair();
+        let mut peer = Peer::new_local(7, peer_link);
+        assert!(peer.note_kick("Come back later"));
+        // First sighting only: a second note does not restart the
+        // timer or resend immediately.
+        assert!(!peer.note_kick("Come back later"));
+        let recv_kick = |guest_link: &GuestLink| match guest_link.recv() {
+            Ok(Some(HostMsg::Update(frame))) => frame.kicked.clone(),
+            _ => None,
+        };
+        assert_eq!(recv_kick(&guest_link).as_deref(), Some("Come back later"));
+        // Within the grace period enforcement resends on the
+        // interval, and only reports force-close once it elapses.
+        assert!(!peer.poll_kick_enforcement());
+        peer.kick_last_sent = Some(Instant::now() - KICK_RESEND_INTERVAL);
+        assert!(!peer.poll_kick_enforcement());
+        assert_eq!(recv_kick(&guest_link).as_deref(), Some("Come back later"));
+        peer.kick_at = Some(Instant::now() - KICK_FORCE_CLOSE_AFTER);
+        assert!(peer.poll_kick_enforcement());
     }
 
     #[test]

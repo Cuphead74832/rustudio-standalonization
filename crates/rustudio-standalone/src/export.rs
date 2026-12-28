@@ -172,6 +172,41 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
+/// The data model patch inside a contents folder: the real
+/// CoreScripts/CoreGui a client standalone installs at Play, the
+/// same file studio Play reads from its install. It rides with the
+/// contents (single-file payload or folder `contents/` alike); an
+/// export whose contents lack it falls back to the built-in UI, so
+/// the exporter warns instead of shipping that silently.
+const CORE_PATCH_REL: &str = "ExtraContent/models/DataModelPatch/DataModelPatch.rbxm";
+
+fn contents_has_core_patch(contents: &BTreeMap<String, Vec<u8>>) -> bool {
+    contents
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case(CORE_PATCH_REL))
+}
+
+/// Moves `gameasseting/<name>` contents entries into `assets`
+/// (existing assets win clashes) and returns the remaining contents.
+/// Single-file payloads only: a folder export writes contents first
+/// and `contents/gameasseting/` after, which already lands every
+/// asset at the path the runtime reads.
+fn merge_contents_gameasseting(
+    assets: &mut BTreeMap<String, Vec<u8>>,
+    contents: BTreeMap<String, Vec<u8>>,
+) -> Vec<(String, Vec<u8>)> {
+    let mut remaining = Vec::new();
+    for (name, bytes) in contents {
+        match name.strip_prefix("gameasseting/") {
+            Some(asset_name) if !asset_name.is_empty() => {
+                assets.entry(asset_name.to_string()).or_insert(bytes);
+            }
+            _ => remaining.push((name, bytes)),
+        }
+    }
+    remaining
+}
+
 /// Runs one export and reports what landed where. See [`ExportRequest`]
 /// for the inputs; the layout written is:
 ///
@@ -291,19 +326,17 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
         places.push((entry.clone(), bytes));
     }
 
-    let main_place_id = [profile.main_place_id, project_main]
+    // Main scene always comes from the offline project (Project Tree
+    // starred place). Any main_place_id stored in an old profile is
+    // ignored; the manifest value is set from the project below.
+    let main_place_id = [project_main]
         .into_iter()
         .find(|id| *id != 0 && places.iter().any(|(entry, _)| entry.place_id == *id))
         .unwrap_or_else(|| {
             let first = places[0].0.place_id;
-            if profile.main_place_id != 0 || project_main != 0 {
+            if project_main != 0 {
                 warnings.push(format!(
-                    "main place {} is not among the exported places; using {first}",
-                    if profile.main_place_id != 0 {
-                        profile.main_place_id
-                    } else {
-                        project_main
-                    }
+                    "main place {project_main} is not among the exported places; using {first}"
                 ));
             }
             first
@@ -357,8 +390,15 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
         }
     }
 
+    if profile.template != TemplateKind::Server && !contents_has_core_patch(&contents) {
+        warnings.push(format!(
+            "contents folder has no {CORE_PATCH_REL}; the standalone will fall back \
+             to the built-in UI instead of the real CoreScripts/CoreGui"
+        ));
+    }
+
     let places_packed = places.len();
-    let assets_packed = assets.len();
+    let mut assets_packed = assets.len();
     let mut manifest_profile = profile.clone();
     manifest_profile.main_place_id = main_place_id;
     let manifest = StandaloneManifest::new(
@@ -376,10 +416,15 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
     let payload_places = places.clone();
 
     let (payload_assets, payload_contents) = if profile.single_file {
-        (
-            assets.into_iter().collect::<Vec<_>>(),
-            contents.into_iter().collect::<Vec<_>>(),
-        )
+        // A contents folder taken from a folder export carries its
+        // game assets under `gameasseting/`; in the payload those
+        // must ride as assets, or the runtime serves them as studio
+        // contents files and id lookups never reach them. Project
+        // assets win name clashes, mirroring the folder export
+        // writing `contents/gameasseting/` after the contents.
+        let payload_contents = merge_contents_gameasseting(&mut assets, contents);
+        assets_packed = assets.len();
+        (assets.into_iter().collect::<Vec<_>>(), payload_contents)
     } else {
         let contents_root = req.output_dir.join("contents");
         for (name, bytes) in &contents {
@@ -697,6 +742,45 @@ mod subsystem_tests {
         expected[0x80 + 24 + 68] = 3;
         assert_eq!(bytes, expected);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_file_contents_gameasseting_becomes_assets() {
+        // Contents taken from a folder export: its gameasseting/
+        // entries must pack as payload assets (id-addressable at
+        // runtime), with project assets winning clashes, and plain
+        // contents entries stay contents.
+        let mut assets = BTreeMap::from([("999".to_string(), b"project".to_vec())]);
+        let contents = BTreeMap::from([
+            ("gameasseting/999".to_string(), b"stale".to_vec()),
+            ("gameasseting/4242".to_string(), b"bundled".to_vec()),
+            ("textures/a.txt".to_string(), b"tex".to_vec()),
+        ]);
+        let remaining = merge_contents_gameasseting(&mut assets, contents);
+        assert_eq!(assets["999"], b"project".to_vec());
+        assert_eq!(assets["4242"], b"bundled".to_vec());
+        assert_eq!(
+            remaining,
+            vec![("textures/a.txt".to_string(), b"tex".to_vec())]
+        );
+    }
+
+    #[test]
+    fn core_patch_detection_matches_contents_layout() {
+        let with = BTreeMap::from([
+            ("content/textures/a.txt".to_string(), Vec::new()),
+            (CORE_PATCH_REL.to_string(), vec![1, 2, 3]),
+        ]);
+        assert!(contents_has_core_patch(&with));
+        // Case-insensitive, like the runtime's bundle lookup.
+        let lower = BTreeMap::from([(
+            "extracontent/models/datamodelpatch/datamodelpatch.rbxm".to_string(),
+            Vec::new(),
+        )]);
+        assert!(contents_has_core_patch(&lower));
+        let without = BTreeMap::from([("content/textures/a.txt".to_string(), Vec::new())]);
+        assert!(!contents_has_core_patch(&without));
+        assert!(!contents_has_core_patch(&BTreeMap::new()));
     }
 
     #[test]

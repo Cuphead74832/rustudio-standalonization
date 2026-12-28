@@ -313,9 +313,8 @@ function M.GetService(self, name)
     return nil
 end
 M.FindService = M.GetService
--- settings() wants the Plugin capability, which game scripts lack (Adonis
--- kicks a client whose pcall(settings) succeeds, "Tampering with Client
--- [read rt0001]"). src/security.rs replaces this with a C function that
+-- settings() wants the Plugin capability, which game scripts lack (some
+-- scripts kick a client whose pcall(settings) succeeds). src/security.rs replaces this with a C function that
 -- checks the calling thread's identity; this one only hands it the value.
 function settings() return make_settings() end
 function UserSettings() return make_user_settings() end

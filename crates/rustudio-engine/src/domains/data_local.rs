@@ -1,6 +1,11 @@
-//! Local offline DataStores with lazy JSON disk persistence and full
-//! v2 API parity (AllScopes, version history, listing, ordered min/max).
-pub const SOURCE: &str = r###"local local_mode, create, set_props, io_load, io_save, encode, decode = ...
+//! Local DataStores with full v2 API parity (AllScopes, version history,
+//! listing, ordered min/max). Persistence is whatever `io_load`/`io_save`
+//! the host passes: a lazy JSON savefile on disk (offline project /
+//! standalone), a process-global in-memory text for an unpublished place
+//! in the studio (temporal: survives Play restarts, deleted when the
+//! studio process closes, never written to disk), or nothing at all
+//! (one runtime only).
+pub const SOURCE: &str = r###"local local_mode, create, set_props, io_load, io_save, encode, decode, temporal = ...
 local M = __rs_lua_methods
 ---------------------------------------------------------- DataStoreService
 -- Explicit local/offline mode; never used as a successful live cloud backend.
@@ -8,6 +13,18 @@ local stores = {}
 local warned_store = false
 local db = nil
 local db_loaded = false
+local db_disk_text = nil -- exact savefile text db was loaded from / last wrote
+local db_dirty = false -- in-memory db holds writes the savefile refused
+
+-- Every *Async method yields once before it operates, like the real
+-- service (and the local MemoryStore/Messaging implementations): callers
+-- that queue a request and wait for its completion signal must never see
+-- the request already finished before they start waiting, or they treat
+-- a successful read as a failure and retry it. Validation errors still
+-- throw before the yield. `task` is absent only in bare unit-test VMs.
+local function yield_once()
+    if task and task.wait then task.wait() end
+end
 
 local function copy(v, depth)
     if type(v) ~= "table" or (depth or 0) > 32 then return v end
@@ -16,31 +33,71 @@ local function copy(v, depth)
     return t
 end
 
+local function parse_db(raw)
+    if type(raw) ~= "string" or #raw == 0 or not decode then return nil end
+    local ok, parsed = pcall(decode, raw)
+    if not ok or type(parsed) ~= "table" then return nil end
+    parsed.version_n = tonumber(parsed.version_n) or 0
+    parsed.standard = type(parsed.standard) == "table" and parsed.standard or {}
+    parsed.ordered = type(parsed.ordered) == "table" and parsed.ordered or {}
+    return parsed
+end
+
 local function ensure_db()
     if db_loaded then return db end
     db_loaded = true
-    if io_load and decode then
+    if io_load then
         local raw = io_load()
-        if type(raw) == "string" and #raw > 0 then
-            local ok, parsed = pcall(decode, raw)
-            if ok and type(parsed) == "table" then
-                parsed.version_n = tonumber(parsed.version_n) or 0
-                parsed.standard = type(parsed.standard) == "table" and parsed.standard or {}
-                parsed.ordered = type(parsed.ordered) == "table" and parsed.ordered or {}
-                db = parsed
-                return db
-            end
+        local parsed = parse_db(raw)
+        if parsed then
+            db = parsed
+            db_disk_text = raw
+            return db
         end
+        -- A missing savefile is just an empty database; a corrupt one is
+        -- left on disk untouched here (the host backs it up before the
+        -- first write replaces it). Reading never creates the file.
+        if type(raw) == "string" and #raw > 0 then db_disk_text = raw end
     end
     db = { version_n = 0, standard = {}, ordered = {} }
     return db
+end
+
+-- Pick up writes from another runtime/process sharing the savefile
+-- (multi-instance places, a server beside a host): if the file changed
+-- since this runtime loaded or last wrote it, reload before operating.
+-- Skipped while dirty: a read-only savefile must not discard the writes
+-- this runtime is holding in memory.
+local function refresh_db()
+    ensure_db()
+    if not io_load or db_dirty then return end
+    local raw = io_load()
+    if raw == db_disk_text then return end
+    if raw == nil then
+        if db_disk_text ~= nil then
+            db = { version_n = 0, standard = {}, ordered = {} }
+            db_disk_text = nil
+        end
+        return
+    end
+    local parsed = parse_db(raw)
+    if parsed then
+        db = parsed
+        db_disk_text = raw
+    end
 end
 
 local function persist()
     if not io_save or not encode or not db then return end
     local ok, text = pcall(encode, db)
     if ok and type(text) == "string" then
-        pcall(io_save, text)
+        local saved_ok, saved = pcall(io_save, text)
+        if saved_ok and saved ~= false then
+            db_disk_text = text
+            db_dirty = false
+        else
+            db_dirty = true
+        end
     end
 end
 
@@ -228,10 +285,16 @@ end
 
 function DataStore:GetAsync(key)
     if self.ordered then
+        if key == nil then error("Argument 1 missing or nil", 0) end
+        local k = tostring(key)
+        yield_once()
+        refresh_db()
         local os_tbl = ord_store(self, false)
-        return os_tbl and copy(os_tbl[tostring(key)]) or nil
+        return os_tbl and copy(os_tbl[k]) or nil
     end
     local fk = make_full_key(self, key)
+    yield_once()
+    refresh_db()
     local rec = current_record(self, fk)
     if not rec then return nil end
     return copy(rec.value), key_info(rec)
@@ -240,14 +303,21 @@ end
 function DataStore:SetAsync(key, value, ids, options)
     validate_value(value, self.ordered, 1)
     if self.ordered then
+        if key == nil then error("Argument 1 missing or nil", 0) end
+        local k = tostring(key)
+        yield_once()
+        refresh_db()
         local os_tbl = ord_store(self, true)
-        os_tbl[tostring(key)] = value
+        os_tbl[k] = value
         persist()
         notify(self, key, value)
         return nil
     end
     local fk = make_full_key(self, key)
-    local rec = write_std(self, fk, value, ids, options_metadata(options))
+    local metadata = options_metadata(options)
+    yield_once()
+    refresh_db()
+    local rec = write_std(self, fk, value, ids, metadata)
     notify(self, key, value)
     return rec.version
 end
@@ -257,7 +327,17 @@ function DataStore:OnUpdate(key, callback)
     key = tostring(key)
     if not self.events[key] then self.events[key] = Instance.new("BindableEvent") end
     local connection = self.events[key].Event:Connect(function(v) callback(copy(v)) end)
-    local cur = self:GetAsync(key)
+    -- OnUpdate itself does not yield; read the current value directly
+    -- (GetAsync would) for the initial callback.
+    refresh_db()
+    local cur
+    if self.ordered then
+        local os_tbl = ord_store(self, false)
+        cur = os_tbl and os_tbl[key] or nil
+    else
+        local rec = current_record(self, make_full_key(self, key))
+        cur = rec and rec.value or nil
+    end
     if cur ~= nil then
         local value = copy(cur)
         task.defer(function()
@@ -274,10 +354,14 @@ function DataStore:BatchGetAsync(keys)
     if type(keys) ~= "table" then error("Unable to cast value to Array", 0) end
     if #keys == 0 then error("OrderedDataStore BatchGetAsync keys array cannot be empty.", 0) end
     if #keys > 100 then error("OrderedDataStore BatchGetAsync exceeded the 100 key limit.", 0) end
+    for _, key in ipairs(keys) do
+        if type(key) ~= "string" then error("513: Attribute keys format is invalid", 0) end
+    end
+    yield_once()
+    refresh_db()
     local os_tbl = ord_store(self, false) or {}
     local out = {}
     for _, key in ipairs(keys) do
-        if type(key) ~= "string" then error("513: Attribute keys format is invalid", 0) end
         if os_tbl[key] ~= nil then out[key] = { value = copy(os_tbl[key]) } end
     end
     return out
@@ -286,32 +370,54 @@ end
 function DataStore:UpdateAsync(key, fn)
     if type(fn) ~= "function" then error("Unable to cast value to Function", 0) end
     if self.ordered then
+        if key == nil then error("Argument 1 missing or nil", 0) end
         local k = tostring(key)
-        local os_tbl = ord_store(self, false)
-        local current = os_tbl and copy(os_tbl[k]) or nil
-        local new = fn(current)
-        if new ~= nil then
+        yield_once()
+        -- Re-run the transform if the value moved while it ran (it may
+        -- itself yield), like the real service's conditional update.
+        for _ = 1, 10 do
+            refresh_db()
+            local os_tbl = ord_store(self, false)
+            local current = os_tbl and copy(os_tbl[k]) or nil
+            local new = fn(current)
+            if new == nil then return nil end
             validate_value(new, true, 6)
-            ord_store(self, true)[k] = new
-            persist()
-            notify(self, key, new)
+            refresh_db()
+            local now_tbl = ord_store(self, false)
+            local now_value = now_tbl and now_tbl[k] or nil
+            if now_value == current then
+                ord_store(self, true)[k] = new
+                persist()
+                notify(self, key, new)
+                return new
+            end
         end
-        return new
+        error("UpdateAsync transform conflicted too many times", 0)
     end
     local fk = make_full_key(self, key)
-    local rec = current_record(self, fk)
-    local current = rec and copy(rec.value) or nil
-    local old_info = rec and key_info(rec) or nil
-    local new, ids, metadata = fn(current, old_info)
-    if new == nil then return nil end
-    validate_value(new, false, 6)
-    if rec then
-        if ids == nil then ids = rec.ids end
-        if metadata == nil then metadata = rec.metadata end
+    yield_once()
+    for _ = 1, 10 do
+        refresh_db()
+        local rec = current_record(self, fk)
+        local seen_version = rec and rec.version or nil
+        local current = rec and copy(rec.value) or nil
+        local old_info = rec and key_info(rec) or nil
+        local new, ids, metadata = fn(current, old_info)
+        if new == nil then return nil end
+        validate_value(new, false, 6)
+        refresh_db()
+        local now_rec = current_record(self, fk)
+        if (now_rec and now_rec.version or nil) == seen_version then
+            if now_rec then
+                if ids == nil then ids = now_rec.ids end
+                if metadata == nil then metadata = now_rec.metadata end
+            end
+            local updated = write_std(self, fk, new, ids, metadata)
+            notify(self, key, new)
+            return copy(new), key_info(updated)
+        end
     end
-    local updated = write_std(self, fk, new, ids, metadata)
-    notify(self, key, new)
-    return copy(new), key_info(updated)
+    error("UpdateAsync transform conflicted too many times", 0)
 end
 
 function DataStore:IncrementAsync(key, delta, ids, options)
@@ -320,7 +426,10 @@ function DataStore:IncrementAsync(key, delta, ids, options)
         error("Unable to cast value to int64", 0)
     end
     if self.ordered then
+        if key == nil then error("Argument 1 missing or nil", 0) end
         local k = tostring(key)
+        yield_once()
+        refresh_db()
         local os_tbl = ord_store(self, true)
         local cur = os_tbl[k]
         if cur ~= nil and type(cur) ~= "number" then
@@ -333,13 +442,15 @@ function DataStore:IncrementAsync(key, delta, ids, options)
         return v
     end
     local fk = make_full_key(self, key)
+    local meta = options_metadata(options)
+    yield_once()
+    refresh_db()
     local rec = current_record(self, fk)
     local cur = rec and rec.value or nil
     if cur ~= nil and type(cur) ~= "number" then
         error("104: Cannot increment non-numeric value", 0)
     end
     local v = (cur or 0) + delta
-    local meta = options_metadata(options)
     if rec then
         if ids == nil then ids = rec.ids end
         if meta == nil then meta = rec.metadata end
@@ -351,7 +462,10 @@ end
 
 function DataStore:RemoveAsync(key)
     if self.ordered then
+        if key == nil then error("Argument 1 missing or nil", 0) end
         local k = tostring(key)
+        yield_once()
+        refresh_db()
         local os_tbl = ord_store(self, false)
         local old = os_tbl and os_tbl[k] or nil
         if os_tbl and old ~= nil then
@@ -362,6 +476,8 @@ function DataStore:RemoveAsync(key)
         return old
     end
     local fk = make_full_key(self, key)
+    yield_once()
+    refresh_db()
     local rec, entry = current_record(self, fk)
     if not rec or not entry then
         notify(self, key, nil)
@@ -391,6 +507,8 @@ function DataStore:GetVersionAsync(key, version)
     if self.ordered then error("GetVersionAsync is not supported on OrderedDataStore", 0) end
     if version == nil then error("Argument 2 missing or nil", 0) end
     local fk = make_full_key(self, key)
+    yield_once()
+    refresh_db()
     local _, entry = current_record(self, fk)
     if not entry then return nil, nil end
     local want = tostring(version)
@@ -407,6 +525,8 @@ function DataStore:GetVersionAtTimeAsync(key, timestamp)
     if self.ordered then error("GetVersionAtTimeAsync is not supported on OrderedDataStore", 0) end
     if type(timestamp) ~= "number" then error("Unable to cast value to int64", 0) end
     local fk = make_full_key(self, key)
+    yield_once()
+    refresh_db()
     local _, entry = current_record(self, fk)
     if not entry then return nil, nil end
     local best = nil
@@ -424,6 +544,8 @@ function DataStore:RemoveVersionAsync(key, version)
     if self.ordered then error("RemoveVersionAsync is not supported on OrderedDataStore", 0) end
     if version == nil then error("Argument 2 missing or nil", 0) end
     local fk = make_full_key(self, key)
+    yield_once()
+    refresh_db()
     local _, entry = current_record(self, fk)
     if not entry then return end
     local want = tostring(version)
@@ -462,6 +584,8 @@ function DataStore:ListKeysAsync(prefix, n, cursor, excludeDeleted)
     local limit = page_size(n, 0, 100)
     if limit == 0 then limit = 50 end
     cursor = cursor or ""
+    yield_once()
+    refresh_db()
     local s = std_store(self, false)
     local matched = {}
     if s then
@@ -495,6 +619,8 @@ function DataStore:ListVersionsAsync(key, sortDirection, minDate, maxDate, n)
     if limit == 0 then limit = 50 end
     local desc = sortDirection ~= nil and sortDirection.Name == "Descending"
     local fk = make_full_key(self, key)
+    yield_once()
+    refresh_db()
     local _, entry = current_record(self, fk)
     local matched = {}
     if entry then
@@ -534,7 +660,10 @@ function DataStore:ListVersionsAsync(key, sortDirection, minDate, maxDate, n)
 end
 
 function DataStore:GetSortedAsync(ascending, page_size_arg, min_value, max_value)
+    if not self.ordered then error("GetSortedAsync is not supported on DataStore", 0) end
     local size = page_size(page_size_arg, 50, 100)
+    yield_once()
+    refresh_db()
     local os_tbl = ord_store(self, false) or {}
     local rows = {}
     for k, v in pairs(os_tbl) do
@@ -620,7 +749,9 @@ local function get_store(self, name, scope, ordered, options, is_global)
     check_server()
     if not warned_store then
         warned_store = true
-        if io_save then
+        if temporal then
+            warn("DataStores in rustudio are kept in memory for this studio session only and deleted when rustudio closes; nothing is written to disk")
+        elseif io_save then
             warn("DataStores in rustudio are persisted locally for offline testing")
         else
             warn("DataStores in rustudio keep data in memory for this play session only")
@@ -652,7 +783,10 @@ local function get_store(self, name, scope, ordered, options, is_global)
     return state
 end
 
--- Like Studio: an unpublished place (PlaceId 0) can't use DataStores.
+-- Non-local mode is the cloud path: an unpublished place (PlaceId 0)
+-- can't use it. The studio never installs this chunk that way for an
+-- unpublished place, though: domains::data routes those to local mode
+-- backed by the temporal in-memory store instead of erroring.
 local function published()
     if local_mode then return end
     if (tonumber(game.PlaceId) or 0) == 0 then
@@ -671,6 +805,8 @@ function M.ListDataStoresAsync(self, prefix, n, cursor)
     local limit = page_size(n, 0, 100)
     if limit == 0 then limit = 50 end
     cursor = cursor or ""
+    yield_once()
+    refresh_db()
     local d = ensure_db()
     local matched = {}
     for skey, s in pairs(d.standard) do

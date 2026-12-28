@@ -101,7 +101,6 @@ pub struct ProfileDraft {
     pub game_name: String,
     pub creator: String,
     pub game_id: String,
-    pub main_place_id: String,
     pub default_user_id: String,
     pub default_username: String,
     pub default_display_name: String,
@@ -129,6 +128,11 @@ pub struct ProfileDraft {
     pub allow_config_identity: bool,
     /// "Debug logs" checkbox; off unless the profile opts in.
     pub debug_logs: bool,
+    /// "Re-crawl on export" checkbox; off by default (serde default
+    /// on the struct, so old profiles load with it off). Off: export
+    /// packs the assets already crawled into the project. On: export
+    /// re-crawls first, as it always used to.
+    pub recrawl_on_export: bool,
     /// "MultiInstance" (default) | "HostTeleportsAll" | "LocalTeleport"
     pub teleport_mode: String,
     pub template_path: String,
@@ -143,7 +147,6 @@ impl Default for ProfileDraft {
             game_name: String::new(),
             creator: String::new(),
             game_id: String::new(),
-            main_place_id: String::new(),
             default_user_id: String::new(),
             default_username: String::new(),
             default_display_name: String::new(),
@@ -158,6 +161,7 @@ impl Default for ProfileDraft {
             obfuscate: true,
             allow_config_identity: true,
             debug_logs: false,
+            recrawl_on_export: false,
             teleport_mode: "MultiInstance".into(),
             template_path: String::new(),
             output_dir: String::new(),
@@ -231,7 +235,9 @@ impl ProfileDraft {
             game_name: self.game_name.clone(),
             creator: self.creator.clone(),
             game_id: Self::id(&self.game_id),
-            main_place_id: Self::id(&self.main_place_id),
+            // Main scene always comes from the offline project
+            // (Project Tree starred place); no profile override.
+            main_place_id: 0,
             default_user_id: self.default_user_id.trim().parse().unwrap_or(0),
             default_username: self.default_username.clone(),
             default_display_name: self.default_display_name.clone(),
@@ -254,6 +260,7 @@ impl ProfileDraft {
             obfuscate: true,
             allow_config_identity: self.allow_config_identity,
             debug_logs: self.debug_logs,
+            recrawl_on_export: self.recrawl_on_export,
             teleport_mode: match self.teleport_mode.as_str() {
                 "HostTeleportsAll" => TeleportMode::HostTeleportsAll,
                 "LocalTeleport" => TeleportMode::LocalTeleport,
@@ -388,6 +395,12 @@ pub struct StandaloneUi {
     /// Project root the in-memory profiles belong to.
     profiles_project: Option<PathBuf>,
     export_rx: Option<Receiver<Result<String, String>>>,
+    /// True only while an export's re-crawl phase is actually
+    /// running (profile opted in and there are ids to crawl); the
+    /// export thread clears it before packing. Drives the busy
+    /// label: crawling text only then, "Exporting your game!"
+    /// otherwise.
+    export_crawling: Arc<AtomicBool>,
     crawl_rx: Option<Receiver<String>>,
     notice: Option<String>,
     // Offline project of the open place, if any
@@ -425,6 +438,7 @@ impl Default for StandaloneUi {
             disclaimer_loaded: false,
             profiles_project: None,
             export_rx: None,
+            export_crawling: Arc::new(AtomicBool::new(false)),
             crawl_rx: None,
             notice: None,
             offline: None,
@@ -681,9 +695,39 @@ fn export_profiles_size(screen_w: f32, screen_h: f32) -> [f32; 2] {
 fn export_profiles_fields_height(window_h: f32, footer_extra_h: f32, notice_h: f32) -> f32 {
     // The 16 field rows are ~385px; never reserve more than that,
     // and keep at least a few rows visible on short screens (the
-    // rest scrolls, scrollbar always visible).
-    (window_h - 268.0 - footer_extra_h - notice_h).clamp(56.0, 385.0)
+    // rest scrolls, scrollbar always visible). The reserve covers
+    // the pinned Options block with its five checkboxes and the
+    // fixed-height scrolling preservation note below them.
+    (window_h - 362.0 - footer_extra_h - notice_h).clamp(56.0, 385.0)
 }
+
+/// Height of the scrolling preservation note pinned under Options.
+/// Fixed (never derived from the text length or the window), so the
+/// long note wraps and scrolls inside it instead of growing the
+/// window; Options and the footer stay visible at every size.
+const EXPORT_PROFILES_NOTE_H: f32 = 84.0;
+
+/// The preservation note under Options, in three parts so the middle
+/// part can be bold. Concatenated they are the exact note text;
+/// spelling is intentional, do not "fix" it.
+const EXPORT_NOTE_BEFORE: &str = "Places are always embedded, scripts always \
+    bytecode-compiled, and the payload always encrypted / obfuscated. The idea \
+    is that you preserve your games privately and share it with close friends \
+    or burn it in physical media without the use of the roblox cloud service ";
+const EXPORT_NOTE_BOLD: &str =
+    "while keeping your code safe and sound as the rbxl file is obfuscated as stated";
+const EXPORT_NOTE_AFTER: &str = ", but UNDER NO CIRCUMTANCES put it in public \
+    places to download, or attempt to monetize from it. Exports are meant for \
+    game preservation and will copy the contents folder for 100% offline \
+    fuctionality, the contents folder by default is the one studio downloaded \
+    on first boot from Roblox CDN, due to this you cannot share your game \
+    publicly as this is roblox material. (And if you think you can just fork \
+    this and make a version where content always get downloaded on standalone \
+    startup, please dont. Its still a Roblox place under the hood, you can only \
+    publicly distribute or monetize your game in the official platform, please \
+    discontinue the use of this software if this are your intentions, THE \
+    CREATOR OF RUSTUDIO AND THE OWNER OF THE STANDALONIZATION FORK ARE NOT \
+    RESPONSIBLE FOR MISUSE OF THE SOFTWARE. YOU HAVE BEEN WARNED.)";
 
 /// Unique name for a duplicated export profile: `"<name> copy"`, then
 /// `"<name> copy 2"`, `"<name> copy 3"`, … — the first candidate not
@@ -737,6 +781,7 @@ pub fn show_export_profiles_window(
     offline: Option<&ExportProfilesOffline>,
     notice: Option<&str>,
     busy: bool,
+    crawling: bool,
 ) -> ExportProfilesOutcome {
     let mut open = true;
     let mut do_export = false;
@@ -783,19 +828,18 @@ pub fn show_export_profiles_window(
             // wrapped lines shrink the fields instead of the footer.
             let footer_extra_h = ((offline_lines - 1.0) * 15.0).min(30.0);
             let right_w = ((window_size[0] - 16.0) - 188.0).max(300.0);
-            // The Options note wraps in a narrow window; its extra
-            // lines shrink the fields too (~111 chars at ~5.7px).
-            let options_lines = (111.0 / (right_w / 5.7)).ceil().max(1.0);
-            let options_extra_h = (options_lines - 1.0) * 15.0;
+            // The Options note is a fixed-height scrolling area, so
+            // its height does not depend on the window width.
             let fields_h = export_profiles_fields_height(
                 window_size[1],
-                footer_extra_h + options_extra_h,
+                footer_extra_h,
                 notice_h,
             );
-            // Right column: fields + Options block. The divider and
-            // the profile list are budgeted against this height so
-            // neither column can stretch the window.
-            let body_h = fields_h + 140.0 + options_extra_h;
+            // Right column: fields + Options block (five checkboxes
+            // + the scrolling note). The divider and the profile
+            // list are budgeted against this height so neither
+            // column can stretch the window.
+            let body_h = fields_h + 212.0;
             // Narrower label column on small screens so the fields
             // keep a usable width instead of overflowing sideways.
             let label_w = if right_w < 460.0 { 112.0 } else { 155.0 };
@@ -928,10 +972,43 @@ pub fn show_export_profiles_window(
                                         }
                                         row(ui, "Profile name", None, &mut p.name, field_w, label_w, &mut changed);
                                         row(ui, "Game name", None, &mut p.game_name, field_w, label_w, &mut changed);
-                                        row(ui, "Bundle / package id", Some("Mac/Android; blank = auto"), &mut p.bundle_id, field_w, label_w, &mut changed);
+                                        // Bundle/package id only applies to
+                                        // Mac/Android; grey it out elsewhere
+                                        // (value preserved across switches).
+                                        {
+                                            let bundle_enabled = matches!(
+                                                p.platform.as_str(),
+                                                "Mac" | "Android"
+                                            );
+                                            let label = if bundle_enabled {
+                                                egui::Label::new("Bundle / package id")
+                                            } else {
+                                                egui::Label::new(
+                                                    egui::RichText::new("Bundle / package id")
+                                                        .color(ui.visuals().weak_text_color()),
+                                                )
+                                            }
+                                            .wrap();
+                                            let label_resp =
+                                                ui.add_sized([label_w, 20.0], label);
+                                            let _ = label_resp.on_hover_text(
+                                                "Mac/Android; blank = auto",
+                                            );
+                                            let edit = ui.add_enabled(
+                                                bundle_enabled,
+                                                egui::TextEdit::singleline(
+                                                    &mut p.bundle_id,
+                                                )
+                                                .desired_width(field_w),
+                                            );
+                                            changed |= edit.changed();
+                                            let _ = edit.on_hover_text(
+                                                "Mac/Android; blank = auto",
+                                            );
+                                            ui.end_row();
+                                        }
                                         row(ui, "Creator", None, &mut p.creator, field_w, label_w, &mut changed);
                                         row(ui, "GameId", None, &mut p.game_id, field_w, label_w, &mut changed);
-                                        row(ui, "Main place id", None, &mut p.main_place_id, field_w, label_w, &mut changed);
                                         row(ui, "Default UserId", None, &mut p.default_user_id, field_w, label_w, &mut changed);
                                         row(ui, "Default username", None, &mut p.default_username, field_w, label_w, &mut changed);
                                         row(ui, "Default display name", None, &mut p.default_display_name, field_w, label_w, &mut changed);
@@ -1059,13 +1136,68 @@ pub fn show_export_profiles_window(
                         )
                         .changed();
                     changed |= ui.checkbox(&mut p.debug_logs, "Debug logs").changed();
-                    ui.add(
-                        egui::Label::new(
-                            "Places are always embedded, scripts always bytecode-compiled, \
-                             and the payload always encrypted / obfuscated.",
+                    changed |= ui
+                        .checkbox(&mut p.recrawl_on_export, "Re-crawl on export")
+                        .on_hover_text(
+                            "Off: export packs the assets already crawled into the \
+                             project. On: re-crawl referenced assets first.",
                         )
-                        .wrap(),
-                    );
+                        .changed();
+                    // Long preservation note: wraps inside a
+                    // fixed-height scrolling area so it can never
+                    // grow the window or push Options/footer out.
+                    egui::ScrollArea::vertical()
+                        .id_salt("export_profile_preservation_note")
+                        .max_height(EXPORT_PROFILES_NOTE_H)
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                        )
+                        .show(ui, |ui| {
+                            let size = ui
+                                .style()
+                                .text_styles
+                                .get(&egui::TextStyle::Body)
+                                .map(|font| font.size)
+                                .unwrap_or(14.0);
+                            let color = ui.visuals().text_color();
+                            // The studio registers a real bold face;
+                            // where it is absent (headless harness)
+                            // fall back to egui's strong color
+                            // instead of naming an unbound family,
+                            // which epaint panics on.
+                            let has_bold = ui.ctx().fonts(|f| {
+                                f.definitions().families.contains_key(
+                                    &egui::FontFamily::Name("bold".into()),
+                                )
+                            });
+                            let bold_font = if has_bold {
+                                egui::FontId::new(
+                                    size,
+                                    egui::FontFamily::Name("bold".into()),
+                                )
+                            } else {
+                                egui::FontId::proportional(size)
+                            };
+                            let mut job = egui::text::LayoutJob::default();
+                            job.wrap.max_width = (right_w - 18.0).max(120.0);
+                            for (text, font, color) in [
+                                (EXPORT_NOTE_BEFORE, egui::FontId::proportional(size), color),
+                                (EXPORT_NOTE_BOLD, bold_font, ui.visuals().strong_text_color()),
+                                (EXPORT_NOTE_AFTER, egui::FontId::proportional(size), color),
+                            ] {
+                                job.append(
+                                    text,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: font,
+                                        color,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            ui.add(egui::Label::new(job).wrap());
+                        });
                     if changed {
                         changed_any = true;
                     }
@@ -1108,7 +1240,14 @@ pub fn show_export_profiles_window(
                 }
                 if busy {
                     ui.spinner();
-                    ui.label("Crawling assets, then exporting…");
+                    // Crawling text only while a re-crawl is
+                    // actually running; otherwise it is just the
+                    // export itself.
+                    if crawling {
+                        ui.label("Crawling assets, then exporting…");
+                    } else {
+                        ui.label("Exporting your game!");
+                    }
                 }
             });
         });
@@ -1255,16 +1394,6 @@ impl Editor {
             }
             if p.game_id.is_empty() && o.universe_id != 0 {
                 p.game_id = o.universe_id.to_string();
-            }
-            if p.main_place_id.is_empty() && o.place_id != 0 {
-                p.main_place_id = o.place_id.to_string();
-            }
-        }
-        if p.main_place_id.is_empty() {
-            if let Some(proj) = &self.standalone.offline {
-                if proj.main_place_id != 0 {
-                    p.main_place_id = proj.main_place_id.to_string();
-                }
             }
         }
         self.standalone.persist();
@@ -1809,21 +1938,40 @@ impl Editor {
                 }
             }
         }
+        if self.standalone.export_rx.is_some() {
+            // Keep the notice in step with the actual phase: the
+            // crawling text shows only while the re-crawl runs.
+            let want = if self.standalone.export_crawling.load(Ordering::SeqCst) {
+                "Crawling assets, then exporting…"
+            } else {
+                "Exporting your game!"
+            };
+            if matches!(
+                self.standalone.notice.as_deref(),
+                Some("Crawling assets, then exporting…") | Some("Exporting your game!")
+            ) && self.standalone.notice.as_deref() != Some(want)
+            {
+                self.standalone.notice = Some(want.into());
+            }
+        }
         if let Some(rx) = &self.standalone.export_rx {
             match rx.try_recv() {
                 Ok(Ok(msg)) => {
                     self.standalone.export_rx = None;
+                    self.standalone.export_crawling.store(false, Ordering::SeqCst);
                     self.standalone.adopt_assets_and_profiles_fingerprint();
                     self.standalone.notice = Some(msg.clone());
                     self.system(msg);
                 }
                 Ok(Err(e)) => {
                     self.standalone.export_rx = None;
+                    self.standalone.export_crawling.store(false, Ordering::SeqCst);
                     self.standalone.notice = Some(format!("Export failed: {e}"));
                     self.error(format!("Export failed: {e}"));
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.standalone.export_rx = None;
+                    self.standalone.export_crawling.store(false, Ordering::SeqCst);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -1973,6 +2121,7 @@ impl Editor {
             offline.as_ref(),
             self.standalone.notice.as_deref(),
             self.standalone.export_rx.is_some(),
+            self.standalone.export_crawling.load(Ordering::SeqCst),
         );
         if outcome.changed {
             self.standalone.persist();
@@ -2101,7 +2250,7 @@ impl Editor {
                         .and_then(|s| s.to_str())
                         .and_then(|s| s.parse::<u64>().ok())
                 })
-                .unwrap_or_else(|| ProfileDraft::id(&draft.main_place_id).max(1));
+                .unwrap_or(1);
             (id, path)
         });
         let request = ExportRequest {
@@ -2129,17 +2278,35 @@ impl Editor {
             // generation may run keytool); None otherwise.
             android_signing: None,
         };
-        // Crawl referenced assets before packing, so the export packs
-        // anything only held in memory/cache (StarterCharacter
-        // included) — but ids already in the project's assets/ are
-        // skipped, not re-requested (unlike project creation and the
-        // manual Re-crawl, which force every id).
-        let crawl_ids = self.standalone_project_asset_ids();
-        self.game.assets.trim_memory();
-        self.game.textures.evict_all_loose();
+        // "Re-crawl on export" (off by default) gates the export
+        // crawl. On: crawl referenced assets before packing, so the
+        // export packs anything only held in memory/cache
+        // (StarterCharacter included) — but ids already in the
+        // project's assets/ are skipped, not re-requested (unlike
+        // project creation and the manual Re-crawl, which force
+        // every id). Off: skip the crawl entirely and pack the
+        // assets already crawled into the project (extra_asset_dirs
+        // above); memory/textures are left alone too.
+        let crawl_ids = if draft.recrawl_on_export {
+            self.standalone_project_asset_ids()
+        } else {
+            Vec::new()
+        };
+        let crawling = draft.recrawl_on_export && !crawl_ids.is_empty();
+        if crawling {
+            self.game.assets.trim_memory();
+            self.game.textures.evict_all_loose();
+        }
         let (tx, rx) = channel();
         self.standalone.export_rx = Some(rx);
-        self.standalone.notice = Some("Crawling assets, then exporting…".into());
+        // Raised by the export thread only around the crawl
+        // itself, so the crawling text never shows while signing
+        // or packing.
+        self.standalone
+            .export_crawling
+            .store(false, Ordering::SeqCst);
+        self.standalone.notice = Some("Exporting your game!".into());
+        let export_crawling = self.standalone.export_crawling.clone();
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new()
             .name("standalone-export".into())
@@ -2156,13 +2323,22 @@ impl Editor {
                     match signing {
                         Ok(signing) => request.android_signing = Some(signing),
                         Err(e) => {
+                            export_crawling.store(false, Ordering::SeqCst);
                             let _ = tx.send(Err(e));
                             ctx.request_repaint();
                             return;
                         }
                     }
                 }
-                let crawl = rustudio_core::assets::export_crawl_assets(&crawl_ids);
+                let crawl = crawling.then(|| {
+                    export_crawling.store(true, Ordering::SeqCst);
+                    ctx.request_repaint();
+                    rustudio_core::assets::export_crawl_assets(&crawl_ids)
+                });
+                // Crawl phase over (or never ran): the busy label
+                // switches to "Exporting your game!" for packing.
+                export_crawling.store(false, Ordering::SeqCst);
+                ctx.request_repaint();
                 let result = export_standalone(&request).map(|report| {
                     let mut msg = format!(
                         "Export finished: {} ({} place(s), {} asset(s){})",
@@ -2171,15 +2347,17 @@ impl Editor {
                         report.assets_packed,
                         if report.single_file { ", single file" } else { "" }
                     );
-                    msg.push_str(&format!(
-                        "\nAsset crawl: {} requested, {} cached, {} already in project (skipped), {} failed",
-                        crawl.requested,
-                        crawl.cached,
-                        crawl.skipped,
-                        crawl.failed.len()
-                    ));
-                    for (id, e) in crawl.failed.iter().take(5) {
-                        msg.push_str(&format!("\n  asset {id}: {e}"));
+                    if let Some(crawl) = &crawl {
+                        msg.push_str(&format!(
+                            "\nAsset crawl: {} requested, {} cached, {} already in project (skipped), {} failed",
+                            crawl.requested,
+                            crawl.cached,
+                            crawl.skipped,
+                            crawl.failed.len()
+                        ));
+                        for (id, e) in crawl.failed.iter().take(5) {
+                            msg.push_str(&format!("\n  asset {id}: {e}"));
+                        }
                     }
                     for w in &report.warnings {
                         msg.push_str(&format!("\nWarning: {w}"));
@@ -2191,6 +2369,9 @@ impl Editor {
             });
         if let Err(e) = spawned {
             self.standalone.export_rx = None;
+            self.standalone
+                .export_crawling
+                .store(false, Ordering::SeqCst);
             self.error(format!("Export: could not start thread ({e})"));
         }
     }
@@ -2644,14 +2825,22 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{export_profiles_fields_height, export_profiles_size, unique_duplicate_profile_name, ProfileDraft};
+    use super::{
+        export_profiles_fields_height, export_profiles_size, unique_duplicate_profile_name,
+        ProfileDraft, EXPORT_NOTE_AFTER, EXPORT_NOTE_BEFORE, EXPORT_NOTE_BOLD,
+    };
     use rustudio_standalone::{TargetPlatform, TemplateKind};
 
     #[test]
     fn profile_draft_platform_rules_and_migration() {
         // Old export-profiles.json (Windows/Linux era, no bundle_id).
-        let mut draft: ProfileDraft =
-            serde_json::from_str(r#"{"platform":"Linux","template":"Server"}"#).unwrap();
+        // A stored main_place_id override is ignored on load; the
+        // main scene comes from the offline project.
+        let mut draft: ProfileDraft = serde_json::from_str(
+            r#"{"platform":"Linux","template":"Server","main_place_id":"22"}"#,
+        )
+        .unwrap();
+        assert_eq!(draft.to_export_profile().main_place_id, 0);
         assert_eq!(draft.bundle_id, "");
         assert!(!draft.enforce_mandatory_protection());
         let profile = draft.to_export_profile();
@@ -2737,6 +2926,35 @@ mod tests {
         );
     }
     #[test]
+    fn recrawl_on_export_defaults_off_and_persists() {
+        // New profiles and old export-profiles.json without the
+        // field both load with re-crawl off.
+        assert!(!ProfileDraft::default().recrawl_on_export);
+        let draft: ProfileDraft =
+            serde_json::from_str(r#"{"platform":"Windows"}"#).unwrap();
+        assert!(!draft.recrawl_on_export);
+        assert!(!draft.to_export_profile().recrawl_on_export);
+        // Opting in round-trips through the persisted JSON and into
+        // the export profile.
+        let draft: ProfileDraft =
+            serde_json::from_str(r#"{"recrawl_on_export":true}"#).unwrap();
+        assert!(draft.recrawl_on_export);
+        assert!(draft.to_export_profile().recrawl_on_export);
+        let text = serde_json::to_string(&draft).unwrap();
+        let back: ProfileDraft = serde_json::from_str(&text).unwrap();
+        assert!(back.recrawl_on_export);
+    }
+
+    #[test]
+    fn export_preservation_note_is_exact() {
+        // Spelling/punctuation intentional; do not "fix".
+        assert_eq!(
+            format!("{EXPORT_NOTE_BEFORE}{EXPORT_NOTE_BOLD}{EXPORT_NOTE_AFTER}"),
+            "Places are always embedded, scripts always bytecode-compiled, and the payload always encrypted / obfuscated. The idea is that you preserve your games privately and share it with close friends or burn it in physical media without the use of the roblox cloud service while keeping your code safe and sound as the rbxl file is obfuscated as stated, but UNDER NO CIRCUMTANCES put it in public places to download, or attempt to monetize from it. Exports are meant for game preservation and will copy the contents folder for 100% offline fuctionality, the contents folder by default is the one studio downloaded on first boot from Roblox CDN, due to this you cannot share your game publicly as this is roblox material. (And if you think you can just fork this and make a version where content always get downloaded on standalone startup, please dont. Its still a Roblox place under the hood, you can only publicly distribute or monetize your game in the official platform, please discontinue the use of this software if this are your intentions, THE CREATOR OF RUSTUDIO AND THE OWNER OF THE STANDALONIZATION FORK ARE NOT RESPONSIBLE FOR MISUSE OF THE SOFTWARE. YOU HAVE BEEN WARNED.)"
+        );
+    }
+
+    #[test]
     fn export_profiles_window_fits_screen_without_blank_sea() {
         for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0), (800.0, 600.0), (640.0, 480.0)] {
             let size = export_profiles_size(w, h);
@@ -2748,16 +2966,16 @@ mod tests {
             // the content minimum cannot grow the window offscreen.
             assert!(size[1] <= 646.0, "height {size:?} for {w}x{h}");
             let fields = export_profiles_fields_height(size[1], 0.0, 0.0);
-            assert!(fields + 268.0 <= size[1] + 0.5, "{w}x{h} fields {fields}");
+            assert!(fields + 362.0 <= size[1] + 0.5, "{w}x{h} fields {fields}");
             assert!(fields >= 56.0, "{w}x{h} fields {fields}");
         }
         // Default screen: fields + Options + footer fit un-scrolled.
         assert_eq!(export_profiles_size(1920.0, 1080.0), [840.0, 646.0]);
-        assert_eq!(export_profiles_fields_height(646.0, 0.0, 0.0), 378.0);
+        assert_eq!(export_profiles_fields_height(646.0, 0.0, 0.0), 284.0);
         // Short screen: fields shrink and scroll, footer stays.
         assert_eq!(export_profiles_size(800.0, 600.0), [760.0, 560.0]);
-        assert_eq!(export_profiles_fields_height(560.0, 15.0, 0.0), 277.0);
+        assert_eq!(export_profiles_fields_height(560.0, 15.0, 0.0), 183.0);
         // A notice shrinks the fields, never the pinned sections.
-        assert_eq!(export_profiles_fields_height(560.0, 15.0, 52.0), 225.0);
+        assert_eq!(export_profiles_fields_height(560.0, 15.0, 52.0), 131.0);
     }
 }

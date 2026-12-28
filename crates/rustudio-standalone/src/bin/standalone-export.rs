@@ -2,7 +2,7 @@
 //! Usage: standalone-export --place <id>=<path.rbxl> [--place ...]
 //!   --template <player-binary> --out <dir> [--project <offline-project-dir>]
 //!   [--contents <dir>] [--game-name <name>] [--creator <name>]
-//!   [--game-id <n>] [--main-place-id <n>] [--platform windows|linux]
+//!   [--game-id <n>] [--platform windows|linux]
 //!   [--kind client|server] [--single-file] [--no-multiplayer] [--icon <png>]
 //!   [--platform windows|linux|mac|android] [--bundle-id <id>]
 //!
@@ -51,8 +51,14 @@ fn main() {
             "--game-name" => profile.game_name = next(&args, &mut i),
             "--creator" => profile.creator = next(&args, &mut i),
             "--game-id" => profile.game_id = next(&args, &mut i).parse().unwrap_or(0),
+            // Removed override: main scene comes from the offline
+            // project. Accepted for old scripts, ignored.
             "--main-place-id" => {
-                profile.main_place_id = next(&args, &mut i).parse().unwrap_or(0)
+                let _ = next(&args, &mut i);
+                eprintln!(
+                    "warning: --main-place-id is ignored; the main scene \
+                     comes from the offline project"
+                );
             }
             "--platform" => {
                 let value = next(&args, &mut i);
@@ -95,9 +101,6 @@ fn main() {
     }
     if profile.game_name.is_empty() {
         profile.game_name = "Standalone Game".into();
-    }
-    if profile.main_place_id == 0 {
-        profile.main_place_id = places.first().map(|(id, _)| *id).unwrap_or(1);
     }
     // Extra places beyond the first ride along through a temp project dir
     // scan when --project is given; otherwise pack the first as current
