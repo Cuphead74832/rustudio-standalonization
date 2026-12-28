@@ -825,16 +825,16 @@ mod imp {
         /// in memory; a host crash/freeze in the destination load
         /// that followed lost it, and the guest saw a bare
         /// disconnect with no Teleporting screen. (peer, queued at)
-        closing: Vec<(Peer, Instant)>,
+        closing: Vec<(Peer, Instant, Instant)>,
     }
 
-    /// How long a teleported guest's link stays open after its
-    /// instruction was accepted by the reliable queue: long enough
-    /// for the writer task to flush and the guest to read it and
-    /// disconnect itself, short enough that a guest that never
-    /// reacts is still dropped promptly.
-    const TELEPORT_FLUSH_GRACE: Duration = Duration::from_millis(1500);
-    /// Hard cap for a closing link whose instruction never queues.
+    /// How often an unacknowledged teleport instruction is resent
+    /// on the datagram lane while its link is held open.
+    const TELEPORT_RESEND_INTERVAL: Duration = Duration::from_millis(500);
+    /// Hard cap for a closing link whose guest never acknowledges
+    /// the teleport instruction. Delivery is acknowledged, not
+    /// timed: a fixed grace lost the instruction behind replication
+    /// backlog when the connection closed.
     const TELEPORT_FLUSH_DEADLINE: Duration = Duration::from_secs(10);
 
     fn live_ids(rt: &Runtime, place_id: u64) -> Option<(u64, u64)> {
@@ -1206,16 +1206,20 @@ mod imp {
             // Teleported guests: retry/flush their instruction, then
             // drop the link once the grace period has passed (the
             // guest normally disconnects itself long before).
-            self.closing.retain_mut(|(peer, queued_at)| {
+            self.closing.retain_mut(|(peer, queued_at, last_resend)| {
                 let queued = peer.flush_teleport_memo() && peer.teleport_memo_queued();
+                let acked = peer.poll_teleport_ack();
                 let elapsed = queued_at.elapsed();
-                let keep = elapsed < TELEPORT_FLUSH_DEADLINE
-                    && !(queued && elapsed >= TELEPORT_FLUSH_GRACE);
+                if !acked && last_resend.elapsed() >= TELEPORT_RESEND_INTERVAL {
+                    peer.resend_teleport_memo();
+                    *last_resend = Instant::now();
+                }
+                let keep = !acked && elapsed < TELEPORT_FLUSH_DEADLINE;
                 if !keep {
                     teleport_log(
                         rt,
                         &format!(
-                            "teleport link for peer {} closed after {} ms (instruction queued: {queued})",
+                            "teleport link for peer {} closed after {} ms (instruction queued: {queued}, acknowledged: {acked})",
                             peer.id(),
                             elapsed.as_millis()
                         ),
@@ -1550,7 +1554,7 @@ mod imp {
                 // the memo has had time to flush and be read (the
                 // guest disconnects itself on receipt).
                 let _ = (dest_id, identity, queued);
-                self.closing.push((peer, Instant::now()));
+                self.closing.push((peer, Instant::now(), Instant::now()));
             }
         }
 

@@ -286,6 +286,18 @@ impl PeerLink {
         }
     }
 
+    /// Best-effort datagram copy of a small update, bypassing the
+    /// ordered reliable stream and its replication backlog. Local
+    /// links deliver instantly already, so no copy is needed there
+    /// (it would only duplicate the message).
+    fn send_update_datagram(&self, update: &Update) {
+        if let Self::Quic(link) = self {
+            if let Ok(frame) = encode(update) {
+                let _ = link.send(frame, true);
+            }
+        }
+    }
+
     fn send_frame(&self, frame: Vec<u8>) -> Result<(), String> {
         match self {
             Self::Quic(link) => link.send(frame, false),
@@ -436,6 +448,9 @@ pub(crate) struct Peer {
     /// once (the host manager keeps the link open a grace period
     /// after this so the writer task can flush it to the guest).
     teleport_memo_queued: bool,
+    /// The guest acknowledged the teleport instruction; only then
+    /// may the host close its link.
+    teleport_acked: bool,
 }
 
 /// A standalone guest's hello, normalized across wire versions.
@@ -550,6 +565,7 @@ impl Peer {
             standalone_join_target: None,
             teleport_memo: None,
             teleport_memo_queued: false,
+            teleport_acked: false,
         }
     }
 
@@ -591,11 +607,58 @@ impl Peer {
         self.link
     }
 
-    /// Sends a standalone teleport instruction to this guest.
+    /// Sends a standalone teleport instruction to this guest. The
+    /// instruction also travels as an unreliable datagram: the
+    /// reliable copy queues behind all replication backlog on the
+    /// ordered stream, and a timed link close discarded it before
+    /// the guest ever read it. The datagram bypasses that backlog;
+    /// the guest deduplicates and acknowledges receipt, and the
+    /// host resends until the acknowledgement arrives.
     pub(crate) fn send_teleport(&self, teleport: wire::StandaloneTeleport) -> Result<(), String> {
         let mut update = Update::empty();
         update.teleport = Some(teleport);
+        self.link.send_update_datagram(&update);
         self.link.send_update(update)
+    }
+
+    /// Resends the retained teleport instruction on the datagram
+    /// lane only (the reliable copy is already in the stream).
+    pub(crate) fn resend_teleport_memo(&self) {
+        if let Some(memo) = &self.teleport_memo {
+            let mut update = Update::empty();
+            update.teleport = Some(memo.clone());
+            if self.link.is_local() {
+                let _ = self.link.send_update(update);
+            } else {
+                self.link.send_update_datagram(&update);
+            }
+        }
+    }
+
+    /// Drains inbound packets from a closing guest looking for its
+    /// teleport acknowledgement. Other packets are stale traffic
+    /// from the place it is leaving. True once acknowledged.
+    pub(crate) fn poll_teleport_ack(&mut self) -> bool {
+        if self.teleport_acked {
+            return true;
+        }
+        for _ in 0..64 {
+            match self.link.recv(true) {
+                Ok(Some((ToHost::StandaloneTeleportAck { place_id }, _))) => {
+                    if self
+                        .teleport_memo
+                        .as_ref()
+                        .is_some_and(|m| m.place_id == place_id)
+                    {
+                        self.teleport_acked = true;
+                        return true;
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        false
     }
 
     /// Queues a teleport instruction, keeping it for retry when the
@@ -605,18 +668,23 @@ impl Peer {
     pub(crate) fn queue_teleport(&mut self, teleport: wire::StandaloneTeleport) -> bool {
         self.teleport_memo = Some(teleport);
         self.teleport_memo_queued = false;
+        self.teleport_acked = false;
         self.flush_teleport_memo()
     }
 
     /// Retries a pending teleport instruction. True when nothing is
-    /// left pending (accepted by the link, or never queued).
+    /// left pending (accepted by the link, or never queued). The
+    /// memo itself is retained until the guest acknowledges it, so
+    /// it can be resent on the datagram lane meanwhile.
     pub(crate) fn flush_teleport_memo(&mut self) -> bool {
+        if self.teleport_memo_queued {
+            return true;
+        }
         let Some(memo) = self.teleport_memo.clone() else {
             return true;
         };
         match self.send_teleport(memo) {
             Ok(()) => {
-                self.teleport_memo = None;
                 self.teleport_memo_queued = true;
                 true
             }
@@ -631,7 +699,7 @@ impl Peer {
     }
 
     pub(crate) fn teleport_memo_queued(&self) -> bool {
-        self.teleport_memo_queued && self.teleport_memo.is_none()
+        self.teleport_memo_queued
     }
 
     /// Polls a limbo peer (LocalTeleport: guest is in a local place, the
@@ -1217,6 +1285,11 @@ pub(crate) struct Guest {
     /// A standalone teleport instruction from the host, for the app
     /// (loading screen / local load / failure notice).
     teleport_notice: Option<wire::StandaloneTeleport>,
+    /// Last teleport instruction acted on, retained after the app
+    /// drains the notice so resent duplicates (host resends until
+    /// acked) are acked again, not acted on twice. Cleared when a
+    /// fresh join welcome lands.
+    last_teleport: Option<(u64, Option<String>)>,
     /// Join-snapshot chunks received for the current join (diagnostics).
     join_chunks: usize,
     /// When the current join's first snapshot chunk arrived.
@@ -1281,6 +1354,7 @@ impl Guest {
             last_host_msgs_drained: 0,
             last_call_host_wake: None,
             teleport_notice: None,
+            last_teleport: None,
             join_chunks: 0,
             join_started: None,
             pending_host_msg: None,
@@ -2176,6 +2250,10 @@ impl Peer {
                 ToHost::StandaloneTeleport { place_id, data_json, reserved } => {
                     self.standalone_teleport = Some((place_id, data_json, reserved));
                 }
+                ToHost::StandaloneTeleportAck { .. } => {
+                    // Consumed by the host manager's closing-peer
+                    // poll; an ack reaching a live peer is stale.
+                }
                 ToHost::Collected(ids) => s.map.release_parked(&ids),
                 ToHost::TouchInterest(ids) => {
                     // A guest can request overlap tests for visible objects.
@@ -2791,7 +2869,29 @@ impl Guest {
         // destination joins exactly like a normal join. For load_local
         // the app starts the local place; for failed the app notifies.
         if let Some(tp) = frame.teleport.take() {
-            // The standalone app logs the notice when it drains it.
+            // Acknowledge receipt first: the host keeps this link
+            // open and resends the instruction (reliable stream +
+            // datagram lane) until the ack arrives. The ack itself
+            // rides the datagram lane; if it is lost, the resent
+            // instruction is deduplicated below and acked again.
+            let _ = self.link.send(
+                ToHost::StandaloneTeleportAck { place_id: tp.place_id },
+                true,
+            );
+            if self
+                .last_teleport
+                .as_ref()
+                .is_some_and(|(place, failed)| *place == tp.place_id && *failed == tp.failed)
+            {
+                return Ok(());
+            }
+            self.last_teleport = Some((tp.place_id, tp.failed.clone()));
+            guest_phase_log(&format!(
+                "teleport notice received (place {}, load_local={}, failed={})",
+                tp.place_id,
+                tp.load_local,
+                tp.failed.is_some()
+            ));
             if tp.failed.is_none() && !tp.load_local {
                 rustudio_engine::play_teleport::set_arrival(Some(
                     rustudio_engine::play_teleport::Arrival {
@@ -2899,6 +2999,11 @@ impl Guest {
         joining: bool,
         mut delta: wire::Delta,
     ) -> Result<(), String> {
+        if joining {
+            // Fresh join landed: a later teleport to the same place
+            // is a new instruction, not a resent duplicate.
+            self.last_teleport = None;
+        }
         self.bodies.deliver_with_mirror(game.play.as_mut().unwrap(), &game.doc, frame.bodies);
         let player = game.play.as_ref().unwrap().player;
         let game_realtime_interp = game.fixed_dt.is_none()
@@ -9585,6 +9690,44 @@ mod parallel_solo_parity_tests {
         let notice = pair.guest.teleport_notice.take().expect("teleport notice delivered");
         assert_eq!(notice.place_id, 222);
         assert!(pair.guest_game.play.is_none(), "old session unloaded on teleport");
+    }
+
+    /// The host holds a teleported guest's link open until the
+    /// guest acknowledges the instruction; a timed grace lost it
+    /// behind replication backlog on real QUIC. The guest acks on
+    /// receipt, and a resent duplicate is acked again without
+    /// re-delivering the notice.
+    #[test]
+    fn guest_teleport_acknowledgement_reaches_closing_peer() {
+        let mut pair = LocalSoloPair::without_idle();
+        pair.wait_character();
+        let mut peer = pair.peers.pop().expect("peer");
+        assert!(peer.queue_teleport(wire::StandaloneTeleport {
+            place_id: 222,
+            source_place_id: 111,
+            data_json: None,
+            reserved: false,
+            load_local: false,
+            failed: None,
+        }));
+        assert!(!peer.poll_teleport_ack(), "no ack before guest reads it");
+        let kb = PlayKeyboard::unfocused();
+        pair.guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, 1.0 / 60.0, true)
+            .expect("guest teleport tick");
+        assert!(pair.guest.teleport_notice.is_some(), "notice delivered");
+        assert!(peer.poll_teleport_ack(), "guest ack reaches closing peer");
+        // Resend (host had not seen the ack yet): duplicate notice
+        // is not re-delivered, but is acked again.
+        peer.resend_teleport_memo();
+        pair.guest.teleport_notice = None;
+        let _ = pair
+            .guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, 1.0 / 60.0, true);
+        assert!(
+            pair.guest.teleport_notice.is_none(),
+            "duplicate instruction deduplicated"
+        );
     }
 
     /// A teleport instruction the link refuses (guest already gone)

@@ -287,6 +287,15 @@ pub(super) enum ToHost {
         data_json: Option<String>,
         reserved: bool,
     },
+    /// Guest acknowledgement that a standalone teleport instruction
+    /// was received and acted on. The host keeps the guest's link
+    /// open (resending the instruction) until this arrives: a timed
+    /// grace alone lost the instruction behind replication backlog
+    /// when the connection closed. Appended last: variant order is
+    /// the wire contract.
+    StandaloneTeleportAck {
+        place_id: u64,
+    },
 }
 
 /// A standalone teleport instruction from host to guest. The guest drops
@@ -1235,6 +1244,29 @@ mod tests {
 
     fn scene() -> Document {
         Document::from_play_dom(WeakDom::new(InstanceBuilder::new("DataModel")), "play".into())
+    }
+
+    #[test]
+    fn teleport_instruction_and_ack_round_trip() {
+        let mut update = Update::empty();
+        update.teleport = Some(StandaloneTeleport {
+            place_id: 22,
+            source_place_id: 1,
+            data_json: None,
+            reserved: false,
+            load_local: false,
+            failed: None,
+        });
+        let decoded: Update = decode(&encode(&update).unwrap()).unwrap();
+        let tp = decoded.teleport.expect("teleport survives encode/decode");
+        assert_eq!(tp.place_id, 22);
+        assert_eq!(tp.source_place_id, 1);
+        let ack = ToHost::StandaloneTeleportAck { place_id: 22 };
+        let decoded: ToHost = decode(&encode(&ack).unwrap()).unwrap();
+        assert!(matches!(
+            decoded,
+            ToHost::StandaloneTeleportAck { place_id: 22 }
+        ));
     }
 
     fn copy(doc: &mut Document, publisher: &mut Publisher) -> Document {

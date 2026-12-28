@@ -298,11 +298,22 @@ impl Link {
     ) -> Result<Self, String> {
         let client_config = build_client_config(expected_pin)?;
 
-        let bind_addr = match addr {
-            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        // Reuse the previous client local port when free: a client
+        // teleport reconnects from the same address it left, which
+        // NAT mappings and connected-socket peers already know.
+        static LAST_CLIENT_PORT: std::sync::atomic::AtomicU16 =
+            std::sync::atomic::AtomicU16::new(0);
+        let bind_ip = match addr {
+            SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
         };
-        let udp = UdpSocket::bind(bind_addr).map_err(|e| format!("failed to bind client socket: {e}"))?;
+        let last_port = LAST_CLIENT_PORT.load(Ordering::Relaxed);
+        let udp = UdpSocket::bind(SocketAddr::new(bind_ip, last_port))
+            .or_else(|_| UdpSocket::bind(SocketAddr::new(bind_ip, 0)))
+            .map_err(|e| format!("failed to bind client socket: {e}"))?;
+        if let Ok(local) = udp.local_addr() {
+            LAST_CLIENT_PORT.store(local.port(), Ordering::Relaxed);
+        }
         let runtime = RuntimeHost::spawn("rustudio-play-cli", udp, None)?;
 
         let (done_tx, done_rx) = std_mpsc::sync_channel::<Result<LinkChannels, String>>(1);
@@ -435,6 +446,14 @@ impl Link {
         };
         match polled {
             QueuePoll::Message(data) => Ok(Some(data)),
+            // One queue disconnected and the other merely empty used
+            // to report Empty forever once the connection was known
+            // closed (a reader parked on a full inbound channel):
+            // the guest froze instead of showing the disconnect.
+            // Buffered messages above still drain first.
+            QueuePoll::Empty if self.channels.closed.load(Ordering::Acquire) => {
+                Err(self.channels.disconnect_reason())
+            }
             QueuePoll::Empty => Ok(None),
             QueuePoll::Disconnected => Err(self.channels.disconnect_reason()),
         }
@@ -531,6 +550,10 @@ struct LinkChannels {
     closed: Arc<AtomicBool>,
     reason: Arc<Mutex<Option<String>>>,
     stop_readers: Arc<Notify>,
+    /// Set on drop so a writer blocked in `write_all` (flow-control
+    /// window exhausted) still shuts the connection down instead of
+    /// keeping it alive on keepalives forever.
+    shutdown: watch::Sender<bool>,
 }
 
 impl LinkChannels {
@@ -552,6 +575,7 @@ impl Drop for LinkChannels {
         self.reliable_tx.take();
         // Wake and stop inbound reader tasks immediately; nobody can call `recv()` now.
         self.stop_readers.notify_waiters();
+        let _ = self.shutdown.send(true);
         let mut r_rx = self.reliable_rx.lock().unwrap_or_else(|e| e.into_inner());
         r_rx.close();
         while r_rx.try_recv().is_ok() {}
@@ -565,6 +589,103 @@ impl Drop for LinkChannels {
 ///
 /// Only user-facing [`Listener`] and [`Link`] handles hold strong `Arc<RuntimeHost>`
 /// references, guaranteeing `RuntimeHost::drop` always runs off the runtime thread.
+/// UDP socket for the QUIC endpoint. Normally plain unconnected
+/// sends; some sandboxed environments permit UDP only on a
+/// connected socket (`sendto` fails with EPERM while `connect` +
+/// `send` works), so an EPERM send connects the socket to that
+/// destination and retries. On unrestricted systems the fallback
+/// never engages. A connected socket only exchanges datagrams
+/// with its peer, which is exactly the single-guest case such
+/// sandboxes allow.
+struct LinkSocket {
+    inner: tokio::net::UdpSocket,
+    /// Same fd, for the synchronous `connect` the fallback needs.
+    std_socket: UdpSocket,
+    connected: Mutex<Option<SocketAddr>>,
+}
+
+impl fmt::Debug for LinkSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinkSocket").finish_non_exhaustive()
+    }
+}
+
+struct LinkSocketPoller {
+    socket: Arc<LinkSocket>,
+}
+
+impl fmt::Debug for LinkSocketPoller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinkSocketPoller").finish_non_exhaustive()
+    }
+}
+
+impl quinn::UdpPoller for LinkSocketPoller {
+    fn poll_writable(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.socket.inner.poll_send_ready(cx)
+    }
+}
+
+impl quinn::AsyncUdpSocket for LinkSocket {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        Box::pin(LinkSocketPoller { socket: self })
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
+        let connected = *self.connected.lock().unwrap_or_else(|e| e.into_inner());
+        if connected == Some(transmit.destination) {
+            return self.inner.try_send(transmit.contents).map(|_| ());
+        }
+        match self
+            .inner
+            .try_send_to(transmit.contents, transmit.destination)
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                self.std_socket.connect(transmit.destination)?;
+                *self.connected.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(transmit.destination);
+                self.inner.try_send(transmit.contents).map(|_| ())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if bufs.is_empty() || meta.is_empty() {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        let mut read_buf = tokio::io::ReadBuf::new(&mut bufs[0]);
+        match self.inner.poll_recv_from(cx, &mut read_buf) {
+            std::task::Poll::Ready(Ok(addr)) => {
+                let len = read_buf.filled().len();
+                meta[0] = quinn::udp::RecvMeta {
+                    addr,
+                    len,
+                    stride: len,
+                    ecn: None,
+                    dst_ip: None,
+                };
+                std::task::Poll::Ready(Ok(1))
+            }
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}
+
 struct RuntimeHost {
     handle: tokio::runtime::Handle,
     endpoint: quinn::Endpoint,
@@ -618,10 +739,35 @@ impl RuntimeHost {
                 };
 
                 rt.block_on(async move {
-                    let endpoint = match quinn::Endpoint::new(
+                    let std_socket = match udp.try_clone() {
+                        Ok(clone) => clone,
+                        Err(e) => {
+                            let _ = init_tx
+                                .send(Err(format!("failed to create QUIC socket: {e}")));
+                            return;
+                        }
+                    };
+                    if let Err(e) = udp.set_nonblocking(true) {
+                        let _ = init_tx
+                            .send(Err(format!("failed to create QUIC socket: {e}")));
+                        return;
+                    }
+                    let socket = match tokio::net::UdpSocket::from_std(udp) {
+                        Ok(socket) => Arc::new(LinkSocket {
+                            inner: socket,
+                            std_socket,
+                            connected: Mutex::new(None),
+                        }),
+                        Err(e) => {
+                            let _ = init_tx
+                                .send(Err(format!("failed to create QUIC socket: {e}")));
+                            return;
+                        }
+                    };
+                    let endpoint = match quinn::Endpoint::new_with_abstract_socket(
                         quinn::EndpointConfig::default(),
                         server_config,
-                        udp,
+                        socket,
                         Arc::new(quinn::TokioRuntime),
                     ) {
                         Ok(ep) => ep,
@@ -992,6 +1138,7 @@ fn spawn_link_io(
     let closed = Arc::new(AtomicBool::new(false));
     let reason = Arc::new(Mutex::new(None::<String>));
     let stop_readers = Arc::new(Notify::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     // 1. Dedicated unreliable datagram writer task so large reliable writes never
     //    head-of-line block small unreliable datagrams.
@@ -1051,6 +1198,7 @@ fn spawn_link_io(
         let conn_w = conn.clone();
         let closed_w = Arc::clone(&closed);
         let reason_w = Arc::clone(&reason);
+        let mut shutdown_w = shutdown_rx;
         let guard = ActiveWriterGuard::enter(active_writers, writers_done);
         tokio::spawn(async move {
             let _guard = guard;
@@ -1074,15 +1222,39 @@ fn spawn_link_io(
                 };
 
                 let len_prefix = (msg.data.len() as u32).to_be_bytes();
-                if let Err(e) = send_stream.write_all(&len_prefix).await {
-                    record_disconnect(&closed_w, &reason_w, format!("reliable write failed: {e}"));
-                    conn_w.close(quinn::VarInt::from_u32(CLOSE_PROTOCOL_ERROR), b"write error");
-                    break;
-                }
-                if !msg.data.is_empty() {
-                    if let Err(e) = send_stream.write_all(&msg.data).await {
+                // A writer blocked here on an exhausted flow-control
+                // window never observes channel closure; without the
+                // shutdown arm the connection stayed alive on
+                // keepalives after the link was dropped and the peer
+                // froze with no disconnect. Queued messages still
+                // flush first when the window allows: shutdown only
+                // interrupts a write that is actually stuck, after a
+                // short grace for in-flight data.
+                let write = async {
+                    send_stream.write_all(&len_prefix).await?;
+                    if !msg.data.is_empty() {
+                        send_stream.write_all(&msg.data).await?;
+                    }
+                    Ok::<(), quinn::WriteError>(())
+                };
+                tokio::pin!(write);
+                let result = tokio::select! {
+                    biased;
+                    res = &mut write => Some(res),
+                    _ = async {
+                        let _ = shutdown_w.wait_for(|v| *v).await;
+                        tokio::time::sleep(SEND_FINISH_TIMEOUT).await;
+                    } => None,
+                };
+                match result {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => {
                         record_disconnect(&closed_w, &reason_w, format!("reliable write failed: {e}"));
                         conn_w.close(quinn::VarInt::from_u32(CLOSE_PROTOCOL_ERROR), b"write error");
+                        break;
+                    }
+                    None => {
+                        local_shutdown = true;
                         break;
                     }
                 }
@@ -1177,6 +1349,14 @@ fn spawn_link_io(
                 let send_res = tokio::select! {
                     biased;
                     _ = stop_r.notified() => break,
+                    // Parked on a full inbound channel, the reader
+                    // otherwise never observes the connection close
+                    // and disconnect surfacing waits on the whole
+                    // backlog draining at the guest's throttled rate.
+                    _ = conn_r.closed() => {
+                        record_disconnect(&closed_r, &reason_r, format_conn_close(&conn_r));
+                        break;
+                    }
                     res = inbound_rel_tx.send(InboundReliable {
                         data: payload,
                         _permit: permit,
@@ -1238,6 +1418,7 @@ fn spawn_link_io(
         closed,
         reason,
         stop_readers,
+        shutdown: shutdown_tx,
     }
 }
 

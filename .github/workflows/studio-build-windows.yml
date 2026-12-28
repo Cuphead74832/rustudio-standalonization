@@ -1,0 +1,58 @@
+name: Studio Build (Windows only, fast)
+
+# Manual only: never runs on push, pull request, or schedule.
+# Actions tab -> "Studio Build (Windows only, fast)" -> Run workflow
+# -> download the rustudio-studio-windows artifact.
+#
+# Fast testing route: one Windows runner builds the Windows player
+# template (client + server) and the Windows studio, then packages
+# them together. No Linux/Android/Mac template jobs, so nothing
+# else is waited on. Other templates are catalogued built:false in
+# templates.json; use "Studio Build (with templates)" for a package
+# with every template.
+#
+# Native MSVC linking (no mingw GNU ld 0xC0000005 startup crash).
+# /STACK: 64 MiB main-thread stack reserve (PE default is 1 MiB);
+# a host routing a client teleport reconnect creates the
+# destination place instance nested in its frame tick and
+# overflows 1 MiB. The exporter also patches this into exports.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -C link-arg=/STACK:67108864
+
+jobs:
+  studio-windows:
+    timeout-minutes: 90
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows player template (client + server)
+        shell: bash
+        run: |
+          cargo build --release --locked -p rustudio-player
+          mkdir -p dist/templates
+          cp target/release/rustudio-player.exe dist/templates/windows-client.exe
+          cp target/release/rustudio-player.exe dist/templates/windows-server.exe
+      - name: Build Windows studio
+        shell: bash
+        run: cargo build --release --locked -p rustudio
+      - name: Package studio with Windows templates
+        shell: bash
+        run: |
+          bash tools/standalone/package-studio.sh windows \
+            dist/rustudio-studio-windows target/release/rustudio.exe
+          cat dist/rustudio-studio-windows/templates/templates.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-studio-windows
+          path: dist/rustudio-studio-windows
+          retention-days: 14
