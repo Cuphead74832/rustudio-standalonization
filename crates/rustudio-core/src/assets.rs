@@ -235,6 +235,136 @@ fn auto_cache_offline_project_asset(id: u64, bytes: &[u8], status: Option<u16>) 
     }
 }
 
+/// Ids minted for assets imported into an offline project live far above
+/// any id Roblox delivery hands out, yet below 2^53 so a script reading
+/// the id as a number still gets it back exactly. A place can therefore
+/// never already reference one unless a previous import put it there
+/// (and then its file is in `assets/`, which allocation checks), and a
+/// re-crawl must never overwrite one from the network (see
+/// `recrawl_assets`).
+pub const IMPORTED_ASSET_ID_MIN: u64 = 4_000_000_000_000_000;
+const IMPORTED_ASSET_ID_SPAN: u64 = 5_000_000_000_000_000;
+
+/// Serializes imported-asset allocation so two imports racing on
+/// different threads cannot mint the same id or write the same file.
+static IMPORTED_ASSET_LOCK: Mutex<()> = Mutex::new(());
+/// Ids minted this process, so a later import never reuses one even if
+/// its file was deleted from `assets/` in the meantime.
+static IMPORTED_ASSET_IDS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+
+fn random_imported_asset_id(bytes: &[u8]) -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // RandomState's keys are randomly generated per process; hashing the
+    // content, a counter and the clock through two of them gives an
+    // unpredictable draw without a randomness dependency.
+    let draw = |salt: u64| {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write(bytes);
+        h.write_u64(seq);
+        h.write_u64(salt);
+        h.write_u32(std::process::id());
+        if let Ok(d) = SystemTime::now().duration_since(crate::time::UNIX_EPOCH) {
+            h.write_u128(d.as_nanos());
+        }
+        h.finish()
+    };
+    let wide = ((draw(1) as u128) << 64) | draw(2) as u128;
+    IMPORTED_ASSET_ID_MIN + (wide % IMPORTED_ASSET_ID_SPAN as u128) as u64
+}
+
+/// Puts imported asset bytes into the open offline project's `assets/`
+/// folder FIRST — under a fresh random id, in the same flat bare-`<id>`
+/// layout the crawl writes — primes the in-memory asset store from
+/// those bytes, and only then hands back the `rbxassetid://<id>` a
+/// property can be set to, so the inserted instance loads from the
+/// project folder immediately and after reopen, Play and export (the
+/// exporter packs every file in `assets/` into `gameasseting/`).
+/// Identical bytes already in the folder (same size, byte-equal) reuse
+/// their id instead of minting a second copy. `None` when no offline
+/// project is open (a normal project keeps its `rbxtemp://` ids), in a
+/// standalone bundle, or when the write fails; callers then fall back
+/// to their session-local id so the import itself still works.
+pub fn register_offline_project_asset(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || standalone_offline_dir().is_some() {
+        return None;
+    }
+    // (On wasm there is no project folder to write to; the create
+    // below fails and the caller keeps its session-local id.)
+    let dir = offline_project_assets_dir()?;
+    {
+        let _guard = IMPORTED_ASSET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            log::error!("imported asset: creating {}: {e}", dir.display());
+            return None;
+        }
+        // One scan of the folder: every id already taken (any
+        // extension, so a user-placed `<id>.png` counts), plus the
+        // dedupe candidate — a same-size file whose bytes match.
+        let mut taken: HashSet<u64> = HashSet::new();
+        let mut same: Option<u64> = None;
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut names: Vec<_> = entries.flatten().collect();
+            names.sort_by_key(|e| e.file_name());
+            for entry in names {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".tmp") {
+                    continue;
+                }
+                let Some(id) = name.split('.').next().and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                if id == 0 || !entry.metadata().is_ok_and(|m| m.is_file()) {
+                    continue;
+                }
+                taken.insert(id);
+                if same.is_none()
+                    && entry.metadata().is_ok_and(|m| m.len() == bytes.len() as u64)
+                    && std::fs::read(entry.path()).is_ok_and(|b| b == bytes)
+                {
+                    same = Some(id);
+                }
+            }
+        }
+        let id = match same {
+            Some(id) => id,
+            None => {
+                let mut minted = IMPORTED_ASSET_IDS.lock().unwrap_or_else(|e| e.into_inner());
+                let minted = minted.get_or_insert_with(HashSet::new);
+                let mut id = random_imported_asset_id(bytes);
+                while taken.contains(&id) || minted.contains(&id) {
+                    id = random_imported_asset_id(bytes);
+                }
+                if let Err(e) = write_cache_file(&dir.join(id.to_string()), bytes) {
+                    log::error!("imported asset: writing {}: {e}", dir.join(id.to_string()).display());
+                    return None;
+                }
+                minted.insert(id);
+                id
+            }
+        };
+        // Prime the resolver before any property naming this id can be
+        // inserted and trigger a load: the bytes are in memory, a
+        // refusal recorded before the file existed is forgotten, and
+        // the content status already reads success.
+        crate::studio_vfs::insert_rbx_asset(id, Arc::new(bytes.to_vec()));
+        forget_refusal_ids(&[id]);
+        let uri = format!("rbxassetid://{id}");
+        content_track(&uri, 2);
+        Some(uri)
+    }
+}
+
+/// Tests that point the process at an offline project (or import while
+/// another test might) hold this, since the project folder is
+/// process-wide state and imports consult it.
+#[cfg(test)]
+pub(crate) fn offline_project_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// An optional local asset store: a folder of `<id>` or `<id>.<ext>` files,
 /// named by `RUSTUDIO_LOCAL_ASSETS`. Off unless that is set. Read only.
 pub fn local_assets_dir() -> Option<PathBuf> {
@@ -290,8 +420,53 @@ fn store_entry(dir: Option<&Path>, id: u64) -> Option<PathBuf> {
                 return Some(p);
             }
         }
+        // Any other extension too (`.flac`, `.tga`, `.jpeg`, `.obj`, a
+        // user-placed `<id>.<whatever>`): resolution is by id, and the
+        // loaders sniff the bytes, so the suffix must not decide
+        // whether an asset exists. Partial `<id>.<pid>.<seq>.tmp`
+        // writes never count.
+        let prefix = format!("{id}.");
+        let mut found: Vec<PathBuf> = store_dir_names(dir)
+            .into_iter()
+            .filter(|name| name.starts_with(&prefix) && !name.ends_with(".tmp"))
+            .map(|name| dir.join(name))
+            .filter(|p| p.is_file())
+            .collect();
+        found.sort();
+        return found.into_iter().next();
     }
     None
+}
+
+/// File names in an asset-store folder, cached against the folder's
+/// mtime so the any-extension lookup above does not re-list a large
+/// `assets/`/`gameasseting/` folder on every miss. Adding or removing
+/// a file bumps the folder mtime and refreshes the listing.
+fn store_dir_names(dir: &Path) -> Vec<String> {
+    static CACHE: Mutex<Option<HashMap<PathBuf, (Option<SystemTime>, Arc<Vec<String>>)>>> =
+        Mutex::new(None);
+    let mtime = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
+    if let Ok(mut g) = CACHE.lock() {
+        let cache = g.get_or_insert_with(HashMap::new);
+        if let Some((seen, names)) = cache.get(dir) {
+            if *seen == mtime {
+                return names.as_ref().clone();
+            }
+        }
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        let names = Arc::new(names);
+        cache.insert(dir.to_path_buf(), (mtime, names.clone()));
+        return names.as_ref().clone();
+    }
+    Vec::new()
 }
 
 /// Entry from rbxasset's upload ledger (`~/.local/share/rbxasset/ledger.json`).
@@ -3367,7 +3542,7 @@ pub struct RecrawlReport {
     /// Unique asset ids a request was made for.
     pub requested: usize,
     /// Ids not requested because the offline project already holds them
-    /// ([`export_crawl_assets`] only; always 0 for a force re-crawl).
+    /// ([`export_crawl_assets`], plus imported-range ids on any crawl).
     pub skipped: usize,
     /// Ids whose successful (HTTP 200 / official-delivery success)
     /// response was written to the disk cache and, when an offline
@@ -3443,17 +3618,18 @@ fn project_asset_ids_present() -> HashSet<u64> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn recrawl_assets(ids: &[u64], skip_project_existing: bool) -> RecrawlReport {
-    let present = if skip_project_existing {
-        project_asset_ids_present()
-    } else {
-        HashSet::new()
-    };
+    let present = project_asset_ids_present();
     let mut unique: Vec<u64> = Vec::new();
     let mut seen: HashSet<u64> = HashSet::new();
     let mut skipped = 0;
     for &id in ids {
         if id != 0 && seen.insert(id) {
-            if present.contains(&id) {
+            // An imported asset (random id in the imported range, file
+            // already in the project) is never re-requested, even by a
+            // force re-crawl: delivery has no such id, and a response
+            // must never overwrite the imported bytes.
+            let imported = id >= IMPORTED_ASSET_ID_MIN && present.contains(&id);
+            if imported || (skip_project_existing && present.contains(&id)) {
                 skipped += 1;
             } else {
                 unique.push(id);
@@ -8095,6 +8271,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn force_recrawl_rerequests_and_caches_only_success() {
+        let _project = offline_project_test_guard();
         use std::io::{Read, Write};
         // Counting asset server: 111111 -> 200, anything else -> 404.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

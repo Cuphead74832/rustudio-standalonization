@@ -385,8 +385,24 @@ fn install_mode_ex(lua: &Lua, local_mode: bool, temporal: bool) -> mlua::Result<
         let save_path = path;
         let load_fn = lua.create_function(move |lua, ()| {
             #[cfg(not(target_arch = "wasm32"))]
-            if let Ok(text) = std::fs::read_to_string(&load_path) {
-                return Ok(Value::String(lua.create_string(&text)?));
+            {
+                if let Ok(text) = std::fs::read_to_string(&load_path) {
+                    return Ok(Value::String(lua.create_string(&text)?));
+                }
+                // Legacy fallback: a savefile written before the
+                // session knew its universe (a standalone profile
+                // with no GameId, an offline project first played
+                // unpublished) is `scratch.json` in the same folder.
+                // When the scoped name is missing, load the scratch
+                // file instead of starting empty and orphaning every
+                // saved setting; the next write migrates it to the
+                // scoped name (io_save always writes there).
+                if load_path.file_name().is_some_and(|n| n != "scratch.json") {
+                    let legacy = load_path.with_file_name("scratch.json");
+                    if let Ok(text) = std::fs::read_to_string(&legacy) {
+                        return Ok(Value::String(lua.create_string(&text)?));
+                    }
+                }
             }
             let _ = (&lua, &load_path);
             Ok(Value::Nil)
@@ -1240,6 +1256,156 @@ shared.__snapshot_done=true
                 .unwrap_or(false)
         );
 
+        TEST_DATASTORE_DIR.with(|c| *c.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// The generic settings pattern real places use: probe the store
+    /// with a pcall'd read, and only save when the probe succeeded
+    /// and the place presents a published identity
+    /// (`game.CreatorId ~= 0`); settings/permissions tables are saved
+    /// whole on change and read back on the next start. Proves the
+    /// write -> fresh runtime -> read round trip on disk, nested and
+    /// user-id-keyed tables included, plus the legacy scratch
+    /// savefile migration, the version-history cap, and a read-only
+    /// savefile warning instead of failing silently.
+    #[test]
+    fn settings_pattern_persists_and_legacy_savefile_migrates() {
+        use rbx_dom_weak::{types::Variant, ustr, InstanceBuilder};
+        use rustudio_core::doc::Document;
+        use crate::runtime::{RunMode, Runtime};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustudio_ds_settings_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        TEST_DATASTORE_DIR.with(|c| *c.borrow_mut() = Some(tmp_dir.clone()));
+        // A scoped savefile name, as a standalone/offline session with
+        // a known universe gets.
+        PLAY_UNIVERSE.store(777_001, std::sync::atomic::Ordering::Relaxed);
+
+        let run_session = |src: &str| -> Vec<String> {
+            let mut d = Document::new_place();
+            // The published identity a local session presents (the
+            // player layer sets it; see set_place_ids).
+            let root = d.dom.root_ref();
+            d.dom
+                .get_by_ref_mut(root)
+                .unwrap()
+                .properties
+                .insert(ustr("CreatorId"), Variant::Int64(4242));
+            let parent = d.find_child(root, "ServerScriptService").unwrap();
+            let script = d.dom.insert(
+                parent,
+                InstanceBuilder::new("Script")
+                    .with_name("DSSettings")
+                    .with_property("Source", src.to_string()),
+            );
+            let rt = Runtime::new().unwrap();
+            rt.enter(World::new(d, RunMode::Run));
+            rt.bind_globals().unwrap();
+            install_mode(&rt.lua, true).unwrap();
+            rt.run_script(script);
+            for _ in 0..300 {
+                rt.step(0.05);
+            }
+            let done = rt
+                .lua
+                .globals()
+                .get::<Table>("shared")
+                .unwrap()
+                .get::<Option<bool>>("ds_ok")
+                .unwrap_or(None);
+            let out = rt.world_mut().unwrap().output.clone();
+            assert_eq!(done, Some(true), "datastore script failed: {out:?}");
+            out.into_iter().map(|(_, t)| t).collect()
+        };
+
+        // Session 1: probe, then save settings + permissions whole.
+        run_session(r#"
+            local dss = game:GetService("DataStoreService")
+            local ok = pcall(function() return dss:GetDataStore("SettingsStore"):GetAsync("probe") end)
+            local data_available = ok
+            assert(data_available, "probe read must succeed in a local session")
+            local function save(key, value)
+                if game.CreatorId ~= 0 and data_available then
+                    dss:GetDataStore("SettingsStore"):SetAsync(key, value)
+                    return true
+                end
+                return false
+            end
+            local settings = { speed = 42, label = "fast", flags = { a = true, b = false }, list = { 1, 2.5, "three" } }
+            assert(save("Settings", settings))
+            local perms = { global = { can_edit = false }, ["4242"] = { can_edit = true, level = 3 } }
+            assert(save("Permissions", perms))
+            local big = {}
+            for i = 1, 500 do big["k" .. i] = { n = i, s = "v" .. i } end
+            assert(save("Big", big))
+            shared.ds_ok = true
+        "#);
+        let scoped = tmp_dir.join("universe-777001.json");
+        assert!(scoped.is_file(), "scoped savefile written: {:?}", std::fs::read_dir(&tmp_dir).unwrap().filter_map(|e| e.ok().map(|e| e.file_name())).collect::<Vec<_>>());
+
+        // Session 2 (fresh runtime = restart): everything reads back.
+        run_session(r#"
+            local ds = game:GetService("DataStoreService"):GetDataStore("SettingsStore")
+            local settings = ds:GetAsync("Settings")
+            assert(settings.speed == 42 and settings.label == "fast")
+            assert(settings.flags.a == true and settings.flags.b == false)
+            assert(settings.list[2] == 2.5 and settings.list[3] == "three")
+            local perms = ds:GetAsync("Permissions")
+            assert(perms.global.can_edit == false and perms["4242"].can_edit == true and perms["4242"].level == 3)
+            local big = ds:GetAsync("Big")
+            assert(big.k1.n == 1 and big.k500.s == "v500")
+            -- Version history is capped, latest always kept.
+            for i = 1, 105 do ds:SetAsync("counter", i) end
+            assert(ds:GetAsync("counter") == 105)
+            local versions = ds:ListVersionsAsync("counter", Enum.SortDirection.Descending, 0, 0, 100):GetCurrentPage()
+            assert(#versions == 100, "versions capped at 100, got " .. #versions)
+            shared.ds_ok = true
+        "#);
+
+        // Legacy migration: only a scratch savefile exists (written
+        // before the universe was known); its data loads and the next
+        // write migrates it to the scoped name.
+        std::fs::remove_file(&scoped).unwrap();
+        std::fs::write(
+            tmp_dir.join("scratch.json"),
+            r#"{"version_n":1,"standard":{"SettingsStore":{"name":"SettingsStore","created":1,"updated":1,"keys":{"global/Settings":{"created":1,"current":1,"versions":[{"version":"v1","value":{"speed":7},"created":1,"updated":1,"ids":[],"metadata":[],"deleted":false}]}}}},"ordered":{}}"#,
+        )
+        .unwrap();
+        run_session(r#"
+            local ds = game:GetService("DataStoreService"):GetDataStore("SettingsStore")
+            assert(ds:GetAsync("Settings").speed == 7, "legacy scratch data loads")
+            ds:SetAsync("Settings", { speed = 8 })
+            shared.ds_ok = true
+        "#);
+        let migrated = std::fs::read_to_string(&scoped).unwrap();
+        assert!(migrated.contains("\"speed\":8"), "write migrated to scoped savefile");
+
+        // Read-only savefile location: the write is kept in memory
+        // for the session and warned about, never silently dropped.
+        let blocked = tmp_dir.join("blocked");
+        std::fs::write(&blocked, b"a file, not a folder").unwrap();
+        TEST_DATASTORE_DIR.with(|c| *c.borrow_mut() = Some(blocked.join("sub")));
+        let out = run_session(r#"
+            local ds = game:GetService("DataStoreService"):GetDataStore("SettingsStore")
+            ds:SetAsync("Settings", { speed = 9 })
+            assert(ds:GetAsync("Settings").speed == 9, "in-memory value kept")
+            shared.ds_ok = true
+        "#);
+        assert!(
+            out.iter().any(|t| t.contains("could not be written")),
+            "read-only savefile warns: {out:?}"
+        );
+
+        PLAY_UNIVERSE.store(0, std::sync::atomic::Ordering::Relaxed);
         TEST_DATASTORE_DIR.with(|c| *c.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

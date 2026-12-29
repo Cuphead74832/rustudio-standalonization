@@ -312,6 +312,9 @@ struct Root {
     /// One of CoreGui's (the CoreScripts' UI): timed apart in a bench
     /// (`gui_core_root`).
     core: bool,
+    /// A SurfaceGui's host part `CanQuery`: false sinks no input in Play
+    /// (Roblox: interactive elements need a queryable part). True otherwise.
+    can_query: bool,
 }
 
 /// Wraps epaint's `Tessellator` so non-text shapes can feather at `ppp_shapes`
@@ -2237,6 +2240,7 @@ impl Gui {
                             canvas,
                             abs_offset,
                             core: false,
+                            can_query: true,
                         });
                         // BillboardGuis / SurfaceGuis kept in a ScreenGui (the
                         // proximity prompts' ProximityPrompts gui) draw at
@@ -2321,6 +2325,7 @@ impl Gui {
                                 canvas,
                                 abs_offset,
                                 core: true,
+                                can_query: true,
                             });
                         }
                         CoreNode::Layered(c) => {
@@ -2355,6 +2360,7 @@ impl Gui {
                         canvas: [rect.width(), rect.height()],
                         abs_offset: [0.0, 0.0],
                         core: false,
+                        can_query: true,
                     });
                 }
             }
@@ -2382,6 +2388,7 @@ impl Gui {
                                     canvas: [rect.width(), rect.height()],
                                     abs_offset: [0.0, 0.0],
                                     core: false,
+                                    can_query: true,
                                 });
                                 let mut k = children(d, g);
                                 k.reverse();
@@ -2442,15 +2449,28 @@ impl Gui {
             let placed = match spec {
                 Some(spec) => {
                     let geo = self.surface_geo.entry(g).or_default();
-                    spec.place_kept(d, inp.cam, geo).map(|p| (p, spec.on_top, spec.light_props, spec.z_offset))
+                    spec.place_kept(d, inp.cam, geo)
+                        .map(|p| (p, spec.on_top, spec.light_props, spec.z_offset, spec.can_query))
                 }
                 None => place_3d(d, inp.cam, &view_proj, rect, g, &mut self.billboard_model_boxes).map(|p| {
                     let on_top = boolp(d, g, "AlwaysOnTop", false);
                     let light_props = if on_top { [0.0; 2] } else { light_props(d, g) };
-                    (p, on_top, light_props, num(d, g, "ZOffset", 0.0) as i64)
+                    // A SurfaceGui outside Workspace (PlayerGui / CoreGui,
+                    // adorned to a part): its host part must be queryable
+                    // for its buttons to take input.
+                    let can_query = if d.class_of(g).as_deref() == Some("SurfaceGui") {
+                        let host = match d.prop(g, "Adornee") {
+                            Some(Variant::Ref(a)) if d.exists(a) => a,
+                            _ => d.dom.get_by_ref(g).map_or(g, |i| i.parent()),
+                        };
+                        boolp(d, host, "CanQuery", true)
+                    } else {
+                        true
+                    };
+                    (p, on_top, light_props, num(d, g, "ZOffset", 0.0) as i64, can_query)
                 }),
             };
-            if let Some(((target, canvas, dist), on_top, light_props, z_offset)) = placed {
+            if let Some(((target, canvas, dist), on_top, light_props, z_offset, can_query)) = placed {
                 // AlwaysOnTop disables lighting (0.0);
                 // otherwise `[sqrt(LightInfluence), Brightness]`.
                 let light_look = if on_top {
@@ -2481,6 +2501,7 @@ impl Gui {
                     canvas,
                     abs_offset: [0.0, 0.0],
                     core: core_layered.contains(&i),
+                    can_query,
                 });
             }
         }
@@ -2869,7 +2890,7 @@ impl Gui {
                 }
                 Target::Surface { .. } => {
                     (!inp.playing && !matches!(inp.roots, Roots::CoreGui))
-                        || boolp(d, g, "Active", true)
+                        || (boolp(d, g, "Active", true) && root.can_query)
                 }
             };
             let world_proj_key: Option<WorldProjKey> = (!screen_root && !is_flat_world_surface).then(|| {
@@ -7776,6 +7797,8 @@ pub(crate) struct SurfaceSpec {
     on_top: bool,
     light_props: [f32; 2],
     z_offset: i64,
+    /// The host part's `CanQuery` (default true).
+    can_query: bool,
 }
 
 impl SurfaceSpec {
@@ -7814,13 +7837,16 @@ impl SurfaceSpec {
             on_top,
             light_props: if on_top { [0.0, 1.0] } else { light_props(d, g) },
             z_offset: num(d, g, "ZOffset", 0.0) as i64,
+            can_query: boolp(d, host, "CanQuery", true),
         })
     }
 
     /// Still what `read` would give: the journal drops it on any write to
     /// the GUI or a reparent; an Adornee appearing or going is checked here.
     fn current(&self, d: &Document) -> bool {
-        self.adornee.is_none_or(|(a, existed)| d.exists(a) == existed) && d.exists(self.host)
+        self.adornee.is_none_or(|(a, existed)| d.exists(a) == existed)
+            && d.exists(self.host)
+            && boolp(d, self.host, "CanQuery", true) == self.can_query
     }
 
     /// Where it is drawn this frame: its canvas corners on the part's face,
@@ -9185,6 +9211,151 @@ mod device_screen_tests {
         assert!(
             up_events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Click", _) if *r == btn)),
             "Active=true child Frame must not block MouseButton1Click on parent ImageButton: {up_events:?}"
+        );
+    }
+
+    /// A SurfaceGui button on a Workspace part: the projected face quad is
+    /// the hit test, so a click at screen centre fires the full GuiButton
+    /// signal set on the topmost (ZIndex) button only, and Active /
+    /// CanQuery / MaxDistance each gate it.
+    #[test]
+    fn surface_gui_button_click_signals_and_gates() {
+        use rbx_dom_weak::types::{CFrame, Enum as REnum, Matrix3, UDim, UDim2, Vector2, Vector3};
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let ws = d.find_child(root, "Workspace").unwrap();
+        let part = d.insert(ws, InstanceBuilder::new("Part")
+            .with_property("Size", Vector3::new(4.0, 2.0, 1.0))
+            .with_property("CFrame", CFrame::new(Vector3::new(0.0, 5.0, 0.0), Matrix3::identity()))
+            .with_property("CanQuery", Variant::Bool(true)));
+        let sg = d.insert(part, InstanceBuilder::new("SurfaceGui")
+            .with_property("Face", REnum::from_u32(2)) // Back, toward +Z
+            .with_property("Active", Variant::Bool(true))
+            .with_property("CanvasSize", Vector2::new(400.0, 200.0)));
+        let btn = |z: i32| {
+            InstanceBuilder::new("TextButton")
+                .with_property("ZIndex", Variant::Int32(z))
+                .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0))))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))))
+        };
+        let lower = d.insert(sg, btn(1));
+        let upper = d.insert(sg, btn(2));
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let mut cam = Camera::default();
+        cam.pos = Vec3::new(0.0, 5.0, 10.0);
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let mut store = AssetStore::default();
+        let center = Pos2::new(200.0, 150.0);
+
+        let mut step = |gui: &mut Gui, d: &Document, store: &mut AssetStore, events: Vec<egui::Event>| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(rect);
+            raw.events = events;
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show_inside(ui, |ui| {
+                        let resp = ui.interact(rect, egui::Id::new("view"), egui::Sense::click_and_drag());
+                        let mut painter = ui.painter().clone();
+                        painter.set_clip_rect(rect);
+                        gui.draw(ui.ctx(), &painter, DrawIn {
+                            render_state: None,
+                            doc: d,
+                            cam: &cam,
+                            rect,
+                            store,
+                            doc_dir: None,
+                            playing: true,
+                            fixed_step: true,
+                            roots: Roots::View,
+                        });
+                        gui.input(ui.ctx(), &resp, rect);
+                    });
+            });
+            out.textures_delta.clear();
+            std::mem::take(&mut gui.events)
+        };
+        let click = |gui: &mut Gui, d: &Document, store: &mut AssetStore, step: &mut dyn FnMut(&mut Gui, &Document, &mut AssetStore, Vec<egui::Event>) -> Vec<GuiEvent>| {
+            // Hover steps included: MouseEnter fires there, not on press.
+            let mut evs = step(gui, d, store, vec![egui::Event::PointerMoved(center)]);
+            evs.extend(step(gui, d, store, vec![egui::Event::PointerMoved(center)]));
+            evs.extend(step(gui, d, store, vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton { pos: center, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ]));
+            evs.extend(step(gui, d, store, vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton { pos: center, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ]));
+            evs
+        };
+
+        gui.sync_roots(&mut d);
+        let evs = click(&mut gui, &d, &mut store, &mut step);
+        for name in ["MouseEnter", "InputBegan", "MouseButton1Down", "MouseButton1Up", "MouseButton1Click", "Activated", "InputEnded"] {
+            assert!(
+                evs.iter().any(|e| matches!(e, GuiEvent::Fire(r, n, _) if *r == upper && *n == name)),
+                "SurfaceGui top button must fire {name}: {evs:?}"
+            );
+        }
+        assert!(
+            !evs.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Down" | "MouseButton1Click" | "Activated", _) if *r == lower)),
+            "lower ZIndex button must not take the click: {evs:?}"
+        );
+        assert!(gui.hovered.contains(&upper), "hover/press visual state tracks the same hit");
+
+        // Right button: MouseButton2 trio + SecondaryActivated, no Activated.
+        let mut evs = step(&mut gui, &d, &mut store, vec![
+            egui::Event::PointerMoved(center),
+            egui::Event::PointerButton { pos: center, button: egui::PointerButton::Secondary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ]);
+        evs.extend(step(&mut gui, &d, &mut store, vec![
+            egui::Event::PointerMoved(center),
+            egui::Event::PointerButton { pos: center, button: egui::PointerButton::Secondary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ]));
+        for name in ["MouseButton2Down", "MouseButton2Up", "MouseButton2Click", "SecondaryActivated"] {
+            assert!(
+                evs.iter().any(|e| matches!(e, GuiEvent::Fire(r, n, _) if *r == upper && *n == name)),
+                "SurfaceGui top button must fire {name}: {evs:?}"
+            );
+        }
+
+        // Each gate alone stops the click reaching any button.
+        for (what, apply) in [
+            ("Active=false", 0),
+            ("CanQuery=false", 1),
+            ("MaxDistance", 2),
+            ("Enabled=false", 3),
+        ] {
+            match apply {
+                0 => d.set_prop_live(sg, rbx_dom_weak::ustr("Active"), Variant::Bool(false)),
+                1 => d.set_prop_live(part, rbx_dom_weak::ustr("CanQuery"), Variant::Bool(false)),
+                2 => d.set_prop_live(sg, rbx_dom_weak::ustr("MaxDistance"), Variant::Float32(1.0)),
+                _ => d.set_prop_live(sg, rbx_dom_weak::ustr("Enabled"), Variant::Bool(false)),
+            }
+            gui.sync_roots(&mut d);
+            let evs = click(&mut gui, &d, &mut store, &mut step);
+            assert!(
+                !evs.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Down" | "MouseButton1Click" | "Activated", _) if *r == upper || *r == lower)),
+                "{what} must gate SurfaceGui button input: {evs:?}"
+            );
+            match apply {
+                0 => d.set_prop_live(sg, rbx_dom_weak::ustr("Active"), Variant::Bool(true)),
+                1 => d.set_prop_live(part, rbx_dom_weak::ustr("CanQuery"), Variant::Bool(true)),
+                2 => d.set_prop_live(sg, rbx_dom_weak::ustr("MaxDistance"), Variant::Float32(0.0)),
+                _ => d.set_prop_live(sg, rbx_dom_weak::ustr("Enabled"), Variant::Bool(true)),
+            }
+            gui.sync_roots(&mut d);
+        }
+        // Restored: it clicks again (no stale cache from a gated frame).
+        let evs = click(&mut gui, &d, &mut store, &mut step);
+        assert!(
+            evs.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Click", _) if *r == upper)),
+            "restored SurfaceGui button must click again: {evs:?}"
         );
     }
 

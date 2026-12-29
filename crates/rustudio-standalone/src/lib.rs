@@ -968,6 +968,67 @@ mod tests {
     }
 
     #[test]
+    fn export_packs_imported_project_assets() {
+        // Assets imported into an offline project sit in assets/ under
+        // random imported-range ids (bare, like the crawl writes), and
+        // a user-placed file may carry any extension. Both must pack:
+        // folder exports into contents/gameasseting/, single-file into
+        // the payload assets, name-for-name.
+        let dir = temp_dir("export-imported");
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("7.rbxl"), place_bytes("Main", "print('hi')")).unwrap();
+        save_offline_project(&project, 7).unwrap();
+        let assets = offline_project_assets_dir(&project);
+        std::fs::write(assets.join("4567890123456789"), b"version 2.00 mesh").unwrap();
+        std::fs::write(assets.join("4567890123456790.flac"), b"fLaC").unwrap();
+        let template = dir.join("template.bin");
+        let mut template_bytes = b"FAKE-EXE".to_vec();
+        template_bytes.extend_from_slice(&unpatched_key_slot());
+        std::fs::write(&template, &template_bytes).unwrap();
+        let request = |single_file: bool, out: &str| ExportRequest {
+            profile: ExportProfile {
+                game_name: "Imported Game".to_string(),
+                platform: TargetPlatform::Linux,
+                single_file,
+                ..ExportProfile::default()
+            },
+            project_root: Some(project.clone()),
+            current_place: None,
+            template_path: template.clone(),
+            output_dir: dir.join(out),
+            contents_dir: None,
+            extra_asset_dirs: Vec::new(),
+            session_key: Some(PayloadKey::from_bytes([5u8; 32])),
+            android_signing: None,
+        };
+        let report = export_standalone(&request(false, "out-folder")).unwrap();
+        assert_eq!(report.assets_packed, 2);
+        assert_eq!(
+            std::fs::read(dir.join("out-folder/contents/gameasseting/4567890123456789")).unwrap(),
+            b"version 2.00 mesh"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("out-folder/contents/gameasseting/4567890123456790.flac"))
+                .unwrap(),
+            b"fLaC"
+        );
+        let report = export_standalone(&request(true, "out-single")).unwrap();
+        assert_eq!(report.assets_packed, 2);
+        let payload = read_payload_from_exe(&report.exe_path).unwrap().unwrap();
+        let mut packed = payload.assets.clone();
+        packed.sort();
+        assert_eq!(
+            packed,
+            vec![
+                ("4567890123456789".to_string(), b"version 2.00 mesh".to_vec()),
+                ("4567890123456790.flac".to_string(), b"fLaC".to_vec()),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn export_enforces_platform_rules() {
         let dir = temp_dir("platform-rules");
         let project = dir.join("project");

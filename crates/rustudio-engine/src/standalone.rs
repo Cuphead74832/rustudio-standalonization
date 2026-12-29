@@ -55,6 +55,19 @@ pub struct StandaloneConfig {
     /// Server template (headless, no menu): TeleportService is always
     /// MultiInstance regardless of the profile.
     pub server_template: bool,
+    /// Emulated `game.CreatorId`. A standalone emulates a published
+    /// game (local DataStores beside the exe), so scripts must not see
+    /// the unpublished-place `CreatorId == 0`: generic settings/admin
+    /// systems gate saving on it and would apply changes without ever
+    /// writing them. The export profile's default UserId when set
+    /// (the same in every copy, guests included), else a stable id
+    /// derived from the game identity.
+    pub creator_id: i64,
+    /// The profile set no default UserId, so `creator_id` is only the
+    /// derived stand-in guests see; a locally hosted/offline session
+    /// instead presents the host's own identity as the creator, so
+    /// the host keeps owner permissions in their own game.
+    pub creator_is_local_identity: bool,
 }
 
 static CONFIG: OnceLock<Mutex<Option<StandaloneConfig>>> = OnceLock::new();
@@ -114,6 +127,17 @@ pub fn known_place(place_id: u64) -> bool {
 
 pub fn game_id() -> u64 {
     config().map_or(0, |cfg| cfg.game_id)
+}
+
+/// The emulated `game.CreatorId` (0 outside a standalone).
+pub fn creator_id() -> i64 {
+    config().map_or(0, |cfg| cfg.creator_id)
+}
+
+/// Whether a locally hosted session should present the host's own
+/// identity as `game.CreatorId` instead of [`creator_id`].
+pub fn creator_is_local_identity() -> bool {
+    config().is_some_and(|cfg| cfg.creator_is_local_identity)
 }
 
 /// Directory the DataStore savefile lives in (beside the standalone exe).

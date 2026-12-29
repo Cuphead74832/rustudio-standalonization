@@ -87,6 +87,7 @@ local function refresh_db()
     end
 end
 
+local warned_persist = false
 local function persist()
     if not io_save or not encode or not db then return end
     local ok, text = pcall(encode, db)
@@ -95,9 +96,17 @@ local function persist()
         if saved_ok and saved ~= false then
             db_disk_text = text
             db_dirty = false
-        else
-            db_dirty = true
+            return
         end
+    end
+    -- A failed write must not be silent: the value stays in memory
+    -- for this session (db_dirty keeps refresh from discarding it),
+    -- but it will not survive a restart, and the caller was told the
+    -- write succeeded. Say so once, where scripts/users can see it.
+    db_dirty = true
+    if not warned_persist then
+        warned_persist = true
+        warn("DataStore savefile could not be written; data is kept in memory for this session only and will not persist")
     end
 end
 
@@ -186,6 +195,14 @@ local function page_size(n, default, max)
     return n
 end
 
+local function check_ordered_key(key)
+    if key == nil then error("Argument 1 missing or nil", 0) end
+    local k = tostring(key)
+    if #k == 0 then error("Key name can't be empty", 0) end
+    if #k > 50 then error("Key name can't be longer than 50 characters", 0) end
+    return k
+end
+
 local function make_full_key(self, key)
     if key == nil then error("Argument 1 missing or nil", 0) end
     local k = tostring(key)
@@ -241,6 +258,19 @@ local function next_version(t)
     return string.format("%016X.%010d.%016X.01", t, d.version_n, t)
 end
 
+-- Version history is kept for GetVersionAsync/ListVersionsAsync, but
+-- unbounded: a settings table saved on every change would grow the
+-- savefile (and every whole-database encode) forever. Keep the newest
+-- versions per key; the current one is never pruned.
+local MAX_VERSIONS = 100
+local function prune_versions(entry)
+    while #entry.versions > MAX_VERSIONS do
+        if entry.current == 1 then break end
+        table.remove(entry.versions, 1)
+        if entry.current ~= nil then entry.current = entry.current - 1 end
+    end
+end
+
 local function write_std(self, full_key, value, ids, metadata)
     local s = std_store(self, true)
     local t = now_ms()
@@ -262,6 +292,7 @@ local function write_std(self, full_key, value, ids, metadata)
     }
     table.insert(entry.versions, rec)
     entry.current = #entry.versions
+    prune_versions(entry)
     persist()
     return rec
 end
@@ -285,8 +316,7 @@ end
 
 function DataStore:GetAsync(key)
     if self.ordered then
-        if key == nil then error("Argument 1 missing or nil", 0) end
-        local k = tostring(key)
+        local k = check_ordered_key(key)
         yield_once()
         refresh_db()
         local os_tbl = ord_store(self, false)
@@ -303,8 +333,7 @@ end
 function DataStore:SetAsync(key, value, ids, options)
     validate_value(value, self.ordered, 1)
     if self.ordered then
-        if key == nil then error("Argument 1 missing or nil", 0) end
-        local k = tostring(key)
+        local k = check_ordered_key(key)
         yield_once()
         refresh_db()
         local os_tbl = ord_store(self, true)
@@ -370,8 +399,7 @@ end
 function DataStore:UpdateAsync(key, fn)
     if type(fn) ~= "function" then error("Unable to cast value to Function", 0) end
     if self.ordered then
-        if key == nil then error("Argument 1 missing or nil", 0) end
-        local k = tostring(key)
+        local k = check_ordered_key(key)
         yield_once()
         -- Re-run the transform if the value moved while it ran (it may
         -- itself yield), like the real service's conditional update.
@@ -426,8 +454,7 @@ function DataStore:IncrementAsync(key, delta, ids, options)
         error("Unable to cast value to int64", 0)
     end
     if self.ordered then
-        if key == nil then error("Argument 1 missing or nil", 0) end
-        local k = tostring(key)
+        local k = check_ordered_key(key)
         yield_once()
         refresh_db()
         local os_tbl = ord_store(self, true)
@@ -462,8 +489,7 @@ end
 
 function DataStore:RemoveAsync(key)
     if self.ordered then
-        if key == nil then error("Argument 1 missing or nil", 0) end
-        local k = tostring(key)
+        local k = check_ordered_key(key)
         yield_once()
         refresh_db()
         local os_tbl = ord_store(self, false)
@@ -498,6 +524,7 @@ function DataStore:RemoveAsync(key)
         deleted = true,
     })
     entry.current = nil
+    prune_versions(entry)
     persist()
     notify(self, key, nil)
     return old_val, old_info

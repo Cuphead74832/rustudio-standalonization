@@ -392,6 +392,17 @@ impl Editor {
         }
     }
 
+    /// Process exit while Play is running: close the session
+    /// gracefully and block until it ends (BindToClose callbacks
+    /// run), so a final DataStore save persists instead of the
+    /// session being dropped where it stood.
+    pub(crate) fn close_play_blocking(&mut self) {
+        if self.game.is_playing() {
+            self.with_game_host(|game, host| game.close_session_blocking(host));
+            self.stop_play();
+        }
+    }
+
     /// A close that finished ends the session.
     fn finish_close(&mut self) {
         if self.game.close_finished() {

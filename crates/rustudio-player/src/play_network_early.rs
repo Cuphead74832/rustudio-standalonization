@@ -20,7 +20,9 @@ pub(crate) struct EarlyPlace {
 impl EarlyPlace {
     pub(crate) fn new(place: &Document, live_ids: Option<(u64, u64)>, player: InstanceBuilder) -> Option<Self> {
         let mut services = replicate::services_of(place);
-        crate::play::set_place_ids(&mut services, live_ids);
+        // No local creator: an early client is a guest of the session
+        // still loading; a standalone's payload creator still applies.
+        crate::play::set_place_ids(&mut services, live_ids, None);
         let players = services.find_child(services.dom.root_ref(), "Players")?;
         let gui = InstanceBuilder::new("PlayerGui").with_name("PlayerGui");
         let player = services.dom.insert(players, player.with_child(gui));

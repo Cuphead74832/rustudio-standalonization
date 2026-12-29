@@ -231,7 +231,9 @@ pub(in crate::play) enum GuestAction {
     ResetCharacter,
     GuiButton {
         button: Ref,
-        click: bool,
+        /// `gui_button_event_code`: 0 MouseButton1Down, 1 MouseButton1Click,
+        /// then MouseButton1Up and the MouseButton2 trio.
+        event: u8,
         args: Vec<f64>,
     },
 }

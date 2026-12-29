@@ -1308,7 +1308,14 @@ pub fn insert_generated_mesh(
         .workspace()
         .ok_or("No Workspace in DataModel")?;
     let mut dom = if let Some(rbxm) = out.rbxm_bytes.as_deref() {
-        Document::decode(rbxm).map_err(|e| format!("Failed to decode generated RBXM: {e}"))?
+        let mut dom =
+            Document::decode(rbxm).map_err(|e| format!("Failed to decode generated RBXM: {e}"))?;
+        // Embedded session-local payloads go into the offline project's
+        // assets/ (random ids) before anything is inserted; the GLB
+        // branch below already does that inside the importer.
+        let roots = dom.root().children().to_vec();
+        rustudio_core::asset_import::localize_imported_refs(&mut dom, &roots);
+        dom
     } else if let Some(glb) = out.glb_bytes.as_deref() {
         rustudio_core::asset_import::import_local_bytes(
             "generated_mesh.glb",

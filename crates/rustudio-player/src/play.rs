@@ -70,6 +70,73 @@ mod rollback_tests;
 #[path = "play_multi_client_tests.rs"]
 mod multi_client_tests;
 
+/// The GuiButton mouse events that replicate to the server, as wire
+/// codes. Codes 0 and 1 keep the old guest wire's Down / Click meaning.
+pub(super) fn gui_button_event_code(name: &str) -> Option<u8> {
+    Some(match name {
+        "MouseButton1Down" => 0,
+        "MouseButton1Click" => 1,
+        "MouseButton1Up" => 2,
+        "MouseButton2Down" => 3,
+        "MouseButton2Click" => 4,
+        "MouseButton2Up" => 5,
+        _ => return None,
+    })
+}
+
+pub(super) fn gui_button_event_name(code: u8) -> Option<&'static str> {
+    Some(match code {
+        0 => "MouseButton1Down",
+        1 => "MouseButton1Click",
+        2 => "MouseButton1Up",
+        3 => "MouseButton2Down",
+        4 => "MouseButton2Click",
+        5 => "MouseButton2Up",
+        _ => return None,
+    })
+}
+
+/// Whether a server-side GuiButton may receive a player's replicated
+/// mouse input: it is effectively visible (no hidden GuiObject ancestor,
+/// no disabled LayerCollector) and sits in that player's PlayerGui or in
+/// a SurfaceGui / BillboardGui under Workspace. Anything else (CoreGui,
+/// StarterGui, another player's PlayerGui, ServerStorage) is dropped, so
+/// a guest cannot click buttons it was never shown.
+fn server_gui_button_reachable(d: &Document, button: Ref, player: Ref) -> bool {
+    if !d.class_of(button).is_some_and(|class| doc::is_a(&class, "GuiButton")) {
+        return false;
+    }
+    let mut world_gui = false;
+    let mut cur = button;
+    for _ in 0..256 {
+        let Some(inst) = d.dom.get_by_ref(cur) else { return false };
+        let class = inst.class.as_str();
+        if doc::is_a(class, "GuiObject")
+            && matches!(d.prop(cur, "Visible"), Some(Variant::Bool(false)))
+        {
+            return false;
+        }
+        if doc::is_a(class, "LayerCollector")
+            && matches!(d.prop(cur, "Enabled"), Some(Variant::Bool(false)))
+        {
+            return false;
+        }
+        match class {
+            "PlayerGui" => return inst.parent() == player,
+            "SurfaceGui" | "BillboardGui" => world_gui = true,
+            "Workspace" => return world_gui,
+            "CoreGui" | "StarterGui" | "ServerStorage" | "ServerScriptService" => return false,
+            _ => {}
+        }
+        let parent = inst.parent();
+        if parent.is_none() || parent == cur {
+            return false;
+        }
+        cur = parent;
+    }
+    false
+}
+
 /// Resolves simulated `(s2c_lag_s, c2s_lag_s)` one-way latency in seconds.
 /// `--rtt MS` / `RUSTUDIO_RTT_MS` takes precedence (symmetric `RTT / 2`);
 /// otherwise Studio's `NetworkSettings` (`IncomingReplicationLag` plus
@@ -1384,7 +1451,7 @@ pub struct PlaySession {
     pub(crate) guest_audible_override: Option<bool>,
     /// Legacy server `GuiButton` clicks captured on a Guest during
     /// `finish_one_client` to forward via `ToHost::Action`.
-    pub(crate) pending_guest_gui_buttons: Vec<(Ref, bool, Vec<f64>)>,
+    pub(crate) pending_guest_gui_buttons: Vec<(Ref, u8, Vec<f64>)>,
 }
 
 /// `VehicleSeat.Throttle` / `Steer` for a ThrottleFloat / SteerFloat: the
@@ -2095,11 +2162,31 @@ pub(crate) fn reset_gui_share() {
 }
 
 /// The ids a session's DataModel has. A place opened from Roblox plays with
-/// its real ones, as in Studio (an unpublished one keeps 0: runtime_ext's
-/// DataModel defaults).
-pub(crate) fn set_place_ids(doc: &mut Document, live_ids: Option<(u64, u64)>) {
+/// its real ones, as in Studio. A session whose DataStores are local
+/// (an offline project, an unpublished place's temporal store, a
+/// standalone) emulates a published game, so it must also present a
+/// published identity: generic settings/admin systems probe DataStore
+/// availability and then gate every save on `game.CreatorId ~= 0`
+/// (the unpublished-place check), so a local session left at
+/// CreatorId 0 applies changes in memory and never writes them, even
+/// though the DataStore itself works. `local_creator_id` is the local
+/// player's UserId when the caller knows the session is such a local
+/// one; it becomes the creator, so the person hosting/testing keeps
+/// owner permissions. A real cloud origin always wins.
+pub(crate) fn set_place_ids(
+    doc: &mut Document,
+    live_ids: Option<(u64, u64)>,
+    local_creator_id: Option<i64>,
+) {
     use rbx_dom_weak::types::Enum;
     let cloud = doc.cloud.clone();
+    let path_place_id = doc
+        .path
+        .as_deref()
+        .and_then(|p| p.file_stem())
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.parse::<u64>().ok())
+        .filter(|id| *id != 0);
     let root = doc.dom.root_ref();
     let Some(i) = doc.dom.get_by_ref_mut(root) else { return };
     if let Some(o) = cloud {
@@ -2117,6 +2204,51 @@ pub(crate) fn set_place_ids(doc: &mut Document, live_ids: Option<(u64, u64)>) {
     if let Some((universe, place)) = live_ids {
         i.properties.insert(ustr("PlaceId"), Variant::Int64(place as i64));
         i.properties.insert(ustr("GameId"), Variant::Int64(universe as i64));
+    }
+    let stored = |i: &rbx_dom_weak::Instance, name: &str| match i.properties.get(&ustr(name)) {
+        Some(Variant::Int64(n)) => *n,
+        Some(Variant::Int32(n)) => i64::from(*n),
+        _ => 0,
+    };
+    let standalone = rustudio_engine::standalone::is_standalone();
+    if stored(i, "PlaceId") == 0 {
+        // An offline project's places are `<PlaceId>.rbxl` files; that
+        // name is the place's identity in the studio too.
+        if let Some(place) = path_place_id.filter(|_| {
+            standalone
+                || rustudio_engine::runtime::domains::data::datastore_savefile_dir().is_some()
+        }) {
+            i.properties.insert(ustr("PlaceId"), Variant::Int64(place as i64));
+        }
+    }
+    if standalone && stored(i, "GameId") == 0 {
+        let game = rustudio_engine::standalone::game_id();
+        if game != 0 {
+            i.properties.insert(ustr("GameId"), Variant::Int64(game as i64));
+        }
+    }
+    if stored(i, "CreatorId") == 0 {
+        // A locally hosted standalone session (live ids supplied by
+        // the host) whose profile set no default UserId presents the
+        // host as creator; a guest (no live ids here, or a profile
+        // default) sees the payload's creator id, never its own.
+        let creator = if standalone
+            && !(rustudio_engine::standalone::creator_is_local_identity()
+                && live_ids.is_some()
+                && local_creator_id.is_some_and(|id| id != 0))
+        {
+            let id = rustudio_engine::standalone::creator_id();
+            (id != 0).then_some(id).or(local_creator_id)
+        } else {
+            local_creator_id
+        };
+        if let Some(id) = creator.filter(|id| *id != 0) {
+            i.properties.insert(ustr("CreatorId"), Variant::Int64(id));
+            if i.properties.get(&ustr("CreatorType")).is_none() {
+                i.properties
+                    .insert(ustr("CreatorType"), Variant::Enum(Enum::from_u32(0)));
+            }
+        }
     }
 }
 
@@ -3071,7 +3203,11 @@ impl Game {
                 server_doc.dom.destroy(c);
             }
         }
-        set_place_ids(&mut server_doc, live_ids);
+        let local_creator_id = (rustudio_engine::standalone::is_standalone()
+            || rustudio_engine::runtime::domains::data::datastore_savefile_dir().is_some()
+            || universe == 0)
+            .then(|| self.player_user_id());
+        set_place_ids(&mut server_doc, live_ids, local_creator_id);
         rustudio_core::load_trace::mark("play: server DataModel copied");
         let mut defaults = if two && self.default_player_scripts {
             match rustudio_core::default_scripts::insert_player_scripts(&mut server_doc) {
@@ -4616,6 +4752,36 @@ impl Game {
         began || !self.is_playing()
     }
 
+    /// Closes the session gracefully and blocks until it has ended:
+    /// the clients leave (PlayerRemoving), server BindToClose
+    /// callbacks run to their deadline (a final DataStore save in one
+    /// is synchronous once it runs), then the session stops. For
+    /// process exit (window closed while playing), where there is no
+    /// next frame to tick the close on; menu Leave and Studio Stop
+    /// already close over frames via `leave_step`/`request_stop`.
+    pub fn close_session_blocking(&mut self, host: &mut dyn GameHost) {
+        if !self.is_playing() {
+            return;
+        }
+        if !self.is_closing() {
+            self.request_stop(host);
+        }
+        // CLOSE_DEADLINE (30 s) plus slack for the final stop.
+        let deadline = rustudio_core::time::Instant::now()
+            + rustudio_core::time::Duration::from_secs(35);
+        while self.is_playing()
+            && !self.close_finished()
+            && rustudio_core::time::Instant::now() < deadline
+        {
+            self.play_tick_hidden(1.0 / 60.0, host, true);
+            #[cfg(not(target_arch = "wasm32"))]
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if self.is_playing() {
+            self.stop_play(host);
+        }
+    }
+
     /// Ends the session at once (a forced Stop, a finished close, teleports,
     /// self-tests): scripts' threads end with it.
     pub fn stop_play_now(&mut self, host: &mut dyn GameHost) {
@@ -5828,8 +5994,14 @@ impl Game {
         s.presentation.as_ref()
     }
 
-    /// Legacy button input can reach server Scripts in the player's
-    /// replicated PlayerGui during local Play.
+    /// Legacy GuiButton mouse input reaches server Scripts: a button in
+    /// the clicking player's PlayerGui (ScreenGui, or a SurfaceGui /
+    /// BillboardGui adorned to a part) and a button in a SurfaceGui /
+    /// BillboardGui in Workspace, whose server Script listens for
+    /// MouseButton1Click. The client already fired the same event locally
+    /// from the same hit test; Activated, SecondaryActivated,
+    /// MouseEnter / MouseLeave and InputBegan / InputEnded stay
+    /// client-only, as in Roblox.
     pub(super) fn fire_server_gui_buttons(&mut self, buttons: Vec<GuiEvent>) {
         if buttons.is_empty() {
             return;
@@ -5837,9 +6009,10 @@ impl Game {
         if self.play.as_ref().is_some_and(|s| s.server.is_none()) {
             if let Some(s) = self.play.as_mut() {
                 for event in buttons {
-                    let GuiEvent::Fire(client, name @ ("MouseButton1Down" | "MouseButton1Click"), args) = event else {
+                    let GuiEvent::Fire(client, name, args) = event else {
                         continue;
                     };
+                    let Some(code) = gui_button_event_code(name) else { continue };
                     let Some(&wire_btn) = s.map.c2s.get(&client) else { continue };
                     let nums: Vec<f64> = args
                         .into_iter()
@@ -5848,29 +6021,29 @@ impl Game {
                             _ => None,
                         })
                         .collect();
-                    s.pending_guest_gui_buttons.push((wire_btn, name == "MouseButton1Click", nums));
+                    s.pending_guest_gui_buttons.push((wire_btn, code, nums));
                 }
             }
             return;
         }
-        let Some(gui) = self.play.as_ref()
-            .and_then(|s| self.doc.find_child(s.player, "PlayerGui"))
-        else {
+        let Some(player) = self.play.as_ref().map(|s| s.player) else {
             return;
         };
         self.with_side(Side::Server, |rt, _, map| {
             for event in buttons {
-                let GuiEvent::Fire(client, name @ ("MouseButton1Down" | "MouseButton1Click"), args) = event else {
+                let GuiEvent::Fire(client, name, args) = event else {
                     continue;
                 };
+                if gui_button_event_code(name).is_none() {
+                    continue;
+                }
                 let Some(server) = map.c2s.get(&client).copied() else {
                     continue;
                 };
-                let owned_button = rt.world_mut().is_some_and(|w| {
-                    w.d().class_of(server).is_some_and(|class| doc::is_a(&class, "GuiButton"))
-                        && w.d().is_ancestor(gui, server)
+                let reachable = rt.world_mut().is_some_and(|w| {
+                    server_gui_button_reachable(w.d(), server, player)
                 });
-                if owned_button {
+                if reachable {
                     let args = args.into_iter().filter_map(|arg| match arg {
                         GuiArg::Num(n) => Some(Value::Number(n)),
                         _ => None,
@@ -10661,7 +10834,7 @@ impl Game {
         let touch_input = self.play.as_mut().map(|s| std::mem::take(&mut s.game.touch_input)).unwrap_or_default();
         let touch_mode = self.touch_mode();
         let server_buttons = gui_events.iter()
-            .filter(|event| matches!(event, GuiEvent::Fire(_, "MouseButton1Down" | "MouseButton1Click", _)))
+            .filter(|event| matches!(event, GuiEvent::Fire(_, name, _) if gui_button_event_code(name).is_some()))
             .cloned()
             .collect();
         let gui_service = self
@@ -13141,6 +13314,80 @@ mod client_start_order_tests {
         assert_eq!(client_flags(&mut game), "true false false true Gamepad");
     }
 
+    /// A local session (offline project / temporal / standalone)
+    /// presents a published identity: CreatorId is the local player,
+    /// never the unpublished 0 that makes generic settings systems
+    /// apply changes without saving. A cloud origin still wins, and
+    /// without a local creator nothing is invented.
+    #[test]
+    fn local_session_presents_published_creator_identity() {
+        use rbx_dom_weak::types::Variant;
+        use rustudio_core::doc::Document;
+        let creator = |doc: &Document| match doc.prop(doc.dom.root_ref(), "CreatorId") {
+            Some(Variant::Int64(n)) => n,
+            _ => 0,
+        };
+        let mut doc = Document::new_place();
+        super::set_place_ids(&mut doc, None, Some(4242));
+        assert_eq!(creator(&doc), 4242);
+        let mut doc = Document::new_place();
+        super::set_place_ids(&mut doc, None, None);
+        assert_eq!(creator(&doc), 0);
+        // Live ids (standalone host) plus the local creator.
+        let mut doc = Document::new_place();
+        super::set_place_ids(&mut doc, Some((99, 7)), Some(4242));
+        assert_eq!(creator(&doc), 4242);
+        assert_eq!(doc.prop(doc.dom.root_ref(), "PlaceId"), Some(Variant::Int64(7)));
+        assert_eq!(doc.prop(doc.dom.root_ref(), "GameId"), Some(Variant::Int64(99)));
+    }
+
+    /// Closing the window mid-Play (close_session_blocking, the exit
+    /// path) runs BindToClose, so a settings save made there lands in
+    /// the pinned savefile instead of being dropped with the session.
+    /// The session also presents a nonzero CreatorId, so the generic
+    /// save gate (`CreatorId ~= 0` and a successful DataStore probe)
+    /// passes in a local session.
+    #[test]
+    fn exit_close_runs_bind_to_close_and_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustudio_ds_exit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        rustudio_engine::standalone::set_datastore_savefile_dir(Some(dir.clone()));
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.start_play(RunMode::Play, &mut (), false, None);
+        assert!(game.is_playing());
+        let err = game.run_luau(
+            Side::Server,
+            "assert(game.CreatorId ~= 0, 'local session CreatorId is 0') \
+             local ds = game:GetService('DataStoreService'):GetDataStore('SettingsStore') \
+             local ok = pcall(function() return ds:GetAsync('probe') end) \
+             assert(ok, 'DataStore probe failed') \
+             game:BindToClose(function() ds:SetAsync('Settings', { speed = 5 }) end)",
+        );
+        assert_eq!(err, None);
+        tick(&mut game, 10);
+        game.close_session_blocking(&mut ());
+        assert!(!game.is_playing());
+        rustudio_engine::standalone::set_datastore_savefile_dir(None);
+        let saved: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .collect();
+        assert!(
+            saved.iter().any(|t| t.contains("\"speed\":5")),
+            "BindToClose save persisted: {saved:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A character a script made without a Humanoid leaves with its player too.
     #[test]
     fn a_character_without_a_humanoid_goes_with_its_player() {
@@ -14069,6 +14316,113 @@ mod client_start_order_tests {
             game.run_luau(Side::Server, r#"assert(table.concat(_G.events, ";") == "12,34;clicked")"#),
             None,
         );
+    }
+
+    /// A Workspace SurfaceGui button's server Script hears the replicated
+    /// legacy mouse events, while Activated
+    /// and friends stay client-only and buttons the player was never
+    /// shown (StarterGui, CoreGui, hidden) are dropped.
+    #[test]
+    fn workspace_surface_gui_clicks_reach_server_scripts() {
+        use rbx_dom_weak::types::{Ref, Variant};
+        use rustudio_engine::gui::{GuiArg, GuiEvent};
+
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let ws = game.doc.find_child(root, "Workspace").unwrap();
+        let script = |src: &str| {
+            InstanceBuilder::new("Script").with_property("Source", src.to_string())
+        };
+        let panel = game.doc.dom.insert(ws, InstanceBuilder::new("Part").with_child(
+            InstanceBuilder::new("SurfaceGui")
+                .with_property("Active", Variant::Bool(true))
+                .with_child(
+                    InstanceBuilder::new("TextButton")
+                        .with_name("Key")
+                        .with_child(script(r#"
+                            _G.events = {}
+                            local b = script.Parent
+                            b.MouseButton1Down:Connect(function(x, y) table.insert(_G.events, "down" .. x .. "," .. y) end)
+                            b.MouseButton1Up:Connect(function() table.insert(_G.events, "up") end)
+                            b.MouseButton1Click:Connect(function() table.insert(_G.events, "click") end)
+                            b.MouseButton2Down:Connect(function() table.insert(_G.events, "down2") end)
+                            b.MouseButton2Click:Connect(function() table.insert(_G.events, "click2") end)
+                            b.MouseButton2Up:Connect(function() table.insert(_G.events, "up2") end)
+                            b.Activated:Connect(function() table.insert(_G.events, "activated") end)
+                            b.MouseEnter:Connect(function() table.insert(_G.events, "enter") end)
+                            b.InputBegan:Connect(function() table.insert(_G.events, "began") end)
+                        "#)),
+                )
+                .with_child(
+                    InstanceBuilder::new("TextButton")
+                        .with_name("Hidden")
+                        .with_property("Visible", Variant::Bool(false))
+                        .with_child(script(
+                            "script.Parent.MouseButton1Click:Connect(function() _G.hidden = true end)",
+                        )),
+                ),
+        ));
+        // A button that only exists in StarterGui (never shown as-is).
+        let sg = game.doc.find_child(root, "StarterGui").unwrap();
+        game.doc.dom.insert(sg, InstanceBuilder::new("SurfaceGui").with_child(
+            InstanceBuilder::new("TextButton").with_child(script(
+                "script.Parent.MouseButton1Click:Connect(function() _G.starter = true end)",
+            )),
+        ));
+        game.play_shows_client = false;
+        game.start_play_joined();
+        tick(&mut game, 6);
+        // Play replaces the document; refs from before it are stale.
+        let root = game.doc.dom.root_ref();
+        let ws = game.doc.find_child(root, "Workspace").unwrap();
+        let sg = game.doc.find_child(root, "StarterGui").unwrap();
+        let (key_client, hidden_client, starter_client) = {
+            let s = game.play.as_ref().unwrap();
+            let find = |name: &str| {
+                game.doc.dom.descendants_of(ws)
+                    .find(|i| i.class == "TextButton" && i.name == name)
+                    .map(|i| s.map.s2c[&i.referent()])
+            };
+            let starter = game.doc.dom.descendants_of(sg)
+                .find(|i| i.class == "TextButton")
+                .and_then(|i| s.map.s2c.get(&i.referent()).copied());
+            (find("Key").unwrap(), find("Hidden").unwrap(), starter)
+        };
+        let _ = panel;
+        let fire = |game: &mut Game, client: Ref, name: &'static str, args: Vec<GuiArg>| {
+            game.fire_server_gui_buttons(vec![GuiEvent::Fire(client, name, args)]);
+        };
+        fire(&mut game, key_client, "MouseEnter", vec![GuiArg::Num(1.0), GuiArg::Num(2.0)]);
+        fire(&mut game, key_client, "InputBegan", vec![]);
+        fire(&mut game, key_client, "MouseButton1Down", vec![GuiArg::Num(12.0), GuiArg::Num(34.0)]);
+        fire(&mut game, key_client, "MouseButton1Up", vec![GuiArg::Num(12.0), GuiArg::Num(34.0)]);
+        fire(&mut game, key_client, "MouseButton1Click", vec![]);
+        fire(&mut game, key_client, "Activated", vec![]);
+        fire(&mut game, key_client, "MouseButton2Down", vec![GuiArg::Num(12.0), GuiArg::Num(34.0)]);
+        fire(&mut game, key_client, "MouseButton2Up", vec![GuiArg::Num(12.0), GuiArg::Num(34.0)]);
+        fire(&mut game, key_client, "MouseButton2Click", vec![]);
+        fire(&mut game, hidden_client, "MouseButton1Click", vec![]);
+        if let Some(starter) = starter_client {
+            fire(&mut game, starter, "MouseButton1Click", vec![]);
+        }
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                assert(table.concat(_G.events, ";") == "down12,34;up;click;down2;up2;click2",
+                    table.concat(_G.events, ";"))
+                assert(_G.hidden == nil and _G.starter == nil)
+            "#),
+            None,
+        );
+        // Wire codes round-trip and keep the old Down / Click meanings.
+        for (name, code) in [
+            ("MouseButton1Down", 0), ("MouseButton1Click", 1), ("MouseButton1Up", 2),
+            ("MouseButton2Down", 3), ("MouseButton2Click", 4), ("MouseButton2Up", 5),
+        ] {
+            assert_eq!(super::gui_button_event_code(name), Some(code));
+            assert_eq!(super::gui_button_event_name(code), Some(name));
+        }
+        assert_eq!(super::gui_button_event_code("Activated"), None);
+        assert_eq!(super::gui_button_event_name(6), None);
     }
 
     /// Studio Play (measured): ReplicatedFirst, then StarterPlayerScripts

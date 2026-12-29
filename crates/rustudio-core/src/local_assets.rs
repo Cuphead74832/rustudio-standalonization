@@ -980,6 +980,7 @@ mod tests {
     }
 
     fn fixture() -> Document {
+        let _project = assets::offline_project_test_guard();
         let mut doc = Document::new_place();
         let png = include_bytes!("../../../assets/icons/rustudio-32.png");
         for (name, bytes, target) in [

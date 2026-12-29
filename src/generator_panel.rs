@@ -120,7 +120,13 @@ pub struct MaterialTile {
     pub sample: MaterialSample,
     pub pbr_maps: MaterialPreviewMaps,
     pub uploaded: Option<(String, MaterialSample, Option<Ref>)>,
-    pub registered_temp: bool,
+    /// Preview map URIs in color/normal/metalness/roughness order:
+    /// `rbxtemp://` normally, `rbxassetid://` random project ids in an
+    /// offline project (maps copied into its `assets/` first).
+    pub preview_uris: [Option<String>; 4],
+    /// The offline-project assets folder `preview_uris` were minted
+    /// for (`None` inside: a normal project; outer `None`: not yet).
+    pub registered_for: Option<Option<std::path::PathBuf>>,
 }
 
 /// One prompt generation group in the Material Generator Browser (`CellGroup`).
@@ -398,7 +404,8 @@ impl GeneratorPanel {
                     } else {
                         None
                     },
-                    registered_temp: false,
+                    preview_uris: [None, None, None, None],
+                    registered_for: None,
                 }
             })
             .collect();
@@ -639,31 +646,35 @@ impl Editor {
     // -----------------------------------------------------------------------
 
     fn register_tile_temp_maps(&mut self, op_id: &str, sample_idx: usize) {
+        // Offline project: maps are copied into its assets/ folder
+        // under random ids FIRST, and the preview variant then names
+        // rbxassetid:// ids that load from the folder (and survive a
+        // save made while previewing). Normal project: rbxtemp:// as
+        // before. Re-register when the open project changes.
+        let project = rustudio_core::assets::offline_project_assets_dir();
         let Some(tile) = self.generator.find_tile_mut(op_id, sample_idx) else {
             return;
         };
-        if tile.registered_temp {
+        if tile.registered_for.as_ref() == Some(&project) {
             return;
         }
-        if let Some(b) = tile.pbr_maps.color.clone() {
-            rustudio_core::assets::register_generated(&temp_map_uri(op_id, sample_idx, "color"), b);
+        let channels = [
+            ("color", tile.pbr_maps.color.clone()),
+            ("normal", tile.pbr_maps.normal.clone()),
+            ("metalness", tile.pbr_maps.metalness.clone()),
+            ("roughness", tile.pbr_maps.roughness.clone()),
+        ];
+        for (i, (channel, bytes)) in channels.into_iter().enumerate() {
+            tile.preview_uris[i] = bytes.and_then(|b| {
+                if let Some(uri) = rustudio_core::assets::register_offline_project_asset(&b) {
+                    return Some(uri);
+                }
+                let uri = temp_map_uri(op_id, sample_idx, channel);
+                rustudio_core::assets::register_generated(&uri, b);
+                Some(uri)
+            });
         }
-        if let Some(b) = tile.pbr_maps.normal.clone() {
-            rustudio_core::assets::register_generated(&temp_map_uri(op_id, sample_idx, "normal"), b);
-        }
-        if let Some(b) = tile.pbr_maps.metalness.clone() {
-            rustudio_core::assets::register_generated(
-                &temp_map_uri(op_id, sample_idx, "metalness"),
-                b,
-            );
-        }
-        if let Some(b) = tile.pbr_maps.roughness.clone() {
-            rustudio_core::assets::register_generated(
-                &temp_map_uri(op_id, sample_idx, "roughness"),
-                b,
-            );
-        }
-        tile.registered_temp = true;
+        tile.registered_for = Some(project);
     }
 
     /// Restores all parts that were live-previewing an un-uploaded swatch and
@@ -716,9 +727,6 @@ impl Editor {
             return;
         };
 
-        // Ensure rbxtemp:// maps are registered for this tile.
-        self.register_tile_temp_maps(&op_id, sample_idx);
-
         let selected_parts: Vec<Ref> = self
             .game
             .doc
@@ -740,9 +748,14 @@ impl Editor {
             return;
         }
 
+        // Maps land in the offline project's assets/ (or the session
+        // store) before the preview variant names them below.
+        self.register_tile_temp_maps(&op_id, sample_idx);
+
         let Some((_, tile)) = self.generator.find_tile(&op_id, sample_idx) else {
             return;
         };
+        let preview_uris = tile.preview_uris.clone();
         let has_color = tile.pbr_maps.color.is_some();
         let has_normal = tile.pbr_maps.normal.is_some();
         let has_metal = tile.pbr_maps.metalness.is_some();
@@ -767,8 +780,8 @@ impl Editor {
         let spt = self.generator.mat_studs_per_tile.clamp(0.5, 100.0);
 
         let key = format!(
-            "{op_id}:{sample_idx}:{base_enum_id}:{pat_id}:{:.2}:{:?}",
-            spt, selected_parts
+            "{op_id}:{sample_idx}:{base_enum_id}:{pat_id}:{:.2}:{:?}:{:?}",
+            spt, selected_parts, preview_uris
         );
         if self.generator.mat_live_preview.last_key == key
             && self
@@ -821,10 +834,12 @@ impl Editor {
                     .insert(root, InstanceBuilder::new("MaterialService").with_name("MaterialService"))
             });
 
-        let color_uri = temp_map_uri(&op_id, sample_idx, "color");
-        let normal_uri = has_normal.then(|| temp_map_uri(&op_id, sample_idx, "normal"));
-        let metal_uri = has_metal.then(|| temp_map_uri(&op_id, sample_idx, "metalness"));
-        let rough_uri = has_rough.then(|| temp_map_uri(&op_id, sample_idx, "roughness"));
+        let Some(color_uri) = preview_uris[0].clone() else {
+            return;
+        };
+        let normal_uri = has_normal.then(|| preview_uris[1].clone()).flatten();
+        let metal_uri = has_metal.then(|| preview_uris[2].clone()).flatten();
+        let rough_uri = has_rough.then(|| preview_uris[3].clone()).flatten();
 
         let var_ref = match self
             .generator
@@ -958,7 +973,8 @@ impl Editor {
                                     sample,
                                     pbr_maps,
                                     uploaded: None,
-                                    registered_temp: false,
+                                    preview_uris: [None, None, None, None],
+                                    registered_for: None,
                                 });
                             }
                             self.generator.mat_groups.insert(

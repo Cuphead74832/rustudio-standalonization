@@ -370,6 +370,12 @@ fn import_3d(lua: &Lua, path: &std::path::Path, rig: bool, _extra: &Value) -> Re
     };
     let r = rustudio_engine::runtime::ext::load_fbx(lua, id, &bytes).map_err(|e| e.to_string())?;
     if let Ok(mut w) = world(lua) {
+        // The rig is still parentless: in an offline project its meshes
+        // and textures go into the project's assets/ under random ids
+        // now, so the plugin parenting it into the place never inserts
+        // a rbxtemp:// reference. (A cloud FBX asset loaded at runtime
+        // keeps the shared rbxtemp ids; its source asset is crawled.)
+        rustudio_core::asset_import::localize_imported_refs(&mut w.dm().dom, &[r]);
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
             i.name = name;

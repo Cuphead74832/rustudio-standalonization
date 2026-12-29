@@ -5,7 +5,11 @@
 //! `.mp3`, `.ogg`, `.wav`, `.flac`) into a `WeakDom` ready to paste into a
 //! place, registering generated mesh/texture/audio payloads under
 //! `rbxtemp://rustudio/import/...` so they work identically across desktop
-//! (Windows, Linux, macOS), native iOS, and Web (`wasm32`).
+//! (Windows, Linux, macOS), native iOS, and Web (`wasm32`). In an offline
+//! project the payloads go into the project's `assets/` folder first,
+//! under random ids, and the properties name `rbxassetid://<id>` instead,
+//! so they load from the project folder after import, reopen, Play and
+//! standalone export; a normal project is unchanged.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -67,10 +71,89 @@ pub(crate) const IMPORT_PREFIX: &str = "rbxtemp://rustudio/import/";
 
 /// A process-local counter would let the first import after a restart replace
 /// geometry from a different saved place. Bind each URI to its exact bytes.
+///
+/// Offline project: the bytes are written into the project's `assets/`
+/// folder (and the resolver primed) BEFORE the URI exists, so no
+/// instance is ever inserted naming a `rbxtemp://` intermediate and the
+/// asset loads from the folder the moment it lands in the tree. Every
+/// import entry point funnels through here — FBX/glTF/OBJ/.mesh meshes
+/// and their textures and PBR maps, images, audio, zip contents — as do
+/// the editor's file picker, drag-drop, Asset Manager local import, MCP
+/// `import_asset` and the assistant's generated-mesh import, which all
+/// call the `import_local_*` functions below.
 fn register_uri(slot: &str, bytes: Vec<u8>) -> String {
+    if let Some(uri) = assets::register_offline_project_asset(&bytes) {
+        return uri;
+    }
     let uri = format!("{IMPORT_PREFIX}{}/{slot}", blake3::hash(&bytes));
     assets::register_generated(&uri, bytes);
     uri
+}
+
+/// Session-local ids other import paths mint (a plugin FBX rig, a
+/// material-generator preview) whose bytes are in the generated store.
+const GENERATED_IMPORT_PREFIXES: &[&str] = &[
+    IMPORT_PREFIX,
+    "rbxtemp://rustudio/fbx/",
+    "rbxtemp://rustudio/matgen/",
+];
+
+fn generated_import_uri(value: &Variant) -> Option<&str> {
+    let uri = match value {
+        Variant::ContentId(id) => id.as_str(),
+        Variant::Content(content) => content.as_uri()?,
+        Variant::String(s) => s.as_str(),
+        _ => return None,
+    };
+    GENERATED_IMPORT_PREFIXES
+        .iter()
+        .any(|p| uri.starts_with(p))
+        .then_some(uri)
+}
+
+/// Rewrites session-local import references under `roots` to offline
+/// project assets: each referenced payload is copied into the project's
+/// `assets/` folder under a random id first, then the property (legacy
+/// and `Content` twins alike) is set to `rbxassetid://<id>`. Covers
+/// references an import did not mint itself — an imported `.rbxm` model
+/// carrying embedded `rbxtemp://rustudio/import/...` payloads, a plugin
+/// FBX rig, a generated model's embedded payloads. No-op without an
+/// offline project (normal projects keep `rbxtemp://`), and a reference
+/// whose bytes are not on this device is left as it was. Call before
+/// the instances are inserted into the place, so nothing in the tree
+/// ever names the temporary id. Returns how many distinct payloads
+/// were localized.
+pub fn localize_imported_refs(dom: &mut WeakDom, roots: &[Ref]) -> usize {
+    if assets::offline_project_assets_dir().is_none() {
+        return 0;
+    }
+    let mut mapped: HashMap<String, String> = HashMap::new();
+    let refs: Vec<Ref> = roots
+        .iter()
+        .flat_map(|&r| dom.descendants_of(r).map(|i| i.referent()).collect::<Vec<_>>())
+        .collect();
+    for r in refs {
+        let Some(inst) = dom.get_by_ref_mut(r) else { continue };
+        for value in inst.properties.values_mut() {
+            let Some(uri) = generated_import_uri(value).map(str::to_string) else {
+                continue;
+            };
+            let Some(new_uri) = mapped.get(&uri).cloned().or_else(|| {
+                let bytes = assets::generated(&uri)?;
+                let new_uri = assets::register_offline_project_asset(&bytes)?;
+                mapped.insert(uri.clone(), new_uri.clone());
+                Some(new_uri)
+            }) else {
+                continue;
+            };
+            *value = match value {
+                Variant::Content(_) => Variant::Content(Content::from_uri(new_uri.as_str())),
+                Variant::String(_) => Variant::String(new_uri),
+                _ => Variant::ContentId(ContentId::from(new_uri.as_str())),
+            };
+        }
+    }
+    mapped.len()
 }
 
 fn imported_uri(value: &Variant) -> Option<&str> {
@@ -189,7 +272,14 @@ pub fn import_local_bytes_with_siblings(
     target: TargetKind,
 ) -> Result<WeakDom, String> {
     let src = SiblingSource { base_dir, memory: siblings, memory_prefix: "" };
-    import_local_bytes_inner(filename, bytes, src, target, 0)
+    let mut dom = import_local_bytes_inner(filename, bytes, src, target, 0)?;
+    // Payloads this import minted already went into the offline
+    // project's `assets/` in `register_uri`; this catches references
+    // the file itself carried (an `.rbxm` model's embedded imports),
+    // still before the caller pastes anything into the place.
+    let roots = dom.root().children().to_vec();
+    localize_imported_refs(&mut dom, &roots);
+    Ok(dom)
 }
 
 fn import_local_bytes_inner(
@@ -2501,6 +2591,7 @@ mod tests {
 
     #[test]
     fn imports_obj_mesh_as_meshpart() {
+        let _project = assets::offline_project_test_guard();
         let obj = b"v 0 0 0\nv 2 0 0\nv 0 4 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n";
         let dom = import_local_bytes("Triangle.obj", obj, None, TargetKind::Workspace).unwrap();
         let mp = dom.descendants().find(|i| i.class == "MeshPart").expect("MeshPart");
@@ -2512,6 +2603,7 @@ mod tests {
 
     #[test]
     fn imported_fbx_survives_reopening_without_session_assets() {
+        let _project = assets::offline_project_test_guard();
         let bytes = fbx::sample([230., 170., 110.], [0., 130., 0.]);
         let model = import_local_bytes("Box.fbx", &bytes, None, TargetKind::Workspace).unwrap();
         let mut place = doc::Document::new_place();
@@ -2535,6 +2627,7 @@ mod tests {
 
     #[test]
     fn imported_mesh_records_are_scoped_and_verified() {
+        let _project = assets::offline_project_test_guard();
         let uri = register_uri("test.mesh", vec![1, 2, 3]);
         let mut place = doc::Document::new_place();
         let ws = place.workspace().unwrap();
@@ -2558,6 +2651,7 @@ mod tests {
 
     #[test]
     fn imports_glb_with_embedded_texture() {
+        let _project = assets::offline_project_test_guard();
         // Minimal 1-triangle GLB with embedded 1x1 PNG baseColorTexture.
         let mut png = Vec::new();
         let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([120, 40, 220, 255]));
@@ -2651,6 +2745,7 @@ mod tests {
 
     #[test]
     fn imports_image_and_audio_locally() {
+        let _project = assets::offline_project_test_guard();
         let mut png = Vec::new();
         let img = image::RgbaImage::from_pixel(4, 2, image::Rgba([255, 0, 0, 255]));
         image::DynamicImage::ImageRgba8(img)
@@ -2677,7 +2772,181 @@ mod tests {
     }
 
     #[test]
+    fn offline_project_import_writes_assets_first_with_random_ids() {
+        let _project = assets::offline_project_test_guard();
+        let root = std::env::temp_dir().join(format!(
+            "rustudio-offline-import-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assets_dir = root.join("assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        // A crawled asset and a user-placed one with an extension the
+        // store lookup used to miss: both must stay reachable, and
+        // neither id may be reused.
+        std::fs::write(assets_dir.join("12345"), b"crawled").unwrap();
+        std::fs::write(assets_dir.join("67890.flac"), b"fLaC-user-placed").unwrap();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                assets::set_offline_project_assets_dir(None);
+            }
+        }
+        let _reset = Reset;
+        assets::set_offline_project_assets_dir(Some(assets_dir.clone()));
+        assert_eq!(
+            assets::cached_bytes("rbxassetid://67890", None).unwrap(),
+            b"fLaC-user-placed",
+            "assets/<id> resolves regardless of extension"
+        );
+
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 200, 30, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let obj: &[u8] = b"mtllib tri.mtl\nv 0 0 0\nv 2 0 0\nv 0 4 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n";
+        let siblings = HashMap::from([
+            ("tri.mtl".to_string(), b"newmtl m\nKd 1 1 1\nmap_Kd skin.png\n".to_vec()),
+            ("skin.png".to_string(), png.clone()),
+        ]);
+        // Mesh + texture in one import. Nothing is inserted anywhere
+        // yet: the files must already be in assets/ (assets first,
+        // properties second, no rbxtemp intermediate in the tree).
+        let dom = import_local_bytes_with_siblings(
+            "Tri.obj",
+            obj,
+            None,
+            Some(&siblings),
+            TargetKind::Workspace,
+        )
+        .unwrap();
+        let mp = dom.descendants().find(|i| i.class == "MeshPart").unwrap();
+        let prop = |name: &str| {
+            doc::content_string(mp.properties.get(&name.into()).cloned()).unwrap()
+        };
+        let (mesh_uri, tex_uri) = (prop("MeshId"), prop("TextureID"));
+        assert_eq!(prop("MeshContent"), mesh_uri);
+        assert_eq!(prop("TextureContent"), tex_uri);
+        for inst in dom.descendants() {
+            for value in inst.properties.values() {
+                let text = format!("{value:?}");
+                assert!(!text.contains("rbxtemp"), "{}: {text}", inst.class);
+            }
+        }
+        let id_of = |uri: &str| {
+            uri.strip_prefix("rbxassetid://")
+                .unwrap_or_else(|| panic!("not a project asset id: {uri}"))
+                .parse::<u64>()
+                .unwrap()
+        };
+        let (mesh_id, tex_id) = (id_of(&mesh_uri), id_of(&tex_uri));
+        assert!(mesh_id >= assets::IMPORTED_ASSET_ID_MIN && tex_id >= assets::IMPORTED_ASSET_ID_MIN);
+        assert_ne!(mesh_id, tex_id);
+        assert_eq!(std::fs::read(assets_dir.join(mesh_id.to_string())).unwrap(), obj);
+        assert_eq!(std::fs::read(assets_dir.join(tex_id.to_string())).unwrap(), png);
+        // Primed: loadable by id before insertion, mesh format intact.
+        assert_eq!(assets::cached_bytes(&mesh_uri, None).unwrap(), obj);
+        assert_eq!(mesh::parse(&assets::cached_bytes(&mesh_uri, None).unwrap()).unwrap().positions.len(), 3);
+        assert_eq!(assets::cached_bytes(&tex_uri, None).unwrap(), png);
+
+        // Same content again: deduped to the same ids, no new files.
+        let before = std::fs::read_dir(&assets_dir).unwrap().count();
+        let again = import_local_bytes_with_siblings(
+            "Tri.obj",
+            obj,
+            None,
+            Some(&siblings),
+            TargetKind::Workspace,
+        )
+        .unwrap();
+        let mp2 = again.descendants().find(|i| i.class == "MeshPart").unwrap();
+        assert_eq!(
+            doc::content_string(mp2.properties.get(&"MeshId".into()).cloned()).unwrap(),
+            mesh_uri
+        );
+        assert_eq!(std::fs::read_dir(&assets_dir).unwrap().count(), before);
+
+        // The FBX path that used to mint rbxtemp://.../fbx_1.mesh: the
+        // encoded binary mesh lands in assets/ byte-for-byte and the
+        // loader sniffs it back by id.
+        let fbx_bytes = fbx::sample([230., 170., 110.], [0., 130., 0.]);
+        let fdom = import_local_bytes("Box.fbx", &fbx_bytes, None, TargetKind::Workspace).unwrap();
+        let fpart = fdom.descendants().find(|i| i.class == "MeshPart").unwrap();
+        let furi =
+            doc::content_string(fpart.properties.get(&"MeshId".into()).cloned()).unwrap();
+        let fbytes = std::fs::read(assets_dir.join(id_of(&furi).to_string())).unwrap();
+        assert!(fbytes.starts_with(b"version "), "fbx mesh format preserved");
+        assert_eq!(mesh::parse(&fbytes).unwrap().positions.len(), 36);
+        assert_eq!(assets::cached_bytes(&furi, None).unwrap(), fbytes);
+
+        // Image and audio imports take the same path.
+        let idom = import_local_bytes("Banner.png", &png, None, TargetKind::Workspace).unwrap();
+        let decal = idom.descendants().find(|i| i.class == "Decal").unwrap();
+        assert_eq!(
+            doc::content_string(decal.properties.get(&"Texture".into()).cloned()).unwrap(),
+            tex_uri,
+            "same image bytes dedupe across import kinds"
+        );
+        let mut wav = b"RIFF\x24\x00\x00\x00WAVEfmt ".to_vec();
+        wav.extend_from_slice(&[0u8; 32]);
+        let sdom = import_local_bytes("Click.wav", &wav, None, TargetKind::Workspace).unwrap();
+        let snd = sdom.descendants().find(|i| i.class == "Sound").unwrap();
+        let sid = doc::content_string(snd.properties.get(&"SoundId".into()).cloned()).unwrap();
+        assert_eq!(std::fs::read(assets_dir.join(id_of(&sid).to_string())).unwrap(), wav);
+
+        // An .rbxm model carrying an embedded rbxtemp payload (made in
+        // a normal project) localizes on import, deduping to the id
+        // the same bytes already have here.
+        assets::set_offline_project_assets_dir(None);
+        let normal = import_local_bytes("Banner.png", &png, None, TargetKind::Workspace).unwrap();
+        let decal = normal.descendants().find(|i| i.class == "Decal").unwrap();
+        assert!(
+            doc::content_string(decal.properties.get(&"Texture".into()).cloned())
+                .unwrap()
+                .starts_with("rbxtemp://rustudio/import/"),
+            "normal project unchanged"
+        );
+        let mut model_bytes = Vec::new();
+        doc::local_to_writer(&normal, &[decal.referent()], false, &mut model_bytes).unwrap();
+        assets::set_offline_project_assets_dir(Some(assets_dir.clone()));
+        let model = import_local_bytes("Banner.rbxm", &model_bytes, None, TargetKind::Workspace).unwrap();
+        let decal = model.descendants().find(|i| i.class == "Decal").unwrap();
+        // Decal's Texture migrates to ColorMap on decode; either view
+        // must name the project asset, never the embedded rbxtemp id.
+        let views: Vec<String> = decal
+            .properties
+            .values()
+            .filter_map(|v| doc::content_string(Some(v.clone())))
+            .collect();
+        assert!(views.iter().any(|v| v == &tex_uri), "{views:?}");
+        assert!(views.iter().all(|v| !v.contains("rbxtemp")), "{views:?}");
+
+        // Paste, save, reopen: the property survives and the bytes load
+        // from the folder alone (in-memory copy dropped, as on a fresh
+        // start / rescan).
+        let mut place = doc::Document::new_place();
+        place.try_paste_dom(dom, place.workspace().unwrap(), "Import");
+        let saved = place.encode_all(false).unwrap();
+        let reopened = doc::Document::from_place_bytes(&saved, "Tri".into()).unwrap();
+        let part = reopened.dom.descendants().find(|i| i.class == "MeshPart").unwrap();
+        assert_eq!(
+            doc::content_string(reopened.prop(part.referent(), "MeshId")).unwrap(),
+            mesh_uri
+        );
+        crate::studio_vfs::remove_rbx_asset(mesh_id);
+        crate::studio_vfs::remove_rbx_asset(tex_id);
+        assert_eq!(assets::cached_bytes(&mesh_uri, None).unwrap(), obj);
+        assert_eq!(assets::cached_bytes(&tex_uri, None).unwrap(), png);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn imports_glb_animation_as_keyframe_sequence() {
+        let _project = assets::offline_project_test_guard();
         let mut bin = Vec::new();
         // Accessor 0: 2 scalar timestamps [0.0, 0.5]
         for f in [0.0f32, 0.5] {
@@ -2914,6 +3183,7 @@ mod tests {
 
     #[test]
     fn imports_gltf_from_zip_and_siblings_and_reports_missing_buffers() {
+        let _project = assets::offline_project_test_guard();
         let mut png = Vec::new();
         let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([40, 120, 220, 255]));
         image::DynamicImage::ImageRgba8(img)
@@ -2969,6 +3239,7 @@ mod tests {
 
     #[test]
     fn import_fbx_rig_creates_bones_with_hierarchy_transforms_and_skinning() {
+        let _project = assets::offline_project_test_guard();
         let bytes = fbx::sample_rigged(false);
         let dom = import_local_bytes("Hero.fbx", &bytes, None, TargetKind::Workspace)
             .expect("import rigged FBX");
@@ -3040,6 +3311,7 @@ mod tests {
 
     #[test]
     fn import_fbx_multi_mesh_rig_welds_shared_skeleton() {
+        let _project = assets::offline_project_test_guard();
         let bytes = fbx::sample_rigged(true);
         let dom = import_local_bytes("Knight.fbx", &bytes, None, TargetKind::Workspace)
             .expect("import multi-mesh rigged FBX");

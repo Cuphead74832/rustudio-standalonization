@@ -1820,8 +1820,8 @@ impl Game {
                         s.game.reset_request = true;
                     }
                 }
-                GuestAction::GuiButton { button, click, args } => {
-                    let ev_name = if click { "MouseButton1Click" } else { "MouseButton1Down" };
+                GuestAction::GuiButton { button, event, args } => {
+                    let Some(ev_name) = super::gui_button_event_name(event) else { continue };
                     let gui_args = args
                         .into_iter()
                         .take(4)

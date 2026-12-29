@@ -5603,6 +5603,7 @@ fn apply_mobile_paste_events(events: &mut Vec<egui::Event>, paste_key_pressed: b
 
 impl eframe::App for RustudioApp {
     fn on_exit(&mut self) {
+        self.ed.close_play_blocking();
         #[cfg(not(target_arch = "wasm32"))]
         self.ed.flush_clip_scene();
         self.ed.flush_camera_state();

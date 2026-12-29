@@ -4044,8 +4044,8 @@ impl Guest {
             for (_, tool, by_parent) in std::mem::take(&mut s.server_equips) {
                 guest_actions.push(wire::GuestAction::EquipTool { tool, by_parent });
             }
-            for (button, click, args) in std::mem::take(&mut s.pending_guest_gui_buttons) {
-                guest_actions.push(wire::GuestAction::GuiButton { button, click, args });
+            for (button, event, args) in std::mem::take(&mut s.pending_guest_gui_buttons) {
+                guest_actions.push(wire::GuestAction::GuiButton { button, event, args });
             }
         }
         if !guest_actions.is_empty() {

@@ -141,6 +141,29 @@ mod imp {
         rng.gen_range(GENERATED_USER_ID_MIN..=GENERATED_USER_ID_MAX)
     }
 
+    /// Stable stand-in `game.CreatorId` for a profile with no default
+    /// UserId: derived only from the game identity in the payload, so
+    /// every copy (host, guest, server) presents the same creator and
+    /// no player's generated UserId collides with it in practice. A
+    /// locally hosted session overrides it with the host's identity
+    /// (see `creator_is_local_identity`); guests keep this one, so a
+    /// guest never looks like the game's owner.
+    fn derived_creator_id(game_id: u64, main_place_id: u64, game_name: &str, creator: &str) -> i64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in game_id
+            .to_le_bytes()
+            .iter()
+            .chain(main_place_id.to_le_bytes().iter())
+            .chain(game_name.as_bytes())
+            .chain(creator.as_bytes())
+        {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let span = (GENERATED_USER_ID_MAX - GENERATED_USER_ID_MIN + 1) as u64;
+        GENERATED_USER_ID_MIN + (h % span) as i64
+    }
+
     /// Where the default identity's UserId comes from at startup.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum UserIdSource {
@@ -650,10 +673,35 @@ mod imp {
                 std::env::set_var("RUSTUDIO_CONTENT_DIR", &contents);
             }
         }
+        // A profile with no GameId still emulates a published game:
+        // the main place stands in as the universe, so `game.GameId`
+        // is never the unpublished 0 (scripts gate saving on the
+        // published identity) and the DataStore savefile is scoped to
+        // this game instead of a shared scratch name. An existing
+        // scratch savefile is picked up by the data domain's legacy
+        // fallback load, so nothing already saved is orphaned.
+        let effective_game_id = if profile.game_id != 0 {
+            profile.game_id
+        } else {
+            main_place_id
+        };
+        let (creator_id, creator_is_local_identity) = if profile.default_user_id != 0 {
+            (profile.default_user_id, false)
+        } else {
+            (
+                derived_creator_id(
+                    effective_game_id,
+                    main_place_id,
+                    &profile.game_name,
+                    &profile.creator,
+                ),
+                true,
+            )
+        };
         rustudio_engine::runtime::domains::data::set_datastore_savefile_dir(Some(storage_dir.clone()));
         rustudio_engine::standalone::set_datastore_savefile_dir(Some(storage_dir.clone()));
         rustudio_engine::standalone::set_standalone(rustudio_engine::standalone::StandaloneConfig {
-            game_id: profile.game_id,
+            game_id: effective_game_id,
             place_ids: places.iter().map(|(id, _, _)| *id).collect(),
             teleport_mode: match profile.teleport_mode {
                 TeleportMode::HostTeleportsAll => EngineTeleportMode::HostTeleportsAll,
@@ -661,6 +709,8 @@ mod imp {
                 TeleportMode::MultiInstance => EngineTeleportMode::MultiInstance,
             },
             server_template: profile.template == TemplateKind::Server,
+            creator_id,
+            creator_is_local_identity,
         });
         let mut config = std::fs::read_to_string(storage_dir.join("standalone-config.json"))
             .ok()
@@ -697,7 +747,7 @@ mod imp {
                 profile.game_name.clone()
             },
             creator: profile.creator.clone(),
-            game_id: profile.game_id,
+            game_id: effective_game_id,
             main_place_id,
             default_identity: (username, display, default_user_id),
             allow_config_identity: profile.allow_config_identity,
@@ -1851,6 +1901,21 @@ mod imp {
             self.limbo.clear();
             self.closing.clear();
         }
+
+        /// Process exit while hosting: every instance closes
+        /// gracefully (BindToClose runs, so a final DataStore save
+        /// lands) instead of being dropped mid-session.
+        fn close_blocking(&mut self, rendered: &mut Game, host: &mut dyn GameHost) {
+            for mut inst in self.instances.drain(..) {
+                if let Some(mut game) = inst.game.take() {
+                    game.close_session_blocking(host);
+                } else if inst.id == self.rendered_id && rendered.is_playing() {
+                    rendered.close_session_blocking(host);
+                }
+            }
+            self.limbo.clear();
+            self.closing.clear();
+        }
     }
 
     // ------------------------------------------------------------ app
@@ -2198,6 +2263,32 @@ mod imp {
             self.leaving = false;
             self.screen = Screen::Menu;
             self.reset_doc(game, self.rt.main_place_id);
+        }
+
+        /// The window is closing. A locally hosted/offline session
+        /// closes gracefully (clients leave, BindToClose callbacks
+        /// run to their deadline) so settings a script saves on close
+        /// actually persist; a guest just disconnects (the server's
+        /// BindToClose is the server's business). Menu Leave already
+        /// closes this way over frames; this is the exit path, where
+        /// no frame follows.
+        pub fn on_exit(&mut self, game: &mut Game, host: &mut dyn GameHost) {
+            match self.kind {
+                Kind::Offline | Kind::Host => {
+                    if let Some(mut manager) = self.manager.take() {
+                        manager.close_blocking(game, host);
+                    }
+                    if game.is_playing() {
+                        game.close_session_blocking(host);
+                    }
+                }
+                Kind::Guest | Kind::GuestLocal => {
+                    if self.screen == Screen::InGame {
+                        self.to_menu(game, host);
+                    }
+                }
+                Kind::None => {}
+            }
         }
 
         fn start_offline(&mut self, game: &mut Game, host: &mut dyn GameHost) {
@@ -3530,6 +3621,15 @@ mod imp {
         }
 
         #[test]
+        fn derived_creator_id_is_stable_and_nonzero() {
+            let a = derived_creator_id(42, 7, "Game", "Maker");
+            assert_eq!(a, derived_creator_id(42, 7, "Game", "Maker"));
+            assert!((1_000_000_000..=9_999_999_999).contains(&a));
+            assert_ne!(a, derived_creator_id(43, 7, "Game", "Maker"));
+            assert_ne!(a, derived_creator_id(42, 8, "Game", "Maker"));
+        }
+
+        #[test]
         fn guest_teleport_paths_are_mutually_exclusive() {
             use GuestTeleportPath::*;
             // Connected guest, default mode: disconnect/reconnect
@@ -3727,6 +3827,8 @@ mod imp {
                         place_ids: vec![1, 22],
                         teleport_mode: EngineTeleportMode::MultiInstance,
                         server_template: !has_local,
+                        creator_id: 1,
+                        creator_is_local_identity: false,
                     },
                 );
                 let listener = Listener::bind_standalone(

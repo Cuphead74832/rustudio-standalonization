@@ -358,6 +358,13 @@ impl eframe::App for PlayerApp {
     }
 
     fn on_exit(&mut self) {
+        // Closing the window mid-game closes the session gracefully
+        // (BindToClose runs) so a final DataStore save persists,
+        // instead of dropping the session where it stood.
+        if let Some(mut standalone) = self.standalone.take() {
+            standalone.on_exit(&mut self.game, &mut self.host);
+            self.standalone = Some(standalone);
+        }
         rustudio_render::pipeline_cache::save(true);
         rustudio_core::telemetry::flush();
     }
