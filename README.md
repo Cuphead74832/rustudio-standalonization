@@ -154,10 +154,9 @@ Roblox's CDN, and that material ends up in the `contents` folder of an
 export. A standalone therefore cannot simply be bundled and handed out as if
 all of it were yours - another reason distribution is not permitted.
 
-### Protection (always on, no opt-outs)
+### Protection
 
-Protection is mandatory in every export; there are no checkboxes to turn it
-off.
+Protection is mandatory in every export.
 
 - Every `.rbxl` is **embedded in the exported binary**, scripts are
   **pre-compiled to bytecode with their source stripped**, and the payload
@@ -186,11 +185,6 @@ protected payload into it.
 | Linux | Client + Server | Supported |
 | macOS | Client, single-file `.app` only | **Unproven:** never built or run yet (see below) |
 | Android | Client APK (all architectures), no Server | **Unproven on device:** template compiles, not yet device-tested (see below) |
-
-There are **no Web standalones** (removed completely; already-exported
-`.html` games still run, and old Web export profiles migrate to Windows) and
-**no iOS standalone** platform. The upstream web studio and mobile studio
-apps are unaffected.
 
 Honest status notes, because compile success is not proof:
 
