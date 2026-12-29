@@ -2375,6 +2375,13 @@ impl Peer {
             let doc = s.other_doc.as_ref().ok_or("missing client replica")?;
             match packet {
                 ToHost::StandaloneHello { username, display_name, user_id } => {
+                    if rustudio_engine::standalone::guest_join_blocked(
+                        rustudio_engine::standalone::block_user_id_1(),
+                        false,
+                        user_id,
+                    ) {
+                        return Err("join blocked: UserId 1 (Block UserId 1)".into());
+                    }
                     // Applied to the slot by tick_host after the receive
                     // phase, before the held join creates the Player.
                     self.standalone_identity = Some((
@@ -2392,6 +2399,13 @@ impl Peer {
                     data_json,
                     reserved,
                 } => {
+                    if rustudio_engine::standalone::guest_join_blocked(
+                        rustudio_engine::standalone::block_user_id_1(),
+                        false,
+                        user_id,
+                    ) {
+                        return Err("join blocked: UserId 1 (Block UserId 1)".into());
+                    }
                     self.standalone_identity = Some((
                         username.chars().take(64).collect(),
                         display_name.chars().take(64).collect(),

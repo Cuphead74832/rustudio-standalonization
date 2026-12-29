@@ -60,22 +60,43 @@ fn is_powervr_ab_series_gpu(name: &str) -> bool {
     })
 }
 
+/// True for the bare `IMG8xxx` renderer naming some legacy PowerVR drivers
+/// report instead of a GE8xxx model (e.g. `IMG8322`, `IMG 8322` for a
+/// GE8322-class part on low-end Unisoc SoCs): an `img` token carrying, or
+/// followed by, a 4-digit model number starting with 8. Token-based so an
+/// unrelated name merely containing the letters does not match, and modern
+/// `IMG BXM-8-256`-style A/B-Series names (no 8xxx model) do not either.
+fn has_img8xxx_model(lower: &str) -> bool {
+    fn is_8xxx(digits: &str) -> bool {
+        digits.len() == 4 && digits.starts_with('8') && digits.bytes().all(|b| b.is_ascii_digit())
+    }
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens.iter().enumerate().any(|(i, tok)| {
+        tok.strip_prefix("img").is_some_and(is_8xxx)
+            || (*tok == "img" && tokens.get(i + 1).is_some_and(|next| is_8xxx(next)))
+    })
+}
+
 /// True when `name` identifies an Imagination PowerVR mobile GPU (legacy
-/// PowerVR Rogue / GE8xxx on budget MediaTek Helio devices, PowerVR A/B-Series
-/// such as BXM-8-256 on MediaTek Dimensity 7020/7025/7060, or newer
-/// Imagination DXT/E-Series GPUs such as Google Tensor G5/G6).
+/// PowerVR Rogue / GE8xxx / IMG8xxx on budget MediaTek Helio and Unisoc
+/// devices, PowerVR A/B-Series such as BXM-8-256 on MediaTek Dimensity
+/// 7020/7025/7060, or newer Imagination DXT/E-Series GPUs such as Google
+/// Tensor G5/G6).
 pub fn is_powervr_gpu(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.contains("powervr")
-        || lower.contains("rogue")
-        || lower.contains("ge8")
+        || is_powervr_rogue_gpu(&lower)
         || is_powervr_ab_series_gpu(&lower)
 }
 
 /// True when `name` identifies a legacy Imagination PowerVR Rogue / GE8xxx /
-/// GM9xxx / GX6xxx / SGX mobile GPU (e.g. PowerVR Rogue GE8320 on budget
-/// MediaTek Helio devices), as opposed to modern flagship Imagination GPUs
-/// such as Google Tensor G5/G6 (PowerVR DXT / E-Series).
+/// GM9xxx / GX6xxx / SGX / IMG8xxx mobile GPU (e.g. PowerVR Rogue GE8320 on
+/// budget MediaTek Helio devices, IMG8322 on low-end Unisoc SoCs), as
+/// opposed to modern Imagination GPUs: A/B-Series (BXM/BXE/BXS/BXT/AXE/AXM)
+/// and flagship DXT / E-Series parts such as Google Tensor G5/G6.
 pub fn is_powervr_rogue_gpu(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.contains("rogue")
@@ -83,6 +104,7 @@ pub fn is_powervr_rogue_gpu(name: &str) -> bool {
         || lower.contains("gm9")
         || lower.contains("gx6")
         || lower.contains("sgx")
+        || has_img8xxx_model(&lower)
 }
 
 /// True when `name` identifies an Imagination PowerVR Rogue or A/B-Series
@@ -150,6 +172,16 @@ pub fn mali_driver_release(driver_info: &str) -> Option<u32> {
 ///   Mali-G72 MP3 `v1.r20p0-01rel0`) return `VK_ERROR_FRAGMENTED_POOL` from
 ///  `vkAllocateDescriptorSets` on identical layouts, tripping `unreachable!`
 ///   in `wgpu-hal`'s descriptor pool allocator; their OpenGL ES 3.2 drivers work.
+/// - Legacy Imagination PowerVR Rogue / GE8xxx / GM9xxx / GX6xxx / SGX /
+///   IMG8xxx Vulkan drivers (e.g. PowerVR Rogue GE8300, IMG8322 on low-end
+///   Unisoc SoCs): the exported app died silently a few seconds after launch
+///   on such a phone even with the existing Rogue mitigations (no depth-clip
+///   control, timestamp queries or pipeline cache), so these take the same
+///   GLES fallback as legacy Adreno/Mali instead of more Vulkan workarounds.
+///   Modern A/B-Series (BXM/BXE/BXS/BXT/AXE/AXM) and DXT/E-Series parts stay
+///   on Vulkan: there is no failure evidence for them and their mitigations
+///   above are already in place, so blocklisting them would only lose the
+///   working Vulkan path.
 pub fn android_vulkan_blocklist_reason(info: &wgpu::AdapterInfo) -> Option<&'static str> {
     if info.backend != wgpu::Backend::Vulkan {
         return None;
@@ -176,6 +208,11 @@ pub fn android_vulkan_blocklist_reason(info: &wgpu::AdapterInfo) -> Option<&'sta
         if rel.is_some_and(|r| r <= 20) {
             return Some("legacy Mali r20p0 and earlier Vulkan drivers return VK_ERROR_FRAGMENTED_POOL");
         }
+    }
+    if is_powervr_rogue_gpu(&info.name) {
+        return Some(
+            "legacy PowerVR Rogue/GE8/GM9/GX6/SGX/IMG8xxx Vulkan driver dies silently shortly after launch",
+        );
     }
     None
 }
@@ -1483,6 +1520,34 @@ mod tests {
         let asked = required_limits(&big);
         assert_eq!(asked.max_sampled_textures_per_shader_stage, 24);
         assert_eq!(asked.max_texture_dimension_2d, 8192);
+
+        // A tiny downlevel adapter (low-end GLES/Vulkan): every asked limit
+        // is clamped to what it offers, so device creation cannot fail on a
+        // limit the adapter never had.
+        let mut tiny = wgpu::Limits::downlevel_defaults();
+        tiny.max_texture_dimension_2d = 2048;
+        tiny.max_texture_dimension_1d = 2048;
+        tiny.max_texture_dimension_3d = 256;
+        tiny.max_sampled_textures_per_shader_stage = 8;
+        tiny.max_bind_groups = 2;
+        tiny.max_bindings_per_bind_group = 64;
+        tiny.max_uniform_buffer_binding_size = 16 * 1024;
+        tiny.max_storage_buffer_binding_size = 16 * 1024;
+        tiny.max_vertex_buffers = 4;
+        tiny.max_color_attachments = 4;
+        // Coarser alignment than wgpu's defaults: the asked alignment must
+        // rise to the adapter's, not stay under it.
+        tiny.min_uniform_buffer_offset_alignment = 512;
+        tiny.min_storage_buffer_offset_alignment = 512;
+        let asked = required_limits(&tiny);
+        assert!(asked.check_limits(&tiny), "asked {asked:?} exceeds tiny adapter {tiny:?}");
+        assert_eq!(asked.max_texture_dimension_2d, 2048);
+        assert_eq!(asked.max_sampled_textures_per_shader_stage, 8);
+        assert!(asked.max_bind_groups <= tiny.max_bind_groups);
+        assert!(asked.max_bindings_per_bind_group <= tiny.max_bindings_per_bind_group);
+        assert!(asked.max_uniform_buffer_binding_size <= tiny.max_uniform_buffer_binding_size);
+        assert!(asked.min_uniform_buffer_offset_alignment >= tiny.min_uniform_buffer_offset_alignment);
+        assert!(asked.min_storage_buffer_offset_alignment >= tiny.min_storage_buffer_offset_alignment);
     }
 
     #[test]
@@ -1710,8 +1775,11 @@ mod tests {
         let dxt_vk = info("PowerVR DXT-48-1536", B::Vulkan, D::IntegratedGpu);
         let dxt_gl = info("PowerVR DXT-48-1536", B::Gl, D::IntegratedGpu);
         let sw = info("llvmpipe", B::Vulkan, D::Cpu);
-        // Vulkan must always beat GLES, including on PowerVR (Android EGL
-        // `create_window_surface` fails with BadSurface/BadAlloc on PowerVR).
+        // Ranking alone prefers Vulkan over GLES, including on PowerVR;
+        // legacy Rogue-class parts never reach this comparison on Android,
+        // where the selector blocklists their Vulkan adapter outright
+        // (`android_vulkan_blocklist_reason`) and the GL-only fallback
+        // instance is created only after the Vulkan surface is dropped.
         assert!(adapter_rank(&pvr_vk, false, None) < adapter_rank(&pvr_gl, false, None));
         assert!(adapter_rank(&dxt_vk, false, None) < adapter_rank(&dxt_gl, false, None));
         assert!(adapter_rank(&pvr_gl, false, None) < adapter_rank(&sw, false, None));
@@ -1896,6 +1964,58 @@ mod tests {
                 android_vulkan_blocklist_reason(&vk).is_none(),
                 "{name} should remain on Vulkan"
             );
+        }
+    }
+
+    #[test]
+    fn android_vulkan_blocklist_skips_legacy_powervr_only() {
+        use wgpu::{Backend as B, DeviceType as D};
+        // Legacy Rogue-class parts (incl. the bare IMG8xxx naming) fall back
+        // to GLES on Vulkan; the same names on GLES are the fallback itself
+        // and must not be blocklisted.
+        for name in [
+            "PowerVR Rogue GE8300",
+            "PowerVR Rogue GE8320",
+            "PowerVR GE8322",
+            "Imagination GE8100",
+            "PowerVR GM9446",
+            "PowerVR GX6250",
+            "PowerVR SGX544",
+            "IMG8322",
+            "IMG 8322",
+            "IMG8300",
+        ] {
+            let vk = info(name, B::Vulkan, D::IntegratedGpu);
+            assert!(
+                android_vulkan_blocklist_reason(&vk).is_some(),
+                "{name} on Vulkan should fall back to GLES"
+            );
+            assert!(is_powervr_gpu(name), "{name} should read as PowerVR");
+            assert!(is_powervr_rogue_gpu(name), "{name} should read as legacy Rogue-class");
+            let gl = info(name, B::Gl, D::IntegratedGpu);
+            assert!(
+                android_vulkan_blocklist_reason(&gl).is_none(),
+                "{name} on GLES must not be blocklisted"
+            );
+        }
+
+        // Modern A/B-Series and DXT/E-Series stay on Vulkan (no failure
+        // evidence; their depth-clip/timestamp/pipeline-cache mitigations
+        // already apply), including IMG-prefixed A/B names.
+        for name in [
+            "PowerVR B-Series BXM-8-256",
+            "PowerVR BXM-8-256",
+            "IMG BXM-8-256",
+            "PowerVR BXE-4-32",
+            "PowerVR AXM-8-256",
+            "PowerVR DXT-48-1536",
+        ] {
+            let vk = info(name, B::Vulkan, D::IntegratedGpu);
+            assert!(
+                android_vulkan_blocklist_reason(&vk).is_none(),
+                "{name} should remain on Vulkan"
+            );
+            assert!(!is_powervr_rogue_gpu(name), "{name} is not legacy Rogue-class");
         }
     }
 

@@ -4,6 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -12,6 +13,18 @@ const RETENTION: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 const LOG_QUEUE_CAP: usize = 1024;
 
 static SESSION: OnceLock<Session> = OnceLock::new();
+/// Logcat-only mode (exported standalone games): the logger is
+/// installed so errors/warnings and startup phases reach logcat,
+/// but no session log file is ever created. `LOGCAT_ONLY_LOCKED`
+/// is set once the standalone payload is confirmed; before that
+/// (payload still being read) a studio boot may still upgrade to
+/// the full session-file logger via `init`.
+static LOGCAT_ONLY: AtomicBool = AtomicBool::new(false);
+static LOGCAT_ONLY_LOCKED: AtomicBool = AtomicBool::new(false);
+/// In logcat-only mode, full Info logging (instead of just
+/// errors/warnings plus `rustudio::android` phase markers) —
+/// only when the export profile's Debug logs setting is on.
+static LOGCAT_FULL_INFO: AtomicBool = AtomicBool::new(false);
 
 enum LogCmd {
     Record {
@@ -135,32 +148,100 @@ fn create_session() -> io::Result<Session> {
     })
 }
 
+fn install_logger() {
+    if ::log::set_logger(&DiagnosticLogger).is_ok() {
+        ::log::set_max_level(::log::LevelFilter::Info);
+    }
+}
+
 pub fn init() {
-    if SESSION.get().is_some() {
+    if SESSION.get().is_some() || LOGCAT_ONLY_LOCKED.load(Ordering::Acquire) {
+        // Already running, or an exported standalone locked us to
+        // logcat-only: never create a session log file for it.
         return;
     }
+    // Studio boot after the provisional early logcat logger:
+    // upgrade to the session file (logcat keeps working, the
+    // logger itself is already installed).
+    LOGCAT_ONLY.store(false, Ordering::Release);
     match create_session() {
         Ok(session) => {
             if SESSION.set(session).is_ok() {
-                if ::log::set_logger(&DiagnosticLogger).is_ok() {
-                    ::log::set_max_level(::log::LevelFilter::Info);
-                }
+                install_logger();
             }
         }
-        Err(error) => eprintln!("Could not create a diagnostic log: {error}"),
+        Err(error) => {
+            eprintln!("Could not create a diagnostic log: {error}");
+            // Android only: still install the logger so logcat
+            // keeps the errors even without a session file.
+            // Desktop behavior is unchanged.
+            #[cfg(target_os = "android")]
+            install_logger();
+        }
     }
+}
+
+/// Provisional logcat-only logger for the very start of
+/// `android_main`, before it is known whether this APK is the
+/// studio or an exported standalone game. Errors/warnings and
+/// `rustudio::android` phase markers reach logcat; no file is
+/// written. A later `init` (studio) upgrades to a session file,
+/// a later `init_logcat_only` (standalone) locks file logging
+/// off for the process.
+pub fn init_logcat_early() {
+    if SESSION.get().is_some() || LOGCAT_ONLY_LOCKED.load(Ordering::Acquire) {
+        return;
+    }
+    LOGCAT_ONLY.store(true, Ordering::Release);
+    install_logger();
+}
+
+/// Logcat-only logger for an exported standalone game: always
+/// installed (so GPU fallbacks and startup failures are visible
+/// in logcat under the `Rustudio` tag), never a session log
+/// file. The only log file an exported game may write is
+/// `standalone.log`, gated by the profile's Debug logs setting
+/// elsewhere; `debug_logs` here only widens logcat from
+/// errors/warnings + phase markers to full Info.
+pub fn init_logcat_only(debug_logs: bool) {
+    if SESSION.get().is_some() {
+        return;
+    }
+    LOGCAT_FULL_INFO.store(debug_logs, Ordering::Release);
+    LOGCAT_ONLY.store(true, Ordering::Release);
+    LOGCAT_ONLY_LOCKED.store(true, Ordering::Release);
+    install_logger();
+}
+
+/// Whether a record is kept, given the logging mode. Pure so
+/// the standalone filter is unit-testable off-device.
+fn record_enabled(level: ::log::Level, target: &str, logcat_only: bool, full_info: bool) -> bool {
+    let graphics = ["wgpu", "naga", "egui_wgpu", "eframe"]
+        .iter()
+        .any(|t| target.starts_with(t));
+    if logcat_only && !full_info {
+        // Exported game, Debug logs off: every error/warning
+        // (including the graphics stack's) plus the startup
+        // phase markers, nothing else.
+        return level <= ::log::Level::Warn && (target.starts_with("rustudio") || graphics)
+            || level == ::log::Level::Info && target == "rustudio::android";
+    }
+    level <= ::log::Level::Info && target.starts_with("rustudio")
+        // The graphics stack's warnings and errors: a lost device or a
+        // refused allocation is otherwise only a panic with no cause.
+        || level <= ::log::Level::Warn && graphics
 }
 
 struct DiagnosticLogger;
 
 impl ::log::Log for DiagnosticLogger {
     fn enabled(&self, metadata: &::log::Metadata<'_>) -> bool {
-        let target = metadata.target();
-        metadata.level() <= ::log::Level::Info && target.starts_with("rustudio")
-            // The graphics stack's warnings and errors: a lost device or a
-            // refused allocation is otherwise only a panic with no cause.
-            || metadata.level() <= ::log::Level::Warn
-                && ["wgpu", "naga", "egui_wgpu", "eframe"].iter().any(|t| target.starts_with(t))
+        record_enabled(
+            metadata.level(),
+            metadata.target(),
+            LOGCAT_ONLY.load(Ordering::Relaxed),
+            LOGCAT_FULL_INFO.load(Ordering::Relaxed),
+        )
     }
 
     fn log(&self, record: &::log::Record<'_>) {
@@ -170,8 +251,12 @@ impl ::log::Log for DiagnosticLogger {
         let text = record.args().to_string();
         #[cfg(target_os = "android")]
         write_android_logcat(record.level(), record.target(), &text);
+        // Telemetry is studio-only; an exported game (logcat-only
+        // mode) must never stream its logs anywhere.
         #[cfg(any(target_os = "android", target_os = "ios"))]
-        crate::android_telemetry::record_log(record.level(), record.target(), &text);
+        if !LOGCAT_ONLY.load(Ordering::Relaxed) {
+            crate::android_telemetry::record_log(record.level(), record.target(), &text);
+        }
         if let Some(session) = SESSION.get() {
             let urgent = record.level() <= ::log::Level::Warn;
             if let Some(tx) = session.tx.as_ref() {
@@ -295,6 +380,13 @@ fn write_record(writer: &mut BufWriter<File>, level: ::log::Level, target: &str,
 
 /// The panic hook can run while the logging lock is already held.
 pub(crate) fn panic_at(location: &str) {
+    // Logcat even with no session file (exported standalone).
+    #[cfg(target_os = "android")]
+    write_android_logcat(
+        ::log::Level::Error,
+        "rustudio::crash",
+        &format!("Panic at {location}; see crash report"),
+    );
     if let Some(session) = SESSION.get() {
         if let Ok(mut writer) = session.writer.try_lock() {
             write_record(
@@ -311,6 +403,8 @@ pub(crate) fn panic_at(location: &str) {
 /// Best-effort diagnostic line for a native crash (e.g. Windows SEH).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn fatal_note(note: &str) {
+    #[cfg(target_os = "android")]
+    write_android_logcat(::log::Level::Error, "rustudio::crash", note);
     if let Some(session) = SESSION.get() {
         if let Ok(mut writer) = session.writer.try_lock() {
             write_record(&mut writer, ::log::Level::Error, "rustudio::crash", note);
@@ -321,7 +415,27 @@ pub(crate) fn fatal_note(note: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_log_text;
+    use super::{record_enabled, sanitize_log_text};
+    use ::log::Level;
+
+    #[test]
+    fn logcat_only_filter_keeps_errors_and_phases() {
+        // Standalone, Debug logs off.
+        assert!(record_enabled(Level::Error, "rustudio::gpu", true, false));
+        assert!(record_enabled(Level::Warn, "wgpu_core::device", true, false));
+        assert!(record_enabled(Level::Warn, "egui_wgpu::renderer", true, false));
+        assert!(record_enabled(Level::Info, "rustudio::android", true, false));
+        assert!(!record_enabled(Level::Info, "rustudio::play", true, false));
+        assert!(!record_enabled(Level::Info, "wgpu_core", true, false));
+        assert!(!record_enabled(Level::Error, "some_other_crate", true, false));
+        // Standalone, Debug logs on: full Info like the studio.
+        assert!(record_enabled(Level::Info, "rustudio::play", true, true));
+        assert!(!record_enabled(Level::Debug, "rustudio::play", true, true));
+        // Studio session mode unchanged.
+        assert!(record_enabled(Level::Info, "rustudio::play", false, false));
+        assert!(record_enabled(Level::Warn, "naga::front", false, false));
+        assert!(!record_enabled(Level::Info, "naga::front", false, false));
+    }
 
     #[test]
     fn redacts_secrets_but_keeps_sanitized_urls() {

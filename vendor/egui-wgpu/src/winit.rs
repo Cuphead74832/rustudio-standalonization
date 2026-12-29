@@ -249,7 +249,11 @@ impl Painter {
             {
                 Some(cfg) => cfg,
                 None => {
-                    log::warn!("The surface isn't supported by this adapter; scheduling recreate");
+                    log::warn!(
+                        target: "rustudio::gpu",
+                        "The surface isn't supported by this adapter ({}); scheduling recreate",
+                        crate::adapter_info_summary(&render_state.adapter.get_info())
+                    );
                     surface_state.needs_recreate = true;
                     return false;
                 }
@@ -289,7 +293,11 @@ impl Painter {
                     .device
                     .poll(wgpu::PollType::wait_indefinitely());
                 if let Some(err) = try_configure(&surface_state.surface) {
-                    log::warn!("Surface::configure retry failed ({err}); scheduling surface recreate");
+                    log::warn!(
+                        target: "rustudio::gpu",
+                        "Surface::configure retry failed on {} ({err}); scheduling surface recreate",
+                        crate::adapter_info_summary(&render_state.adapter.get_info())
+                    );
                     surface_state.needs_recreate = true;
                     return false;
                 }
@@ -456,20 +464,44 @@ impl Painter {
                         Ok(surface) => self.add_surface(surface, viewport_id, size).await,
                         Err(err) => Err(err),
                     };
+                    // rustudio: `add_surface` returning Ok is not enough:
+                    // `install_surface`/`configure_surface` report a surface
+                    // with no usable format/present mode or a failed
+                    // `Surface::configure` only via `needs_recreate`, and
+                    // device/adapter/surface-format failures inside
+                    // `RenderState::create` as `Err`. Both must reach the
+                    // fallback instead of leaving an Ok broken surface that
+                    // recreate-loops on the same backend forever.
                     let configure_failed = self
                         .surfaces
                         .get(&viewport_id)
                         .is_some_and(|s| s.needs_recreate);
                     if primary_res.is_ok() && !configure_failed {
+                        if let Some(render_state) = self.render_state.as_ref() {
+                            log::info!(
+                                target: "rustudio::gpu",
+                                "Android GPU ready via {primary_name}: {}",
+                                crate::adapter_info_summary(&render_state.adapter.get_info())
+                            );
+                        }
                         return Ok(());
                     }
                     let reason = match &primary_res {
                         Err(err) => err.to_string(),
-                        Ok(()) => "Surface::configure failed".to_owned(),
+                        Ok(()) => "Surface::configure failed or surface has no usable format/present mode".to_owned(),
                     };
+                    // Name the primary adapter/backend/driver before dropping
+                    // it; when device creation itself failed there is no
+                    // render state yet and the adapter selector / device
+                    // retry loop already logged the adapter it rejected.
+                    let primary_adapter = self
+                        .render_state
+                        .as_ref()
+                        .map(|rs| crate::adapter_info_summary(&rs.adapter.get_info()))
+                        .unwrap_or_else(|| "no adapter (failed before render state)".to_owned());
                     log::warn!(
                         target: "rustudio::gpu",
-                        "Android {primary_name} initialization failed ({reason}); falling back to {fallback_name}"
+                        "Android {primary_name} initialization failed on {primary_adapter} ({reason}); falling back to {fallback_name}"
                     );
                     // Drop the primary surface & device before creating the fallback
                     // instance so the ANativeWindow is released cleanly.
@@ -481,8 +513,38 @@ impl Painter {
                         setup.instance_descriptor.backends = fallback_backend;
                     }
                     self.instance = self.config.wgpu_setup.new_instance().await;
-                    let surface = self.instance.create_surface(window)?;
+                    // Same panic-to-error conversion as the primary attempt:
+                    // a panicking fallback `create_surface` must surface as
+                    // an error, not kill the process silently.
+                    let surface = self.try_create_surface(window)?;
                     self.add_surface(surface, viewport_id, size).await?;
+                    if self
+                        .surfaces
+                        .get(&viewport_id)
+                        .is_some_and(|s| s.needs_recreate)
+                    {
+                        let fallback_adapter = self
+                            .render_state
+                            .as_ref()
+                            .map(|rs| crate::adapter_info_summary(&rs.adapter.get_info()))
+                            .unwrap_or_else(|| "no adapter (failed before render state)".to_owned());
+                        log::warn!(
+                            target: "rustudio::gpu",
+                            "Android {fallback_name} fallback surface is unusable on {fallback_adapter} (Surface::configure failed or no usable format/present mode)"
+                        );
+                        return Err(crate::WgpuError::CustomNativeAdapterSelectionError(
+                            format!(
+                                "Surface::configure failed on Android {fallback_name} fallback ({fallback_adapter})"
+                            ),
+                        ));
+                    }
+                    if let Some(render_state) = self.render_state.as_ref() {
+                        log::info!(
+                            target: "rustudio::gpu",
+                            "Android GPU ready via {fallback_name} fallback: {}",
+                            crate::adapter_info_summary(&render_state.adapter.get_info())
+                        );
+                    }
                     return Ok(());
                 }
                 #[cfg(target_os = "windows")]
@@ -703,39 +765,59 @@ impl Painter {
         height: u32,
         resizing: bool,
     ) {
-        let alpha_mode = {
-            // Panic: We use the same failure mode as `resize_and_generate_depth_texture_view_and_msaa_view`
-            let render_state = self
-                .render_state
-                .as_ref()
-                .expect("install_surface called before render_state initialization");
-            if self.support_transparent_backbuffer {
-                let supported_alpha_modes =
-                    surface.get_capabilities(&render_state.adapter).alpha_modes;
-                // Prefer pre multiplied over post multiplied!
-                if supported_alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
-                    wgpu::CompositeAlphaMode::PreMultiplied
-                } else if supported_alpha_modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied)
-                {
-                    wgpu::CompositeAlphaMode::PostMultiplied
-                } else {
-                    log::warn!(
-                        "Transparent window was requested, but the active wgpu surface does not support a `CompositeAlphaMode` with transparency."
-                    );
-                    wgpu::CompositeAlphaMode::Auto
-                }
+        // Panic: We use the same failure mode as `resize_and_generate_depth_texture_view_and_msaa_view`
+        let render_state = self
+            .render_state
+            .as_ref()
+            .expect("install_surface called before render_state initialization");
+        let capabilities = surface.get_capabilities(&render_state.adapter);
+        let alpha_mode = if self.support_transparent_backbuffer {
+            // Prefer pre multiplied over post multiplied!
+            if capabilities
+                .alpha_modes
+                .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
+            {
+                wgpu::CompositeAlphaMode::PreMultiplied
+            } else if capabilities
+                .alpha_modes
+                .contains(&wgpu::CompositeAlphaMode::PostMultiplied)
+            {
+                wgpu::CompositeAlphaMode::PostMultiplied
             } else {
+                log::warn!(
+                    "Transparent window was requested, but the active wgpu surface does not support a `CompositeAlphaMode` with transparency."
+                );
                 wgpu::CompositeAlphaMode::Auto
             }
+        } else {
+            wgpu::CompositeAlphaMode::Auto
         };
-        let present_modes = {
-            let render_state = self
-                .render_state
-                .as_ref()
-                .expect("install_surface called before render_state initialization");
-            surface.get_capabilities(&render_state.adapter).present_modes
-        };
+        let present_modes = capabilities.present_modes;
         log::info!("surface present modes: {present_modes:?}");
+        // rustudio, Android only: a surface the adapter cannot actually
+        // present through (no formats, the render state's target format not
+        // among them, or no present modes - `AutoVsync` still needs the Fifo
+        // mode it maps to) must read as `needs_recreate` here,
+        // deterministically, rather than relying on `Surface::configure`
+        // validation catching it: `set_window`'s Android backend fallback
+        // keys off that flag, and an Ok-but-unconfigurable surface would
+        // otherwise recreate-loop on the same backend. Checked even at zero
+        // size, where configure itself is deferred. Other platforms keep
+        // the previous configure-and-see behavior exactly.
+        let unusable = cfg!(target_os = "android")
+            && (capabilities.formats.is_empty()
+                || !capabilities.formats.contains(&render_state.target_format)
+                || present_modes.is_empty());
+        if unusable {
+            log::warn!(
+                target: "rustudio::gpu",
+                "surface unusable on {}: target format {:?}, surface formats {:?}, present modes {:?}; scheduling recreate",
+                crate::adapter_info_summary(&render_state.adapter.get_info()),
+                render_state.target_format,
+                capabilities.formats,
+                present_modes,
+            );
+        }
         self.surfaces.insert(
             viewport_id,
             SurfaceState {
@@ -747,11 +829,14 @@ impl Painter {
                 alpha_mode,
                 resizing,
                 last_resize_at: None,
-                needs_reconfigure: width == 0 || height == 0,
-                needs_recreate: false,
+                needs_reconfigure: !unusable && (width == 0 || height == 0),
+                needs_recreate: unusable,
                 painted_frames: 0,
             },
         );
+        if unusable {
+            return;
+        }
         let Some(width) = NonZeroU32::new(width) else {
             log::debug!("The window width was zero; skipping generate textures");
             return;

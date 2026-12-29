@@ -114,6 +114,10 @@ public class RustudioActivity extends NativeActivity {
     private volatile boolean isTestLoopLaunch = false;
     private volatile int testLoopScenario = 1;
 
+    private final Object alertLock = new Object();
+    private CountDownLatch alertLatch = null;
+    private AlertDialog alertDialog = null;
+
     private final Object fileDialogLock = new Object();
     private CountDownLatch fileDialogLatch = null;
     private volatile String fileDialogResult = null;
@@ -794,6 +798,9 @@ public class RustudioActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        // Never leave the native thread parked in showAlertBlocking
+        // while the activity goes away.
+        releaseBlockingAlert();
         stopKeepAliveService();
         // winit 0.30 ignores Android's MainEvent::Destroy, so calling
         // NativeActivity's super.onDestroy() deadlocks the UI thread forever in
@@ -2002,10 +2009,130 @@ public class RustudioActivity extends NativeActivity {
                     .setMessage(body != null ? body : "")
                     .setPositiveButton("OK", null)
                     .show();
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 Log.w(TAG, "showAlert failed", e);
+                showAlertToast(title, body);
             }
         });
+    }
+
+    /** Toast fallback when a dialog cannot be shown. UI thread only. */
+    private void showAlertToast(String title, String body) {
+        try {
+            String text = (title != null && !title.isEmpty() ? title + ": " : "")
+                    + (body != null ? body : "");
+            if (!text.isEmpty()) {
+                Toast.makeText(this, text, Toast.LENGTH_LONG).show();
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "showAlertToast failed", e);
+        }
+    }
+
+    private void releaseBlockingAlert() {
+        CountDownLatch latch;
+        AlertDialog dialog;
+        synchronized (alertLock) {
+            latch = alertLatch;
+            dialog = alertDialog;
+            alertLatch = null;
+            alertDialog = null;
+        }
+        if (dialog != null) {
+            try {
+                dialog.dismiss();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (latch != null) {
+            latch.countDown();
+        }
+    }
+
+    /**
+     * Startup-failure alert that blocks the calling (native) thread
+     * until the user taps OK, so android_main does not return and
+     * tear the activity down under the dialog. Must not be called
+     * on the UI thread; if it ever is, it degrades to showAlert
+     * instead of deadlocking. Also returns when the activity is
+     * finishing/destroyed, and falls back to a toast (then returns)
+     * if the dialog itself cannot be shown.
+     */
+    public void showAlertBlocking(String title, String body) {
+        Log.e("Rustudio", "showAlertBlocking: " + title + ": " + body);
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            Log.w(TAG, "showAlertBlocking on UI thread; not blocking");
+            showAlert(title, body);
+            return;
+        }
+        final CountDownLatch latch;
+        final boolean owner;
+        synchronized (alertLock) {
+            if (alertLatch != null) {
+                // One startup alert at a time; wait for the showing one.
+                latch = alertLatch;
+                owner = false;
+            } else {
+                latch = new CountDownLatch(1);
+                alertLatch = latch;
+                owner = true;
+            }
+        }
+        if (owner) runOnUiThread(() -> {
+            synchronized (alertLock) {
+                if (alertLatch != latch) {
+                    return; // already released (activity destroying)
+                }
+            }
+            try {
+                if (isFinishing() || isDestroyed()) {
+                    showAlertToast(title, body);
+                    releaseBlockingAlert();
+                    return;
+                }
+                AlertDialog dialog = new AlertDialog.Builder(this)
+                    .setTitle(title != null ? title : "Rustudio")
+                    .setMessage(body != null ? body : "")
+                    .setCancelable(false)
+                    .setPositiveButton("OK", (d, w) -> releaseBlockingAlert())
+                    .setOnDismissListener(d -> releaseBlockingAlert())
+                    .create();
+                synchronized (alertLock) {
+                    if (alertLatch != latch) {
+                        return;
+                    }
+                    alertDialog = dialog;
+                }
+                dialog.show();
+            } catch (Throwable e) {
+                Log.w(TAG, "showAlertBlocking failed", e);
+                showAlertToast(title, body);
+                // Hold the native thread a toast's lifetime so
+                // teardown does not kill the fallback unseen.
+                new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                    synchronized (alertLock) {
+                        if (alertLatch != latch) {
+                            return;
+                        }
+                    }
+                    releaseBlockingAlert();
+                }, 3500);
+            }
+        });
+        try {
+            // Poll as well as await: if the activity is destroyed
+            // without onDestroy releasing us (or the dialog never
+            // appeared), do not park the native thread forever.
+            while (!latch.await(500, TimeUnit.MILLISECONDS)) {
+                if (isFinishing() || isDestroyed()) {
+                    releaseBlockingAlert();
+                    break;
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            Log.w(TAG, "showAlertBlocking interrupted", e);
+        }
     }
 
     private File exportsBase() {

@@ -11,7 +11,11 @@
 # as assets/standalone-payload.bin, copies the game's contents
 # under assets/contents/ and its assets under
 # assets/contents/gameasseting/, patches the payload key slot in
-# every native lib, rewrites package/label to the game's, zipaligns,
+# every native lib, rewrites package/label to the game's, sets
+# android:debuggable from the profile's Debug logs choice (the
+# template manifest carries it explicitly as "false" so the
+# exporter has the attribute to flip; off/default stays false and
+# run-as is denied, on flips it to true for testing), zipaligns,
 # and signs with that computer's own per-installation key (generated
 # on first studio start, renewed inside its last year). No shared or
 # debug key ever signs an exported game. Booting the bare template
@@ -93,6 +97,15 @@ text = re.sub(r'package="[^"]*"', 'package="org.rustudio.standalone.template"', 
 text = re.sub(r'android:label="[^"]*"', 'android:label="Rustudio Standalone Template"', text)
 open(dst, "w").write(text)
 PY
+# The exporter flips android:debuggable in the binary manifest from
+# the profile's Debug logs choice, so the template must carry the
+# attribute explicitly, as "false" (the safe default: run-as denied
+# unless an export opts into Debug logs). Fail the template build
+# rather than ship a template that cannot honor that choice.
+grep -q 'android:debuggable="false"' "$STAGE/AndroidManifest.xml" || {
+  echo "error: template manifest has no android:debuggable=\"false\" on <application>; the exporter needs it to flip for Debug logs exports" >&2
+  exit 1
+}
 
 # 3. Launcher icons (exporter replaces them with the profile icon).
 for spec in "mdpi 48" "hdpi 64" "xhdpi 128" "xxhdpi 128" "xxxhdpi 256"; do

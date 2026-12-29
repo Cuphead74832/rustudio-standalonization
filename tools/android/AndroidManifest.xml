@@ -20,7 +20,13 @@
     <uses-feature android:name="android.hardware.vulkan.level" android:version="0" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
+    <!-- debuggable=false explicitly: exported games stay closed to
+         run-as/debugger access unless the export profile's Debug
+         logs option is on, in which case the exporter flips this
+         attribute to true in the binary manifest. It must stay
+         present (and false) here so the attribute exists to flip. -->
     <application
+        android:debuggable="false"
         android:label="Rustudio"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"

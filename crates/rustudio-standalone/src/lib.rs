@@ -220,6 +220,12 @@ fn mandatory_true() -> bool {
     true
 }
 
+/// Serde default for opt-out flags that default on: absent in an old
+/// profile/manifest means enabled; a stored `false` is respected.
+fn default_true() -> bool {
+    true
+}
+
 /// Deserializes a mandatory protection flag, ignoring a stored `false`
 /// from an old profile/manifest: embed-places, bytecode and obfuscation
 /// have no opt-out.
@@ -266,6 +272,14 @@ pub struct ExportProfile {
     /// profiles/manifests, hence `#[serde(default)]` (false).
     #[serde(default)]
     pub recrawl_on_export: bool,
+    /// Refuse connected guests joining with UserId 1 (scripts treat
+    /// UserId 1 as the game creator, so a guest claiming it would
+    /// get creator/admin power). Enabled by default; the host's own
+    /// player and Play Offline are unaffected. Absent in old
+    /// profiles/manifests, hence the serde default (true); a stored
+    /// `false` opts out.
+    #[serde(default = "default_true")]
+    pub block_user_id_1: bool,
     /// Embed assets and contents in the exe payload instead of writing a
     /// `contents/` folder beside it. DataStores still live beside the exe.
     pub single_file: bool,
@@ -330,6 +344,7 @@ impl Default for ExportProfile {
             allow_multiplayer: true,
             debug_logs: false,
             recrawl_on_export: false,
+            block_user_id_1: true,
             single_file: false,
             embed_places: true,
             bytecode_scripts: true,
@@ -540,6 +555,7 @@ mod tests {
         let p = ExportProfile::default();
         assert!(p.embed_places && p.bytecode_scripts && p.obfuscate && p.allow_multiplayer);
         assert!(!p.recrawl_on_export, "re-crawl on export is off by default");
+        assert!(p.block_user_id_1, "Block UserId 1 is on by default");
         assert_eq!(p.teleport_mode, TeleportMode::MultiInstance);
         assert_eq!(TeleportMode::default(), TeleportMode::MultiInstance);
     }
@@ -628,6 +644,14 @@ mod tests {
         assert_eq!(p.template, TemplateKind::Server);
         assert_eq!(p.bundle_id, "");
         assert!(!p.recrawl_on_export, "old profile without the field loads as off");
+        assert!(p.block_user_id_1, "old profile without the field loads as on");
+        // A stored opt-out is respected and round-trips.
+        let p: ExportProfile =
+            serde_json::from_str(r#"{"block_user_id_1":false}"#).unwrap();
+        assert!(!p.block_user_id_1);
+        let back: ExportProfile =
+            serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert!(!back.block_user_id_1);
         // The opt-in round-trips through serialization.
         let p: ExportProfile =
             serde_json::from_str(r#"{"recrawl_on_export":true}"#).unwrap();

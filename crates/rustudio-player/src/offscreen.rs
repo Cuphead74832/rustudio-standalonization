@@ -356,6 +356,16 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
                     for adapter in ranked {
                         let info = adapter.get_info();
                         if let Some(reason) = rustudio_render::gpu_caps::android_vulkan_blocklist_reason(&info) {
+                            // The selector is the only place that still knows
+                            // this adapter once it rejects every Vulkan
+                            // adapter: egui-wgpu's fallback then logs the
+                            // error string below, with no render state to
+                            // name the GPU/driver that was skipped.
+                            log::warn!(
+                                target: "rustudio::gpu",
+                                "skipping {:?} adapter {} (driver {} {}): {reason}; falling back to GLES",
+                                info.backend, info.name, info.driver, info.driver_info,
+                            );
                             skipped.get_or_insert((info.name, reason));
                             continue;
                         }
@@ -418,6 +428,20 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
                 // RUSTUDIO_GPU_MEMORY=performance: wgpu's default blocks.
                 if std::env::var("RUSTUDIO_GPU_MEMORY").ok().as_deref() != Some("performance") {
                     d.memory_hints = egui_wgpu::wgpu::MemoryHints::MemoryUsage;
+                }
+                // Android only, invariant whatever the base descriptor or
+                // the additions above ask for: never require a feature the
+                // adapter does not offer (each addition is already masked
+                // with `adapter.features()`, incl. gpu_timing::features),
+                // so a downlevel Android adapter's device creation cannot
+                // fail on an unsupported feature. Same for the limits above
+                // (gpu_caps::required_limits clamps to the adapter; that
+                // function is unchanged, so desktop limits are identical).
+                // Desktop descriptors are left exactly as they were.
+                #[cfg(target_os = "android")]
+                {
+                    d.required_features &= adapter.features();
+                    debug_assert!(d.required_limits.check_limits(&adapter.limits()));
                 }
                 d
             });

@@ -138,8 +138,9 @@ pub fn read_zip(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
 }
 
 /// Writes entries as a ZIP with `zipalign` alignment: stored entries
-/// get their data aligned to 4096 bytes for native libs (`.so`, so
-/// Android can page-map them from the APK) and 4 bytes otherwise,
+/// get their data aligned to 16384 bytes for native libs (`.so`, so
+/// Android can page-map them from the APK on 4 KiB and 16 KiB page
+/// devices alike) and 4 bytes otherwise,
 /// via a padding extra field in the local header — the same layout
 /// `zipalign -p 4` produces, so no external zipalign run is needed
 /// before `apksigner`. Deflated entries use raw deflate (flate2).
@@ -169,7 +170,7 @@ pub fn write_zip(entries: &[ZipEntry]) -> Result<Vec<u8>, String> {
         // Alignment padding lives in a local-header extra field with
         // the zipalign id 0xd935 (the field apksigner/zipalign use).
         let align = if entry.stored && entry.name.ends_with(".so") {
-            4096
+            16384
         } else if entry.stored {
             4
         } else {
@@ -274,6 +275,6 @@ mod tests {
             .windows(needle.len())
             .position(|w| w == needle)
             .unwrap();
-        assert_eq!(at % 4096, 0, ".so data must be 4096-aligned, at {at}");
+        assert_eq!(at % 16384, 0, ".so data must be 16384-aligned, at {at}");
     }
 }

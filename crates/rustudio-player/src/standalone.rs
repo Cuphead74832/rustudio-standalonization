@@ -303,6 +303,7 @@ mod imp {
         default_identity: Identity,
         allow_config_identity: bool,
         allow_multiplayer: bool,
+        block_user_id_1: bool,
         debug_logs: bool,
         single_file: bool,
         template: TemplateKind,
@@ -711,6 +712,7 @@ mod imp {
             server_template: profile.template == TemplateKind::Server,
             creator_id,
             creator_is_local_identity,
+            block_user_id_1: profile.block_user_id_1,
         });
         let mut config = std::fs::read_to_string(storage_dir.join("standalone-config.json"))
             .ok()
@@ -752,6 +754,7 @@ mod imp {
             default_identity: (username, display, default_user_id),
             allow_config_identity: profile.allow_config_identity,
             allow_multiplayer: profile.allow_multiplayer,
+            block_user_id_1: profile.block_user_id_1,
             debug_logs: profile.debug_logs || cli_debug_logs,
             single_file: profile.single_file,
             template: profile.template,
@@ -1104,6 +1107,19 @@ mod imp {
                 match self.pending_joins[i].0.poll_hello_full() {
                     Ok(Some(hello)) => {
                         let (peer, _) = self.pending_joins.remove(i);
+                        if rustudio_engine::standalone::guest_join_blocked(
+                            rt.block_user_id_1,
+                            false,
+                            hello.identity.2,
+                        ) {
+                            teleport_log(
+                                rt,
+                                "join blocked: guest declared UserId 1 (Block UserId 1)",
+                            );
+                            // Dropping the peer closes the connection
+                            // before any player/character is created.
+                            continue;
+                        }
                         let target = if hello.target_place_id == 0 {
                             rt.main_place_id
                         } else {
@@ -1183,6 +1199,17 @@ mod imp {
                 match self.limbo[i].peer.poll_hello() {
                     Ok(Some(identity)) => {
                         let limbo = self.limbo.remove(i);
+                        if rustudio_engine::standalone::guest_join_blocked(
+                            rt.block_user_id_1,
+                            false,
+                            identity.2,
+                        ) {
+                            teleport_log(
+                                rt,
+                                "rejoin blocked: guest declared UserId 1 (Block UserId 1)",
+                            );
+                            continue;
+                        }
                         // The place it left may have unloaded while
                         // empty; recreate that place on demand for
                         // the return, not the main place.
@@ -3608,6 +3635,7 @@ mod imp {
                 default_identity: ("Default".into(), "Default Display".into(), 100),
                 allow_config_identity: allow_config,
                 allow_multiplayer: true,
+                block_user_id_1: true,
                 debug_logs: false,
                 single_file: true,
                 template: TemplateKind::Client,
@@ -3829,6 +3857,7 @@ mod imp {
                         server_template: !has_local,
                         creator_id: 1,
                         creator_is_local_identity: false,
+                        block_user_id_1: true,
                     },
                 );
                 let listener = Listener::bind_standalone(

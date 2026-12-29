@@ -133,6 +133,11 @@ pub struct ProfileDraft {
     /// packs the assets already crawled into the project. On: export
     /// re-crawls first, as it always used to.
     pub recrawl_on_export: bool,
+    /// "Block UserId 1" checkbox; on by default (the struct's serde
+    /// default fills it from `Default`, so old profiles load with
+    /// it on). Guests joining with UserId 1 are refused; the host
+    /// is unaffected.
+    pub block_user_id_1: bool,
     /// "MultiInstance" (default) | "HostTeleportsAll" | "LocalTeleport"
     pub teleport_mode: String,
     pub template_path: String,
@@ -162,6 +167,7 @@ impl Default for ProfileDraft {
             allow_config_identity: true,
             debug_logs: false,
             recrawl_on_export: false,
+            block_user_id_1: true,
             teleport_mode: "MultiInstance".into(),
             template_path: String::new(),
             output_dir: String::new(),
@@ -261,6 +267,7 @@ impl ProfileDraft {
             allow_config_identity: self.allow_config_identity,
             debug_logs: self.debug_logs,
             recrawl_on_export: self.recrawl_on_export,
+            block_user_id_1: self.block_user_id_1,
             teleport_mode: match self.teleport_mode.as_str() {
                 "HostTeleportsAll" => TeleportMode::HostTeleportsAll,
                 "LocalTeleport" => TeleportMode::LocalTeleport,
@@ -1135,7 +1142,24 @@ pub fn show_export_profiles_window(
                             "Allow changing identity in Config",
                         )
                         .changed();
-                    changed |= ui.checkbox(&mut p.debug_logs, "Debug logs").changed();
+                    changed |= ui
+                        .checkbox(&mut p.debug_logs, "Debug logs")
+                        .on_hover_text(
+                            "Off (default): no standalone.log is written. On: logs \
+                             are written for testing. On Android, on also makes \
+                             the exported APK debuggable, so run-as/adb can read \
+                             the app's private data; leave it off for copies \
+                             you share.",
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut p.block_user_id_1, "Block UserId 1")
+                        .on_hover_text(
+                            "On (default): a client joining with UserId 1 is \
+                             disconnected immediately, so nobody can claim \
+                             creator/admin power. The host is unaffected.",
+                        )
+                        .changed();
                     changed |= ui
                         .checkbox(&mut p.recrawl_on_export, "Re-crawl on export")
                         .on_hover_text(
@@ -2943,6 +2967,26 @@ mod tests {
         let text = serde_json::to_string(&draft).unwrap();
         let back: ProfileDraft = serde_json::from_str(&text).unwrap();
         assert!(back.recrawl_on_export);
+    }
+
+    #[test]
+    fn block_user_id_1_defaults_on_and_persists() {
+        // New profiles and old export-profiles.json without the
+        // field both load with Block UserId 1 on.
+        assert!(ProfileDraft::default().block_user_id_1);
+        let draft: ProfileDraft =
+            serde_json::from_str(r#"{"platform":"Windows"}"#).unwrap();
+        assert!(draft.block_user_id_1);
+        assert!(draft.to_export_profile().block_user_id_1);
+        // Opting out round-trips through the persisted JSON and
+        // into the export profile.
+        let draft: ProfileDraft =
+            serde_json::from_str(r#"{"block_user_id_1":false}"#).unwrap();
+        assert!(!draft.block_user_id_1);
+        assert!(!draft.to_export_profile().block_user_id_1);
+        let text = serde_json::to_string(&draft).unwrap();
+        let back: ProfileDraft = serde_json::from_str(&text).unwrap();
+        assert!(!back.block_user_id_1);
     }
 
     #[test]

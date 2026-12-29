@@ -679,29 +679,65 @@ pub fn file_dialog(mode: u8, title: &str, default_name: &str, extensions_csv: &s
     .unwrap_or_default()
 }
 
-pub fn alert(title: &str, body: &str) {
-    let _ = with_activity(|env, act, cls| unsafe {
+/// Calls a `RustudioActivity` `(String, String) -> void` method;
+/// `false` when the bridge or method is unavailable.
+fn call_void_str_str(method: &std::ffi::CStr, title: &str, body: &str) -> bool {
+    with_activity(|env, act, cls| unsafe {
         let (Some(get_mid), Some(call)) = ((**env).GetMethodID, (**env).CallVoidMethod) else {
-            return;
+            return false;
         };
         let mid = get_mid(
             env,
             cls,
-            c"showAlert".as_ptr(),
+            method.as_ptr(),
             c"(Ljava/lang/String;Ljava/lang/String;)V".as_ptr(),
         );
         if mid.is_null() || clear_exc(env) {
-            return;
+            return false;
         }
         let jt = new_jstring(env, title);
         let jb = new_jstring(env, body);
-        if !jt.is_null() && !jb.is_null() {
+        let ok = if !jt.is_null() && !jb.is_null() {
             call(env, act, mid, jt, jb);
-            clear_exc(env);
-        }
+            !clear_exc(env)
+        } else {
+            false
+        };
         delete_local_ref(env, jt);
         delete_local_ref(env, jb);
-    });
+        ok
+    })
+    .unwrap_or(false)
+}
+
+pub fn alert(title: &str, body: &str) {
+    let _ = call_void_str_str(c"showAlert", title, body);
+}
+
+/// Startup-failure alert that keeps the activity alive until
+/// the user taps OK (or the activity is destroyed). The native
+/// thread running `android_main` is not the UI thread, so
+/// blocking it here cannot deadlock the dialog; the Java side
+/// also refuses to block if it ever finds itself on the UI
+/// thread. Without this, `android_main` returning right after
+/// posting a dialog tears the activity down and the failure
+/// looks like a silent close.
+pub fn alert_blocking(title: &str, body: &str) {
+    log::error!(target: "rustudio::android", "alert_blocking: {title}: {body}");
+    if call_void_str_str(c"showAlertBlocking", title, body) {
+        log::info!(target: "rustudio::android", "alert_blocking: dismissed");
+        return;
+    }
+    // Bridge unavailable (no activity / old Java side): fall
+    // back to the fire-and-forget dialog and hold this thread
+    // briefly so the activity is not torn down before it (or
+    // its toast fallback) can be read.
+    log::error!(
+        target: "rustudio::android",
+        "alert_blocking: showAlertBlocking unavailable, falling back to showAlert + hold"
+    );
+    alert(title, body);
+    std::thread::sleep(std::time::Duration::from_secs(10));
 }
 
 /// Returns `true` when launched via Firebase Test Lab's

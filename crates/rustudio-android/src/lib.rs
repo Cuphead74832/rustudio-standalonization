@@ -2,8 +2,9 @@
 //!
 //! `android-activity`'s `native-activity` backend exports `ANativeActivity_onCreate`,
 //! spawns the Rust thread, and calls `android_main(app)`. We initialize the JNI
-//! bridge (`rustudio_core::android_ffi`), diagnostic logging (teed to both
-//! `logcat` and external `Logs/`), and early-release telemetry before handing
+//! bridge (`rustudio_core::android_ffi`), diagnostic logging (studio:
+//! logcat plus a session file; exported standalone: logcat only, never
+//! a session file), and early-release telemetry (studio only) before handing
 //! `app` to `rustudio::run_android` — or, when the APK carries an
 //! exported standalone payload asset, to
 //! `rustudio::run_android_standalone` (the game menu, never the
@@ -22,14 +23,24 @@ use android_activity::AndroidApp;
 static ALLOC: rustudio_core::profiler::alloc::CountingAlloc =
     rustudio_core::profiler::alloc::CountingAlloc;
 
-/// Reads one APK asset by its asset-manager name (`contents/...`),
-/// or `None` when the APK does not carry it.
-fn read_apk_asset(app: &AndroidApp, name: &str) -> Option<Vec<u8>> {
-    let cname = std::ffi::CString::new(name).ok()?;
+/// Reads one APK asset by its asset-manager name (`contents/...`).
+/// `None` only when the APK does not carry it; a present asset
+/// that cannot be read is `Some(Err(..))` — conflating the two
+/// made a corrupt payload look absent and silently boot the
+/// studio instead of reporting the failure.
+fn read_apk_asset(app: &AndroidApp, name: &str) -> Option<Result<Vec<u8>, String>> {
+    let cname = match std::ffi::CString::new(name) {
+        Ok(cname) => cname,
+        Err(e) => return Some(Err(format!("asset name {name:?}: {e}"))),
+    };
     let mut asset = app.asset_manager().open(&cname)?;
     let mut bytes = Vec::with_capacity(asset.length());
-    asset.read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    Some(
+        asset
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+            .map_err(|e| format!("reading APK asset {name}: {e}")),
+    )
 }
 
 /// The exported standalone payload in this APK, with the contents
@@ -46,14 +57,28 @@ fn standalone_payload(
     // it from the running lib.
     let _ = std::hint::black_box(rustudio_standalone::unpatched_key_slot());
     let Some(frame) = read_apk_asset(app, "standalone-payload.bin") else {
+        log::info!(target: "rustudio::android", "phase: no standalone payload asset (studio/template APK)");
         return Ok(None);
     };
+    let frame = frame?;
+    log::info!(
+        target: "rustudio::android",
+        "phase: standalone payload asset present ({} bytes), unpacking",
+        frame.len()
+    );
     let mut payload = rustudio_standalone::unpack_payload_frame_own_slot(&frame)
         .map_err(|e| format!("standalone payload: {e}"))?;
+    log::info!(
+        target: "rustudio::android",
+        "phase: standalone payload unpack ok ({} contents, {} gameasseting entries listed)",
+        payload.manifest.apk_contents.len(),
+        payload.manifest.apk_gameasseting.len()
+    );
     for rel in payload.manifest.apk_contents.clone() {
-        let bytes = read_apk_asset(app, &format!("contents/{rel}")).ok_or_else(|| {
-            format!("standalone contents entry contents/{rel} is missing from the APK")
-        })?;
+        let bytes = read_apk_asset(app, &format!("contents/{rel}"))
+            .ok_or_else(|| {
+                format!("standalone contents entry contents/{rel} is missing from the APK")
+            })??;
         payload.contents.push((rel, bytes));
     }
     for rel in payload.manifest.apk_gameasseting.clone() {
@@ -62,7 +87,7 @@ fn standalone_payload(
                 format!(
                     "standalone game asset contents/gameasseting/{rel} is missing from the APK"
                 )
-            })?;
+            })??;
         payload.assets.push((rel, bytes));
     }
     Ok(Some(payload))
@@ -70,20 +95,45 @@ fn standalone_payload(
 
 #[no_mangle]
 pub fn android_main(app: AndroidApp) {
+    // Logger first, before anything can fail: provisional
+    // logcat-only (errors/warnings + phase markers, no file)
+    // until the payload check below decides studio (session
+    // file) vs exported standalone (logcat-only for good).
+    rustudio_core::diagnostics::init_logcat_early();
+    log::info!(target: "rustudio::android", "phase: android_main entered");
     rustudio_core::profiler::alloc::CountingAlloc::mark_installed();
     rustudio_core::profiler::set_build(option_env!("RUSTUDIO_GIT_SHA").unwrap_or(""));
 
-    let files_dir = app
-        .internal_data_path()
-        .unwrap_or_else(|| PathBuf::from("/data/local/tmp/rustudio"));
+    let files_dir = match app.internal_data_path() {
+        Some(dir) => dir,
+        None => {
+            let fallback = PathBuf::from("/data/local/tmp/rustudio");
+            log::warn!(
+                target: "rustudio::android",
+                "internal_data_path unavailable; falling back to {}",
+                fallback.display()
+            );
+            fallback
+        }
+    };
     let cache_dir = files_dir
         .parent()
         .map(|p| p.join("cache"))
         .unwrap_or_else(|| files_dir.join("cache"));
     let resource_dir = files_dir.join("resources");
 
-    let _ = std::fs::create_dir_all(&files_dir);
-    let _ = std::fs::create_dir_all(&cache_dir);
+    for dir in [&files_dir, &cache_dir] {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            // Not fatal here (later storage use reports its own
+            // error), but never silent: a read-only files dir is
+            // exactly the kind of startup failure logcat must show.
+            log::warn!(
+                target: "rustudio::android",
+                "creating {} failed: {e}",
+                dir.display()
+            );
+        }
+    }
 
     // Ensure `HOME` / XDG fallbacks point to app-private writable storage.
     // SAFETY: called once on the single startup thread before worker threads spawn.
@@ -122,15 +172,32 @@ pub fn android_main(app: AndroidApp) {
     let standalone = match standalone_payload(&app) {
         Ok(payload) => payload,
         Err(error) => {
-            log::error!(target: "rustudio::android", "Standalone payload failed: {error}");
-            rustudio_core::android_telemetry::flush_now();
-            rustudio_core::android_ffi::alert(
+            // A payload was present but broken: this is an
+            // exported game, so lock logcat-only (no session
+            // file, no telemetry) before reporting.
+            rustudio_core::diagnostics::init_logcat_only(false);
+            log::error!(target: "rustudio::android", "phase: standalone payload failed: {error}");
+            rustudio_core::android_ffi::alert_blocking(
                 "This game could not start",
                 &format!("The standalone payload in this APK could not be opened:\n\n{error}"),
             );
+            log::info!(target: "rustudio::android", "phase: android_main exiting after payload failure");
             return;
         }
     };
+    if let Some(payload) = &standalone {
+        // Exported game: logcat always (errors + phases; full
+        // Info only when the profile's Debug logs is on), and
+        // no diagnostic log file — `standalone.log` in
+        // app-private storage remains the only opt-in file,
+        // gated by the same setting in the player.
+        let debug_logs = payload.manifest.profile.debug_logs;
+        rustudio_core::diagnostics::init_logcat_only(debug_logs);
+        log::info!(
+            target: "rustudio::android",
+            "phase: standalone detected (debug_logs={debug_logs}); logcat-only logging, no session log file"
+        );
+    }
     if standalone.is_none() {
         // Studio diagnostics only: an exported game writes no log
         // files unless its Debug logs setting is on (then only
@@ -152,23 +219,37 @@ pub fn android_main(app: AndroidApp) {
     let result = match standalone {
         Some(payload) => {
             let storage_dir = files_dir.join("standalone");
+            if let Err(e) = std::fs::create_dir_all(&storage_dir) {
+                log::error!(
+                    target: "rustudio::android",
+                    "phase: creating standalone storage {} failed: {e}",
+                    storage_dir.display()
+                );
+            }
+            log::info!(target: "rustudio::android", "phase: starting standalone event loop");
             rustudio::run_android_standalone(app, payload, storage_dir)
         }
-        None => rustudio::run_android(app).map_err(|e| e.to_string()),
+        None => {
+            log::info!(target: "rustudio::android", "phase: starting studio event loop");
+            rustudio::run_android(app).map_err(|e| e.to_string())
+        }
     };
     match result {
         Ok(()) => {
-            log::info!(target: "rustudio::android", "Rustudio Android exited cleanly");
+            log::info!(target: "rustudio::android", "phase: Rustudio Android exited cleanly");
             rustudio_core::android_telemetry::flush_now();
         }
         Err(error) => {
-            log::error!(target: "rustudio::android", "Rustudio Android startup or event loop failed: {error}");
+            log::error!(target: "rustudio::android", "phase: Rustudio Android startup or event loop failed: {error}");
             rustudio_core::android_telemetry::flush_now();
             let mut body = format!("Rustudio could not start:\n\n{error}");
             if let Some(log_path) = rustudio_core::diagnostics::path() {
                 body.push_str(&format!("\n\nDiagnostic log:\n{}", log_path.display()));
             }
-            rustudio_core::android_ffi::alert("Rustudio failed to start", &body);
+            // Blocking: returning now would tear the activity
+            // down under the dialog (silent close).
+            rustudio_core::android_ffi::alert_blocking("Rustudio failed to start", &body);
+            log::info!(target: "rustudio::android", "phase: android_main exiting after startup failure");
         }
     }
 }

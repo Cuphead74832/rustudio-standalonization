@@ -68,6 +68,22 @@ pub struct StandaloneConfig {
     /// instead presents the host's own identity as the creator, so
     /// the host keeps owner permissions in their own game.
     pub creator_is_local_identity: bool,
+    /// Refuse connected guests joining with UserId 1 (export
+    /// profile "Block UserId 1", on by default). The host's own
+    /// player and Play Offline never pass the join gate.
+    pub block_user_id_1: bool,
+}
+
+/// The join gate for "Block UserId 1": a connected guest (never the
+/// host's own player) declaring UserId 1 is refused while enabled.
+pub fn guest_join_blocked(block_enabled: bool, is_host: bool, user_id: i64) -> bool {
+    block_enabled && !is_host && user_id == 1
+}
+
+/// Whether this standalone refuses guests joining with UserId 1
+/// (false outside a standalone, e.g. studio playtests).
+pub fn block_user_id_1() -> bool {
+    config().is_some_and(|cfg| cfg.block_user_id_1)
 }
 
 static CONFIG: OnceLock<Mutex<Option<StandaloneConfig>>> = OnceLock::new();
@@ -159,4 +175,22 @@ pub fn datastore_savefile_dir() -> Option<PathBuf> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::guest_join_blocked;
+
+    #[test]
+    fn block_user_id_1_gate() {
+        // Enabled: a guest claiming UserId 1 is refused.
+        assert!(guest_join_blocked(true, false, 1));
+        // The host's own player is exempt, even as UserId 1.
+        assert!(!guest_join_blocked(true, true, 1));
+        // Other guests join normally.
+        assert!(!guest_join_blocked(true, false, 2));
+        assert!(!guest_join_blocked(true, false, 0));
+        // Disabled: current behaviour, UserId 1 guests allowed.
+        assert!(!guest_join_blocked(false, false, 1));
+    }
 }

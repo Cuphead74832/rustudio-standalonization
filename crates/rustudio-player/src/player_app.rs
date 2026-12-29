@@ -127,6 +127,17 @@ impl PlayerApp {
     /// can be driven and checked headlessly; a plain launch passes none
     /// and never finishes a "run".
     fn frame_standalone(&mut self, ui: &mut egui::Ui) {
+        #[cfg(target_os = "android")]
+        {
+            static FIRST_FRAME: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !FIRST_FRAME.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                ::log::info!(
+                    target: "rustudio::android",
+                    "phase: standalone first frame (menu/session shell)"
+                );
+            }
+        }
         rustudio_core::sim_clock::advance();
         let ctx = ui.ctx().clone();
         if rustudio_engine::fallback::poll(&ctx) {
@@ -531,7 +542,13 @@ pub fn run_standalone_android(
         })),
         ..Default::default()
     };
+    ::log::info!(target: "rustudio::android", "phase: standalone run_native (event loop) starting");
     let result = eframe::run_native(&title, options, Box::new(move |cc| {
+        ::log::info!(
+            target: "rustudio::android",
+            "phase: standalone app created (renderer={})",
+            cc.wgpu_render_state.is_some()
+        );
         Ok(Box::new(PlayerApp::new(
             &cc.egui_ctx,
             cc.wgpu_render_state.clone(),
@@ -544,6 +561,10 @@ pub fn run_standalone_android(
             standalone,
         )))
     }));
+    match &result {
+        Ok(()) => ::log::info!(target: "rustudio::android", "phase: standalone event loop exited cleanly"),
+        Err(e) => ::log::error!(target: "rustudio::android", "phase: standalone event loop failed: {e}"),
+    }
     drain_render_thread();
     result
 }

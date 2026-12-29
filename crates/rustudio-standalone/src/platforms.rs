@@ -24,8 +24,10 @@
 //!   game contents and no game assets. The key slot is patched in
 //!   the main native lib of every ABI (helper libs like
 //!   `libc++_shared.so` carry no slot), the manifest package/label
-//!   rewritten to the game's, old signature files stripped, entries
-//!   zipaligned on write, then signed with this computer's
+//!   rewritten to the game's, `android:debuggable` set from the
+//!   profile's Debug logs choice (off/default: false, run-as
+//!   denied; on: true, for testing), old signature files stripped,
+//!   entries zipaligned on write, then signed with this computer's
 //!   per-installation key via `apksigner` (see [`crate::signing`]).
 //!   The runtime reads the payload asset, opens it with the key slot
 //!   in its own native lib, and serves the contents/gameasseting
@@ -307,55 +309,72 @@ impl From<&crate::SigningKeyInfo> for AndroidSigning {
     }
 }
 
-/// Rewrites strings in a binary AndroidManifest (AXML) string pool.
-/// Only exact whole-string replacements are made; returns how many
-/// pool entries changed. The pool is rebuilt (UTF-8 or UTF-16 as
-/// found), style data copied verbatim, chunk sizes fixed up.
-fn rewrite_axml_strings(
-    axml: &[u8],
-    replacements: &[(&str, &str)],
-) -> Result<(Vec<u8>, usize), String> {
-    fn u16le(b: &[u8], at: usize) -> Result<u16, String> {
-        b.get(at..at + 2)
-            .map(|s| u16::from_le_bytes(s.try_into().unwrap()))
-            .ok_or_else(|| "binary AndroidManifest.xml is truncated".to_string())
-    }
-    fn u32le(b: &[u8], at: usize) -> Result<u32, String> {
-        b.get(at..at + 4)
-            .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
-            .ok_or_else(|| "binary AndroidManifest.xml is truncated".to_string())
-    }
-    if axml.len() < 8 || u32le(axml, 0)? != 0x0008_0003 {
+fn axml_u16le(b: &[u8], at: usize) -> Result<u16, String> {
+    b.get(at..at + 2)
+        .map(|s| u16::from_le_bytes(s.try_into().unwrap()))
+        .ok_or_else(|| "binary AndroidManifest.xml is truncated".to_string())
+}
+
+fn axml_u32le(b: &[u8], at: usize) -> Result<u32, String> {
+    b.get(at..at + 4)
+        .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+        .ok_or_else(|| "binary AndroidManifest.xml is truncated".to_string())
+}
+
+/// Top-level AXML chunks as `(offset, type, header_size, size)`.
+/// Every chunk size is validated against the file length, so a
+/// corrupt manifest fails here instead of being patched (or, worse,
+/// shipped with an unknown `android:debuggable` state).
+fn axml_chunks(axml: &[u8]) -> Result<Vec<(usize, u16, usize, usize)>, String> {
+    if axml.len() < 8 || axml_u32le(axml, 0)? != 0x0008_0003 {
         return Err("AndroidManifest.xml in the template APK is not binary AXML".to_string());
     }
-    // Walk top-level chunks to the string pool (type 0x0001).
+    let mut chunks = Vec::new();
     let mut at = 8usize;
-    let (pool_at, pool_size, header_size) = loop {
+    while at < axml.len() {
         if at + 8 > axml.len() {
-            return Err("binary AndroidManifest.xml has no string pool".to_string());
-        }
-        let kind = u16le(axml, at)?;
-        let header_size = u16le(axml, at + 2)? as usize;
-        let size = u32le(axml, at + 4)? as usize;
-        if size < 8 || at + size > axml.len() {
             return Err("binary AndroidManifest.xml chunk sizes are corrupt".to_string());
         }
-        if kind == 0x0001 {
-            break (at, size, header_size);
+        let kind = axml_u16le(axml, at)?;
+        let header_size = axml_u16le(axml, at + 2)? as usize;
+        let size = axml_u32le(axml, at + 4)? as usize;
+        if size < 8 || header_size > size || at + size > axml.len() {
+            return Err("binary AndroidManifest.xml chunk sizes are corrupt".to_string());
         }
+        chunks.push((at, kind, header_size, size));
         at += size;
-    };
+    }
+    Ok(chunks)
+}
+
+/// The decoded string pool (chunk type 0x0001) plus the pool chunk
+/// geometry [`rewrite_axml_strings`] needs to rebuild it.
+struct AxmlStringPool {
+    at: usize,
+    size: usize,
+    header_size: usize,
+    style_count: usize,
+    flags: u32,
+    styles_start: usize,
+    strings: Vec<String>,
+}
+
+fn parse_axml_string_pool(axml: &[u8]) -> Result<AxmlStringPool, String> {
+    let (pool_at, _, header_size, pool_size) = axml_chunks(axml)?
+        .into_iter()
+        .find(|(_, kind, _, _)| *kind == 0x0001)
+        .ok_or_else(|| "binary AndroidManifest.xml has no string pool".to_string())?;
     let pool = &axml[pool_at..pool_at + pool_size];
-    let string_count = u32le(pool, 8)? as usize;
-    let style_count = u32le(pool, 12)? as usize;
-    let flags = u32le(pool, 16)?;
-    let strings_start = u32le(pool, 20)? as usize;
-    let styles_start = u32le(pool, 24)? as usize;
+    let string_count = axml_u32le(pool, 8)? as usize;
+    let style_count = axml_u32le(pool, 12)? as usize;
+    let flags = axml_u32le(pool, 16)?;
+    let strings_start = axml_u32le(pool, 20)? as usize;
+    let styles_start = axml_u32le(pool, 24)? as usize;
     let utf8 = flags & 0x100 != 0;
 
     let mut strings: Vec<String> = Vec::with_capacity(string_count);
     for i in 0..string_count {
-        let offset = u32le(pool, header_size + i * 4)? as usize;
+        let offset = axml_u32le(pool, header_size + i * 4)? as usize;
         let start = strings_start + offset;
         let text = if utf8 {
             // u8/u16 char count, then u8/u16 byte count, then bytes.
@@ -383,10 +402,10 @@ fn rewrite_axml_strings(
             String::from_utf8_lossy(bytes).into_owned()
         } else {
             let mut p = start;
-            let first = u16le(pool, p)? as usize;
+            let first = axml_u16le(pool, p)? as usize;
             p += 2;
             let char_len = if first & 0x8000 != 0 {
-                let second = u16le(pool, p)? as usize;
+                let second = axml_u16le(pool, p)? as usize;
                 p += 2;
                 ((first & 0x7fff) << 16) | second
             } else {
@@ -394,13 +413,41 @@ fn rewrite_axml_strings(
             };
             let mut units = Vec::with_capacity(char_len);
             for _ in 0..char_len {
-                units.push(u16le(pool, p)?);
+                units.push(axml_u16le(pool, p)?);
                 p += 2;
             }
             String::from_utf16_lossy(&units)
         };
         strings.push(text);
     }
+    Ok(AxmlStringPool {
+        at: pool_at,
+        size: pool_size,
+        header_size,
+        style_count,
+        flags,
+        styles_start,
+        strings,
+    })
+}
+
+/// Rewrites strings in a binary AndroidManifest (AXML) string pool.
+/// Only exact whole-string replacements are made; returns how many
+/// pool entries changed. The pool is rebuilt (UTF-8 or UTF-16 as
+/// found), style data copied verbatim, chunk sizes fixed up.
+fn rewrite_axml_strings(
+    axml: &[u8],
+    replacements: &[(&str, &str)],
+) -> Result<(Vec<u8>, usize), String> {
+    let parsed = parse_axml_string_pool(axml)?;
+    let (pool_at, pool_size, header_size) = (parsed.at, parsed.size, parsed.header_size);
+    let pool = &axml[pool_at..pool_at + pool_size];
+    let string_count = parsed.strings.len();
+    let style_count = parsed.style_count;
+    let flags = parsed.flags;
+    let styles_start = parsed.styles_start;
+    let utf8 = flags & 0x100 != 0;
+    let mut strings = parsed.strings;
 
     let mut changed = 0usize;
     for text in &mut strings {
@@ -496,6 +543,124 @@ fn rewrite_axml_strings(
     let total = out.len() as u32;
     out[4..8].copy_from_slice(&total.to_le_bytes());
     Ok((out, changed))
+}
+
+/// Resource id of `android:debuggable` (`android.R.attr.debuggable`).
+const ANDROID_ATTR_DEBUGGABLE: u32 = 0x0101_000f;
+/// The `android:` namespace URI as it appears in the string pool.
+const ANDROID_NAMESPACE: &str = "http://schemas.android.com/apk/res/android";
+
+/// Sets `android:debuggable` on the `<application>` element of a
+/// binary AndroidManifest to the export profile's Debug logs choice:
+/// off (the default) ships `debuggable=false`, so `run-as` and other
+/// debugger access to the app's private data are denied; on ships
+/// `debuggable=true` so the exporter can inspect the app while
+/// testing. The template manifest carries an explicit
+/// `android:debuggable="false"` (`tools/android/AndroidManifest.xml`)
+/// precisely so this attribute exists in the binary AXML to flip:
+/// only the attribute's typed boolean value is rewritten in place,
+/// nothing is inserted or resized.
+///
+/// The attribute is found on the `application` start-element chunk
+/// (type 0x0102) by resource id (resource-map chunk 0x0180 entry
+/// 0x0101000f for its name string) and/or by name (`debuggable` in
+/// the android namespace), whichever the template provides. A raw
+/// string value, when present, is repointed at the matching
+/// `"true"`/`"false"` pool string, or cleared when the pool has no
+/// such string, so it can never disagree with the typed value.
+///
+/// An old template whose manifest has no such attribute defaults to
+/// not debuggable on Android: that is exactly right when Debug logs
+/// is off, so the manifest passes through unchanged, but when Debug
+/// logs is on it is a clear export error telling the user to rebuild
+/// the template — never a silently non-debuggable APK. A manifest
+/// too corrupt to parse is an error either way, so an unknown
+/// debuggable state is never shipped.
+fn set_axml_debuggable(axml: &[u8], debuggable: bool) -> Result<Vec<u8>, String> {
+    let strings = parse_axml_string_pool(axml)?.strings;
+    let string_at = |index: u32| strings.get(index as usize).map(String::as_str);
+    // Resource map: one resource id per string-pool index (0 = none).
+    let mut resource_ids: Vec<u32> = Vec::new();
+    let chunks = axml_chunks(axml)?;
+    for &(at, kind, _, size) in &chunks {
+        if kind == 0x0180 {
+            for i in 0..(size - 8) / 4 {
+                resource_ids.push(axml_u32le(axml, at + 8 + i * 4)?);
+            }
+        }
+    }
+    let raw_index = strings
+        .iter()
+        .position(|s| s == if debuggable { "true" } else { "false" })
+        .map(|i| i as u32)
+        .unwrap_or(0xffff_ffff);
+
+    let mut out = axml.to_vec();
+    let mut patched = 0usize;
+    for &(at, kind, _, size) in &chunks {
+        if kind != 0x0102 {
+            continue; // not a start-element chunk
+        }
+        // ResXMLTree_node (16 bytes) + ResXMLTree_attrExt: namespace
+        // and name string indices, then attribute geometry.
+        if size < 36 {
+            return Err("binary AndroidManifest.xml start-element chunk is truncated".to_string());
+        }
+        if string_at(axml_u32le(axml, at + 20)?) != Some("application") {
+            continue;
+        }
+        let attribute_start = axml_u16le(axml, at + 24)? as usize;
+        let attribute_size = axml_u16le(axml, at + 26)? as usize;
+        let attribute_count = axml_u16le(axml, at + 28)? as usize;
+        if attribute_size < 20 {
+            return Err("binary AndroidManifest.xml attribute size is corrupt".to_string());
+        }
+        // attributeStart is relative to the attrExt (chunk + 16).
+        let attributes_at = at + 16 + attribute_start;
+        if attributes_at + attribute_count * attribute_size > at + size {
+            return Err("binary AndroidManifest.xml attributes are truncated".to_string());
+        }
+        for i in 0..attribute_count {
+            let attr = attributes_at + i * attribute_size;
+            let namespace = axml_u32le(axml, attr)?;
+            let name = axml_u32le(axml, attr + 4)?;
+            let by_resource_id =
+                resource_ids.get(name as usize).copied() == Some(ANDROID_ATTR_DEBUGGABLE);
+            let by_name = string_at(name) == Some("debuggable")
+                && (namespace == 0xffff_ffff
+                    || string_at(namespace) == Some(ANDROID_NAMESPACE));
+            if !by_resource_id && !by_name {
+                continue;
+            }
+            // ResXMLTree_attribute: namespace, name, rawValue, then
+            // the typed Res_value (size, res0, dataType, data).
+            // Boolean is dataType 0x12, data 0xffffffff/0.
+            if axml_u32le(axml, attr + 8)? != 0xffff_ffff {
+                out[attr + 8..attr + 12].copy_from_slice(&raw_index.to_le_bytes());
+            }
+            out[attr + 12..attr + 14].copy_from_slice(&8u16.to_le_bytes());
+            out[attr + 14] = 0;
+            out[attr + 15] = 0x12;
+            let data: u32 = if debuggable { 0xffff_ffff } else { 0 };
+            out[attr + 16..attr + 20].copy_from_slice(&data.to_le_bytes());
+            patched += 1;
+        }
+    }
+    if patched == 0 && debuggable {
+        return Err(
+            "Android export: Debug logs is on, but the Android template \
+             manifest has no android:debuggable attribute to turn on, so \
+             the exported APK would not be debuggable (run-as would be \
+             denied) despite the profile asking for it. Rebuild the \
+             Android template with bash tools/standalone/build-android.sh \
+             (its manifest carries android:debuggable=\"false\" for the \
+             exporter to flip), then re-export. No APK was written."
+                .to_string(),
+        );
+    }
+    // patched == 0 with debuggable off: an absent attribute already
+    // means not debuggable, so the manifest is correct as-is.
+    Ok(out)
 }
 
 /// Validates one contents/gameasseting relative path for an APK
@@ -641,7 +806,12 @@ pub fn inject_apk_payload(
                         .to_string(),
                 );
             }
-            entry.data = rewritten;
+            // Debug logs is the one profile choice that opens the
+            // app up: on makes the APK debuggable (run-as works for
+            // testing), off/default keeps debuggable=false. An old
+            // template without the attribute errors when on instead
+            // of silently shipping non-debuggable.
+            entry.data = set_axml_debuggable(&rewritten, profile.debug_logs)?;
         } else if name.starts_with("res/")
             && (name.contains("ic_launcher") && name.ends_with(".png"))
         {
@@ -863,14 +1033,38 @@ mod tests {
     }
 
     /// Minimal binary AXML: header + UTF-8 string pool with the
-    /// template placeholders, enough to exercise the rewrite.
+    /// template placeholders, a resource map, and an
+    /// `<application>` element carrying `android:debuggable="false"`
+    /// (as the real template manifest does) plus a label attribute
+    /// that must never be touched by the debuggable flip.
     fn fake_axml() -> Vec<u8> {
+        fake_axml_full(Some(false), true, "debuggable", true)
+    }
+
+    /// `debuggable: None` builds an old-template manifest with no
+    /// debuggable attribute at all. `resource_map` controls the
+    /// 0x0180 chunk mapping the attribute name to 0x0101000f;
+    /// `attr_name` can obscure the name so only the resource id
+    /// identifies it; `raw_value` controls the raw string index.
+    fn fake_axml_full(
+        debuggable: Option<bool>,
+        resource_map: bool,
+        attr_name: &str,
+        raw_value: bool,
+    ) -> Vec<u8> {
         let strings = [
             ANDROID_TEMPLATE_PACKAGE,
             ANDROID_TEMPLATE_LABEL,
             "android.intent.action.MAIN",
             "io.github.rippelz.rustudio.documents",
+            "application",
+            attr_name,
+            ANDROID_NAMESPACE,
+            "false",
+            "true",
+            "label",
         ];
+        let index = |s: &str| strings.iter().position(|x| *x == s).unwrap() as u32;
         let mut offsets = Vec::new();
         let mut data = Vec::new();
         for s in strings {
@@ -899,14 +1093,132 @@ mod tests {
             pool.extend_from_slice(&offset.to_le_bytes());
         }
         pool.extend_from_slice(&data);
+
+        let mut chunks = pool;
+        if resource_map {
+            let size = 8 + strings.len() * 4;
+            chunks.extend_from_slice(&0x0180u16.to_le_bytes());
+            chunks.extend_from_slice(&8u16.to_le_bytes());
+            chunks.extend_from_slice(&(size as u32).to_le_bytes());
+            for s in strings {
+                let id = if s == attr_name { ANDROID_ATTR_DEBUGGABLE } else { 0 };
+                chunks.extend_from_slice(&id.to_le_bytes());
+            }
+        }
+        // <application> start element: node header (16) + attrExt
+        // (20), then 20-byte attributes.
+        let mut attributes: Vec<[u8; 20]> = Vec::new();
+        let attribute = |namespace: u32, name: u32, raw: u32, data_type: u8, value: u32| {
+            let mut attr = [0u8; 20];
+            attr[0..4].copy_from_slice(&namespace.to_le_bytes());
+            attr[4..8].copy_from_slice(&name.to_le_bytes());
+            attr[8..12].copy_from_slice(&raw.to_le_bytes());
+            attr[12..14].copy_from_slice(&8u16.to_le_bytes());
+            attr[15] = data_type;
+            attr[16..20].copy_from_slice(&value.to_le_bytes());
+            attr
+        };
+        if let Some(value) = debuggable {
+            let raw = if raw_value {
+                index(if value { "true" } else { "false" })
+            } else {
+                0xffff_ffff
+            };
+            attributes.push(attribute(
+                index(ANDROID_NAMESPACE),
+                index(attr_name),
+                raw,
+                0x12,
+                if value { 0xffff_ffff } else { 0 },
+            ));
+        }
+        // Decoy: android:label, typed as a string reference.
+        attributes.push(attribute(
+            index(ANDROID_NAMESPACE),
+            index("label"),
+            index(ANDROID_TEMPLATE_LABEL),
+            0x03,
+            index(ANDROID_TEMPLATE_LABEL),
+        ));
+        let element_size = 36 + attributes.len() * 20;
+        chunks.extend_from_slice(&0x0102u16.to_le_bytes());
+        chunks.extend_from_slice(&16u16.to_le_bytes());
+        chunks.extend_from_slice(&(element_size as u32).to_le_bytes());
+        chunks.extend_from_slice(&0u32.to_le_bytes()); // line number
+        chunks.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // comment
+        chunks.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // namespace
+        chunks.extend_from_slice(&index("application").to_le_bytes());
+        chunks.extend_from_slice(&20u16.to_le_bytes()); // attributeStart
+        chunks.extend_from_slice(&20u16.to_le_bytes()); // attributeSize
+        chunks.extend_from_slice(&(attributes.len() as u16).to_le_bytes());
+        chunks.extend_from_slice(&0u16.to_le_bytes()); // idIndex
+        chunks.extend_from_slice(&0u16.to_le_bytes()); // classIndex
+        chunks.extend_from_slice(&0u16.to_le_bytes()); // styleIndex
+        for attr in &attributes {
+            chunks.extend_from_slice(attr);
+        }
+        // </application> end element.
+        chunks.extend_from_slice(&0x0103u16.to_le_bytes());
+        chunks.extend_from_slice(&16u16.to_le_bytes());
+        chunks.extend_from_slice(&24u32.to_le_bytes());
+        chunks.extend_from_slice(&0u32.to_le_bytes());
+        chunks.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        chunks.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        chunks.extend_from_slice(&index("application").to_le_bytes());
+
         let mut axml = Vec::new();
         axml.extend_from_slice(&0x0008_0003u32.to_le_bytes());
-        axml.extend_from_slice(&((8 + pool.len()) as u32).to_le_bytes());
-        axml.extend_from_slice(&pool);
+        axml.extend_from_slice(&((8 + chunks.len()) as u32).to_le_bytes());
+        axml.extend_from_slice(&chunks);
         axml
     }
 
+    /// The `<application>` attributes as
+    /// `(name, raw string or None, dataType, data)`, parsed back
+    /// independently of the patcher so tests assert what an Android
+    /// reader would see.
+    fn axml_application_attributes(axml: &[u8]) -> Vec<(String, Option<String>, u8, u32)> {
+        let strings = parse_axml_string_pool(axml).unwrap().strings;
+        let mut out = Vec::new();
+        for (at, kind, _, size) in axml_chunks(axml).unwrap() {
+            if kind != 0x0102
+                || strings[axml_u32le(axml, at + 20).unwrap() as usize] != "application"
+            {
+                continue;
+            }
+            let attributes_at = at + 16 + axml_u16le(axml, at + 24).unwrap() as usize;
+            let attribute_size = axml_u16le(axml, at + 26).unwrap() as usize;
+            let attribute_count = axml_u16le(axml, at + 28).unwrap() as usize;
+            assert!(attributes_at + attribute_count * attribute_size <= at + size);
+            for i in 0..attribute_count {
+                let attr = attributes_at + i * attribute_size;
+                let raw = axml_u32le(axml, attr + 8).unwrap();
+                out.push((
+                    strings[axml_u32le(axml, attr + 4).unwrap() as usize].clone(),
+                    (raw != 0xffff_ffff).then(|| strings[raw as usize].clone()),
+                    axml[attr + 15],
+                    axml_u32le(axml, attr + 16).unwrap(),
+                ));
+            }
+        }
+        out
+    }
+
+    fn axml_debuggable(axml: &[u8]) -> Option<bool> {
+        axml_application_attributes(axml)
+            .into_iter()
+            .find(|(name, _, _, _)| name == "debuggable")
+            .map(|(_, _, data_type, data)| {
+                assert_eq!(data_type, 0x12, "debuggable must stay a typed boolean");
+                data != 0
+            })
+    }
+
     fn fake_template_apk() -> Vec<u8> {
+        fake_template_apk_with_manifest(fake_axml())
+    }
+
+    fn fake_template_apk_with_manifest(manifest: Vec<u8>) -> Vec<u8> {
         let lib = |abi: &str| {
             let mut data = format!("ELF-{abi}").into_bytes();
             data.extend_from_slice(&crate::unpatched_key_slot());
@@ -920,7 +1232,7 @@ mod tests {
         write_zip(&[
             ZipEntry {
                 name: "AndroidManifest.xml".into(),
-                data: fake_axml(),
+                data: manifest,
                 stored: false,
                 external_attrs: 0,
             },
@@ -1063,6 +1375,8 @@ mod tests {
             !text.contains("io.github.rippelz.rustudio.documents"),
             "{text}"
         );
+        // Debug logs off by default: not debuggable, run-as denied.
+        assert_eq!(axml_debuggable(manifest), Some(false));
         // Launcher icon replaced with the profile icon.
         let icon = &entries
             .iter()
@@ -1070,6 +1384,126 @@ mod tests {
             .unwrap()
             .data;
         assert_eq!(icon, &payload.icon.clone().unwrap());
+    }
+
+    #[test]
+    fn axml_debuggable_flips_on_and_off() {
+        // Template ships debuggable=false; Debug logs on flips the
+        // typed boolean (and its raw string) to true, off flips a
+        // true template back to false so protection never depends
+        // on the template having been built right.
+        let on = set_axml_debuggable(&fake_axml(), true).unwrap();
+        assert_eq!(axml_debuggable(&on), Some(true));
+        let attrs = axml_application_attributes(&on);
+        let debuggable = attrs.iter().find(|(name, _, _, _)| name == "debuggable").unwrap();
+        assert_eq!(debuggable.1.as_deref(), Some("true"), "raw value follows typed value");
+        assert_eq!(debuggable.3, 0xffff_ffff);
+        // The neighbouring label attribute is untouched.
+        let label = attrs.iter().find(|(name, _, _, _)| name == "label").unwrap();
+        assert_eq!(label.1.as_deref(), Some(ANDROID_TEMPLATE_LABEL));
+        assert_eq!(label.2, 0x03);
+
+        let off = set_axml_debuggable(&on, false).unwrap();
+        assert_eq!(axml_debuggable(&off), Some(false));
+        let attrs = axml_application_attributes(&off);
+        let debuggable = attrs.iter().find(|(name, _, _, _)| name == "debuggable").unwrap();
+        assert_eq!(debuggable.1.as_deref(), Some("false"));
+        assert_eq!(debuggable.3, 0);
+
+        // A template built debuggable=true is forced off by a
+        // default (Debug logs off) export.
+        let true_template = fake_axml_full(Some(true), true, "debuggable", true);
+        assert_eq!(axml_debuggable(&true_template), Some(true));
+        let forced_off = set_axml_debuggable(&true_template, false).unwrap();
+        assert_eq!(axml_debuggable(&forced_off), Some(false));
+    }
+
+    #[test]
+    fn axml_debuggable_found_by_name_or_resource_id() {
+        // No resource map: the android-namespace name identifies it.
+        let by_name = fake_axml_full(Some(false), false, "debuggable", true);
+        let on = set_axml_debuggable(&by_name, true).unwrap();
+        assert_eq!(axml_debuggable(&on), Some(true));
+
+        // Obscured name: only resource id 0x0101000f identifies it.
+        let by_id = fake_axml_full(Some(false), true, "obscured", true);
+        let on = set_axml_debuggable(&by_id, true).unwrap();
+        let attrs = axml_application_attributes(&on);
+        let attr = attrs.iter().find(|(name, _, _, _)| name == "obscured").unwrap();
+        assert_eq!((attr.2, attr.3), (0x12, 0xffff_ffff));
+        assert_eq!(attr.1.as_deref(), Some("true"));
+
+        // No raw string value: it stays absent, typed value flips.
+        let no_raw = fake_axml_full(Some(false), true, "debuggable", false);
+        let on = set_axml_debuggable(&no_raw, true).unwrap();
+        assert_eq!(axml_debuggable(&on), Some(true));
+        let attrs = axml_application_attributes(&on);
+        let attr = attrs.iter().find(|(name, _, _, _)| name == "debuggable").unwrap();
+        assert_eq!(attr.1, None);
+    }
+
+    #[test]
+    fn axml_debuggable_absent_old_template() {
+        // Old template without the attribute: absent already means
+        // not debuggable, so Debug logs off passes through as-is...
+        let old = fake_axml_full(None, true, "debuggable", true);
+        assert_eq!(axml_debuggable(&old), None);
+        let off = set_axml_debuggable(&old, false).unwrap();
+        assert_eq!(off, old);
+        // ...but Debug logs on is a clear error naming the rebuild,
+        // never a silently non-debuggable APK.
+        let err = set_axml_debuggable(&old, true).unwrap_err();
+        assert!(err.contains("Debug logs is on"), "{err}");
+        assert!(err.contains("android:debuggable"), "{err}");
+        assert!(err.contains("build-android.sh"), "{err}");
+        assert!(err.contains("No APK was written"), "{err}");
+
+        // A manifest too corrupt to parse errors either way, so an
+        // unknown debuggable state is never shipped.
+        assert!(set_axml_debuggable(&fake_axml()[..10], false).is_err());
+        assert!(set_axml_debuggable(b"not axml at all", true).is_err());
+    }
+
+    #[test]
+    fn apk_injection_respects_debug_logs_profile() {
+        let key = PayloadKey::from_bytes([7u8; 32]);
+        let manifest_of = |apk: &[u8]| {
+            read_zip(apk)
+                .unwrap()
+                .into_iter()
+                .find(|e| e.name == "AndroidManifest.xml")
+                .unwrap()
+                .data
+        };
+
+        // Off/default: debuggable=false (run-as denied).
+        let (profile, payload) = sample_payload(TargetPlatform::Android);
+        assert!(!profile.debug_logs);
+        let (apk, _) = inject_apk_payload(&fake_template_apk(), &profile, &payload, &key).unwrap();
+        assert_eq!(axml_debuggable(&manifest_of(&apk)), Some(false));
+
+        // On: debuggable=true (run-as works for testing), and the
+        // package/label rewrite still happened around the flip.
+        let (mut profile, payload) = sample_payload(TargetPlatform::Android);
+        profile.debug_logs = true;
+        let (apk, _) = inject_apk_payload(&fake_template_apk(), &profile, &payload, &key).unwrap();
+        let manifest = manifest_of(&apk);
+        assert_eq!(axml_debuggable(&manifest), Some(true));
+        let text = String::from_utf8_lossy(&manifest);
+        assert!(text.contains("org.rustudio.standalone.mygame"), "{text}");
+
+        // Old template (no attribute) + Debug logs on: export
+        // fails telling the user to rebuild the template.
+        let old_template =
+            fake_template_apk_with_manifest(fake_axml_full(None, true, "debuggable", true));
+        let err = inject_apk_payload(&old_template, &profile, &payload, &key).unwrap_err();
+        assert!(err.contains("Debug logs is on"), "{err}");
+        assert!(err.contains("build-android.sh"), "{err}");
+
+        // Old template + Debug logs off: fine, absent means false.
+        let (profile, payload) = sample_payload(TargetPlatform::Android);
+        let (apk, _) = inject_apk_payload(&old_template, &profile, &payload, &key).unwrap();
+        assert_eq!(axml_debuggable(&manifest_of(&apk)), None);
     }
 
     #[test]
