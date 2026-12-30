@@ -11,6 +11,10 @@ Modifications in this fork, for personal game preservation:
 - Offline Projects: multi-place `<PlaceId>.rbxl` folders, `assets/`
   priority + HTTP-200-only auto-cache, Project Tree (replacing Rojo UI),
   main-scene selection, auto-reload on creation.
+- Terrain material texture packs are implicit engine assets: the
+  crawl/export bundles the packs for the terrain materials present
+  (and the maps inside them), so offline standalones draw textured
+  terrain instead of white.
 - Godot-style standalone export: profiles, one-time disclaimer, every
   place embedded in the exe with scripts bytecode-compiled and payload
   always obfuscated (no opt-out), contents +

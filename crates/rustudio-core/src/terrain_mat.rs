@@ -163,6 +163,28 @@ fn tables() -> &'static Tables {
 /// Whether `pack` is one of the pre-2022 table's: Studio's KTX2 of those
 /// holds its albedo as YCoCg (the built-in texture path); the 2022 packs'
 /// albedo is plain RGB with the tint mask in alpha.
+/// Texture pack ids for the SmoothGrid materials present in a place
+/// (the table MaterialService.Use2022Materials picks). These packs are
+/// implicit: no instance in the place names them, so an asset crawl
+/// that only scans properties never bundles them and an offline
+/// standalone draws that terrain white.
+pub fn packs_for_materials(present: &[bool], use2022: bool) -> Vec<u64> {
+    let mut out = Vec::new();
+    for (m, on) in present.iter().enumerate() {
+        if !on {
+            continue;
+        }
+        if let Some(mat) = material(m as u8, use2022) {
+            for tex in mat.faces.iter().flatten() {
+                if tex.pack != 0 && !out.contains(&tex.pack) {
+                    out.push(tex.pack);
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn pre2022_pack(pack: u64) -> bool {
     tables().pre2022.iter().flat_map(|m| m.faces.iter().flatten()).any(|t| t.pack == pack)
 }
@@ -254,6 +276,19 @@ pub fn set_override_tint(params: &mut [[f32; 4]], entry: usize, doc: &crate::doc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packs_for_present_materials_cover_grass_faces() {
+        // Grass is SmoothGrid slot 2 in both tables.
+        let mut present = vec![false; 31];
+        present[2] = true;
+        let modern = packs_for_materials(&present, true);
+        assert!(modern.contains(&9920552044), "2022 grass top pack: {modern:?}");
+        assert_eq!(modern.len(), 3, "top/side/bottom: {modern:?}");
+        let classic = packs_for_materials(&present, false);
+        assert_eq!(classic.len(), 3, "pre-2022 grass faces: {classic:?}");
+        assert!(packs_for_materials(&[false; 31], true).is_empty());
+    }
 
     #[test]
     fn both_material_tables_are_complete_and_faces_are_valid() {

@@ -11347,6 +11347,60 @@ mod parallel_solo_parity_tests {
         assert_eq!(server(&mut host, emitter), "AudioEmitter true");
     }
 
+
+    /// Client-hosting voice transport: the host's own player and a
+    /// connected guest each hear the other (synthetic humming
+    /// microphones, decoded audio measured on an AudioAnalyzer).
+    /// Covers the host-own relay path the guest-to-guest test misses.
+    #[test]
+    fn host_and_guest_hear_each_other() {
+        use rustudio_engine::runtime::domains::media::voice;
+        let mut host = voice_game();
+        host.doc.ensure_services();
+        let root = host.doc.dom.root_ref();
+        let enabled = rbx_dom_weak::types::Enum::from_u32(2);
+        host.doc.dom.insert(root, InstanceBuilder::new("VoiceChatService").with_property("UseAudioApi", enabled));
+        host.start_play_multi(1, &mut (), false, None);
+        let (peer_link, guest_link) = local_pair();
+        let slot = host.add_play_slot(&mut (), true).expect("a slot");
+        let mut peers = vec![Peer::new_local(host.play.as_ref().unwrap().client_ids[slot], peer_link)];
+        let mut guest = (voice_game(), Guest::new_local(guest_link, "Guest".into(), None));
+        let kb = PlayKeyboard::unfocused();
+        let mut run = |host: &mut Game, guest: &mut (Game, Guest), peers: &mut Vec<Peer>, steps: usize| {
+            for _ in 0..steps {
+                let began = Instant::now();
+                receive_local_peers(host, peers, &mut ());
+                host.step_play(1.0 / 60.0, &mut (), &kb, false);
+                publish_local_peers(host, peers, &mut ());
+                guest.1.tick_with_keyboard(&mut guest.0, &mut (), &kb, 1.0 / 60.0, true).unwrap();
+                std::thread::sleep(Duration::from_micros(16_667).saturating_sub(began.elapsed()));
+            }
+        };
+        run(&mut host, &mut guest, &mut peers, 60);
+        let host_mic = humming();
+        let guest_mic = humming();
+        host.with_side(Side::Client, |rt, _, _| voice::use_microphone(&rt.lua, &host_mic));
+        guest.0.with_side(Side::Client, |rt, _, _| voice::use_microphone(&rt.lua, &guest_mic));
+        let meters = r#"
+            _G.meters = {}
+            for _, player in game:GetService("Players"):GetPlayers() do
+                local meter = Instance.new("AudioAnalyzer")
+                meter.Parent = workspace
+                local wire = Instance.new("Wire")
+                wire.SourceInstance = player:WaitForChild("AudioDeviceInput", 1)
+                wire.TargetInstance = meter
+                wire.Parent = meter
+                table.insert(_G.meters, meter)
+            end
+            assert(#_G.meters >= 2)"#;
+        assert_eq!(host.run_luau(Side::Client, meters), None);
+        assert_eq!(guest.0.run_luau(Side::Client, meters), None);
+        run(&mut host, &mut guest, &mut peers, 90);
+        let loud = "(function() local m = 0 for _, meter in _G.meters do m = math.max(m, meter.RmsLevel) end return m > 0.1 end)()";
+        assert_eq!(LocalSoloPair::eval(&mut host, Side::Client, loud), "true", "host hears guest");
+        assert_eq!(LocalSoloPair::eval(&mut guest.0, Side::Client, loud), "true", "guest hears host");
+    }
+
     /// Voice goes in datagrams of its own, each small enough to be one, and a
     /// guest that sends the host's form of it (with a speaker) is refused.
     #[test]

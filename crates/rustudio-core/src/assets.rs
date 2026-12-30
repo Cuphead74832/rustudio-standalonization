@@ -3294,6 +3294,19 @@ fn is_int64_asset_prop(class: &str, prop: &str) -> bool {
         || prop.ends_with("Override")
 }
 
+/// Implicit terrain material texture packs for `doc`: the packs the
+/// terrain renderer loads for the SmoothGrid materials present, which
+/// no instance property names. An offline standalone can only draw
+/// textured terrain if these (and the maps inside them, expanded by
+/// the crawl) are bundled with the game.
+pub fn implicit_terrain_pack_ids(doc: &crate::doc::Document) -> Vec<u64> {
+    let Some(Ok(voxels)) = crate::terrain::Voxels::from_dom(&doc.dom) else {
+        return Vec::new();
+    };
+    let present = crate::terrain::materials_present(&voxels);
+    crate::terrain_mat::packs_for_materials(&present, crate::doc::use_2022_materials(doc))
+}
+
 /// Walks `doc` in priority order (`Workspace`, `StarterGui`, `Lighting`,
 /// `StarterPlayer`, `ReplicatedStorage`, `SoundService`, then remaining
 /// services) and collects all unique remote `AssetRef`s referenced by content
@@ -3409,6 +3422,13 @@ pub fn collect_document_asset_refs(doc: &crate::doc::Document) -> Vec<AssetRef> 
     for r in starter_roots {
         for sub in doc.subtree(r) {
             scan_inst(sub, true, &mut seen, &mut out, &mut visited_inst);
+        }
+    }
+    // Implicit terrain material packs (see implicit_terrain_pack_ids).
+    for id in implicit_terrain_pack_ids(doc) {
+        let a = AssetRef { id, version: None };
+        if seen.insert(a) {
+            out.push(a);
         }
     }
     out
@@ -3769,77 +3789,118 @@ fn project_asset_ids_present() -> HashSet<u64> {
     present
 }
 
+/// Map ids named inside a TexturePack XML asset (empty for anything
+/// else). A pack alone is useless offline: the renderer falls back to
+/// the loose maps it names, so a crawl must bundle those too.
+fn texture_pack_map_ids(bytes: &[u8]) -> Vec<u64> {
+    if bytes.len() > 65536 {
+        return Vec::new();
+    }
+    let Ok(pack) = crate::texture_pack::parse_pack(&String::from_utf8_lossy(bytes)) else {
+        return Vec::new();
+    };
+    [pack.color, pack.normal, pack.roughness, pack.metalness, pack.height, pack.emissive]
+        .into_iter()
+        .flatten()
+        .filter(|id| *id != 0)
+        .collect()
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn recrawl_assets(ids: &[u64], skip_project_existing: bool) -> RecrawlReport {
     let present = project_asset_ids_present();
-    let mut unique: Vec<u64> = Vec::new();
     let mut seen: HashSet<u64> = HashSet::new();
+    let mut queue: Vec<u64> = Vec::new();
     let mut skipped = 0;
-    for &id in ids {
-        if id != 0 && seen.insert(id) {
-            // An imported asset (random id in the imported range, file
-            // already in the project) is never re-requested, even by a
-            // force re-crawl: delivery has no such id, and a response
-            // must never overwrite the imported bytes.
-            let imported = id >= IMPORTED_ASSET_ID_MIN && present.contains(&id);
-            if imported || (skip_project_existing && present.contains(&id)) {
-                skipped += 1;
-            } else {
-                unique.push(id);
-            }
+    // Queue one id, or count it skipped (already in the project on an
+    // export crawl, or an imported asset that must never be
+    // re-requested). A skipped TexturePack still expands into its
+    // maps below, since the pack can be present while its maps are not.
+    let mut consider = |id: u64, queue: &mut Vec<u64>, skipped: &mut usize| {
+        if id == 0 || !seen.insert(id) {
+            return;
         }
-    }
-    let mut report = RecrawlReport {
-        requested: unique.len(),
-        skipped,
-        ..Default::default()
+        let imported = id >= IMPORTED_ASSET_ID_MIN && present.contains(&id);
+        if imported || (skip_project_existing && present.contains(&id)) {
+            *skipped += 1;
+            if let Some(bytes) = priority_local_asset(id) {
+                for map in texture_pack_map_ids(&bytes) {
+                    if map != 0 && seen.insert(map) {
+                        let imported = map >= IMPORTED_ASSET_ID_MIN && present.contains(&map);
+                        if imported || (skip_project_existing && present.contains(&map)) {
+                            *skipped += 1;
+                        } else {
+                            queue.push(map);
+                        }
+                    }
+                }
+            }
+        } else {
+            queue.push(id);
+        }
     };
-    if unique.is_empty() || standalone_offline_dir().is_some() {
+    for &id in ids {
+        consider(id, &mut queue, &mut skipped);
+    }
+    let mut report = RecrawlReport { skipped, ..Default::default() };
+    if standalone_offline_dir().is_some() {
         return report;
     }
-    // Unload: forget refusals and resolved CDN locations so every id
-    // really goes back out on the wire.
-    forget_refusal_ids(&unique);
-    RESOLVED_LOCATIONS.remove_ids(&seen);
-
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let results: Mutex<Vec<(u64, Result<usize, String>)>> = Mutex::new(Vec::new());
-    let workers = unique.len().min(8);
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(&id) = unique.get(i) else { break };
-                let result = download_asset_bytes_with_status(id).and_then(|(bytes, status)| {
-                    if status.is_some_and(|status| status != 200) {
-                        return Err(format!("asset {id}: HTTP {}", status.unwrap()));
+    // Rounds: downloading a TexturePack queues the maps it names.
+    while !queue.is_empty() {
+        let unique = std::mem::take(&mut queue);
+        report.requested += unique.len();
+        // Unload: forget refusals and resolved CDN locations so every
+        // id really goes back out on the wire.
+        forget_refusal_ids(&unique);
+        RESOLVED_LOCATIONS.remove_ids(&unique.iter().copied().collect());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: Mutex<Vec<(u64, Result<Vec<u8>, String>)>> = Mutex::new(Vec::new());
+        let workers = unique.len().min(8);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&id) = unique.get(i) else { break };
+                    let result = download_asset_bytes_with_status(id).and_then(|(bytes, status)| {
+                        if status.is_some_and(|status| status != 200) {
+                            return Err(format!("asset {id}: HTTP {}", status.unwrap()));
+                        }
+                        if bytes.is_empty() {
+                            return Err(format!("asset {id}: empty response"));
+                        }
+                        write_cache(AssetRef { id, version: None }, &bytes);
+                        // Into the offline project, overwriting any stale
+                        // entry (keeping a user-placed extension name).
+                        if let Some(dir) = offline_project_assets_dir() {
+                            let path = store_entry(Some(&dir), id)
+                                .unwrap_or_else(|| dir.join(id.to_string()));
+                            write_cache_file(&path, &bytes)
+                                .map_err(|e| format!("asset {id}: caching into project: {e}"))?;
+                        }
+                        // Only a small XML can be a TexturePack worth
+                        // expanding; do not hold every asset in memory.
+                        Ok(if bytes.len() <= 65536 { bytes } else { Vec::new() })
+                    });
+                    if let Ok(mut g) = results.lock() {
+                        g.push((id, result));
                     }
-                    if bytes.is_empty() {
-                        return Err(format!("asset {id}: empty response"));
-                    }
-                    write_cache(AssetRef { id, version: None }, &bytes);
-                    // Into the offline project, overwriting any stale
-                    // entry (keeping a user-placed extension name).
-                    if let Some(dir) = offline_project_assets_dir() {
-                        let path = store_entry(Some(&dir), id)
-                            .unwrap_or_else(|| dir.join(id.to_string()));
-                        write_cache_file(&path, &bytes)
-                            .map_err(|e| format!("asset {id}: caching into project: {e}"))?;
-                    }
-                    Ok(bytes.len())
                 });
-                if let Ok(mut g) = results.lock() {
-                    g.push((id, result));
+            }
+        });
+        let mut done = results.into_inner().unwrap_or_else(|e| e.into_inner());
+        done.sort_by_key(|(id, _)| *id);
+        for (id, result) in done {
+            match result {
+                Ok(bytes) => {
+                    report.cached += 1;
+                    for map in texture_pack_map_ids(&bytes) {
+                        consider(map, &mut queue, &mut report.skipped);
+                    }
+                    let _ = id;
                 }
-            });
-        }
-    });
-    let mut done = results.into_inner().unwrap_or_else(|e| e.into_inner());
-    done.sort_by_key(|(id, _)| *id);
-    for (id, result) in done {
-        match result {
-            Ok(_) => report.cached += 1,
-            Err(e) => report.failed.push((id, e)),
+                Err(e) => report.failed.push((id, e)),
+            }
         }
     }
     report

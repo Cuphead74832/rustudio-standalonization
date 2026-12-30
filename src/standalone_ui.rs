@@ -1341,6 +1341,45 @@ impl Editor {
         ids
     }
 
+    /// Implicit terrain material packs across the project's places
+    /// (see `implicit_terrain_pack_ids`): engine assets no instance
+    /// names, without which an offline standalone draws terrain white.
+    fn standalone_terrain_asset_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut push_all = |found: Vec<u64>, ids: &mut Vec<u64>| {
+            for id in found {
+                if id != 0 && seen.insert(id) {
+                    ids.push(id);
+                }
+            }
+        };
+        push_all(
+            rustudio_core::assets::implicit_terrain_pack_ids(&self.game.doc),
+            &mut ids,
+        );
+        if let Some(proj) = &self.standalone.offline {
+            for entry in &proj.places {
+                let path = proj.root.join(&entry.file_name);
+                if self.game.doc.path.as_deref() == Some(path.as_path()) {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if let Ok(doc) = rustudio_core::doc::Document::from_place_bytes(
+                        &bytes,
+                        entry.file_name.clone(),
+                    ) {
+                        push_all(
+                            rustudio_core::assets::implicit_terrain_pack_ids(&doc),
+                            &mut ids,
+                        );
+                    }
+                }
+            }
+        }
+        ids
+    }
+
     /// Force-unload + re-request assets in the background: every id is
     /// fetched from the network again (bypassing memory/disk/project
     /// caches), and only successful responses land in the project's
@@ -2314,16 +2353,20 @@ impl Editor {
         // (StarterCharacter included) — but ids already in the
         // project's assets/ are skipped, not re-requested (unlike
         // project creation and the manual Re-crawl, which force
-        // every id). Off: skip the crawl entirely and pack the
-        // assets already crawled into the project (extra_asset_dirs
-        // above); memory/textures are left alone too.
+        // every id). Off: pack the assets already crawled into the
+        // project (extra_asset_dirs above); memory/textures are left
+        // alone too.
+        // Implicit terrain packs are engine assets, not project
+        // assets: always crawl the missing ones (present ones are
+        // skipped, no request) even with Re-crawl off, or the
+        // standalone draws terrain white.
         let crawl_ids = if draft.recrawl_on_export {
             self.standalone_project_asset_ids()
         } else {
-            Vec::new()
+            self.standalone_terrain_asset_ids()
         };
-        let crawling = draft.recrawl_on_export && !crawl_ids.is_empty();
-        if crawling {
+        let crawling = !crawl_ids.is_empty();
+        if crawling && draft.recrawl_on_export {
             self.game.assets.trim_memory();
             self.game.textures.evict_all_loose();
         }
