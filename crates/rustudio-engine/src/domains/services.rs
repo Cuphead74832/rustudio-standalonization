@@ -4868,6 +4868,8 @@ fn ugs_settings_path() -> Option<std::path::PathBuf> {
     }
     if !KEEP_UGS_PERSIST.load(std::sync::atomic::Ordering::Relaxed)
         || std::env::var_os("RUSTUDIO_NO_SETTINGS_SAVE").is_some()
+        || crate::standalone::is_standalone()
+        || rustudio_core::assets::standalone_offline_dir().is_some()
     {
         return None;
     }

@@ -148,7 +148,7 @@ static APP_STORAGE: std::sync::Mutex<Option<HashMap<String, String>>> = std::syn
 fn app_storage_init(map: &mut Option<HashMap<String, String>>) -> &mut HashMap<String, String> {
     map.get_or_insert_with(|| {
         #[cfg(not(target_arch = "wasm32"))]
-        if !cfg!(test) {
+        if !cfg!(test) && rustudio_core::assets::disk_cache_enabled() {
             let path = rustudio_core::assets::cache_dir().join("core-app-storage.json");
             if let Ok(text) = std::fs::read_to_string(&path) {
                 if let Ok(parsed) = serde_json::from_str::<HashMap<String, String>>(&text) {
@@ -173,7 +173,7 @@ fn app_storage_set(key: &str, val: &str) {
     }
     map.insert(key.to_string(), val.to_string());
     #[cfg(not(target_arch = "wasm32"))]
-    if !cfg!(test) {
+    if !cfg!(test) && rustudio_core::assets::disk_cache_enabled() {
         let dir = rustudio_core::assets::cache_dir();
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("core-app-storage.json");
@@ -185,7 +185,7 @@ fn app_storage_set(key: &str, val: &str) {
 
 fn app_storage_flush() {
     #[cfg(not(target_arch = "wasm32"))]
-    if !cfg!(test) {
+    if !cfg!(test) && rustudio_core::assets::disk_cache_enabled() {
         let mut guard = APP_STORAGE.lock().unwrap_or_else(|e| e.into_inner());
         let map = app_storage_init(&mut guard);
         let dir = rustudio_core::assets::cache_dir();

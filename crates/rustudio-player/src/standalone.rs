@@ -304,6 +304,10 @@ mod imp {
         allow_config_identity: bool,
         allow_multiplayer: bool,
         block_user_id_1: bool,
+        /// Effective Sleep Places: the profile value on a Server
+        /// template; always true on Client (the option is greyed
+        /// out and ignored there).
+        sleep_places: bool,
         debug_logs: bool,
         single_file: bool,
         template: TemplateKind,
@@ -755,6 +759,7 @@ mod imp {
             allow_config_identity: profile.allow_config_identity,
             allow_multiplayer: profile.allow_multiplayer,
             block_user_id_1: profile.block_user_id_1,
+            sleep_places: profile.sleep_places || profile.template != TemplateKind::Server,
             debug_logs: profile.debug_logs || cli_debug_logs,
             single_file: profile.single_file,
             template: profile.template,
@@ -1065,6 +1070,30 @@ mod imp {
                 keep_until: None,
             });
             Some(id)
+        }
+
+        /// Sleep Places off: starts an instance for every bundled
+        /// place that has none yet, at server startup. Each creation
+        /// runs on the 64 MiB stack thread (`new_instance_game`), one
+        /// place at a time, so memory grows by one instance per
+        /// place and a place that fails to start is logged and left
+        /// to start on demand at its first join instead.
+        fn wake_all_places(&mut self, rt: &Runtime, host: &mut dyn GameHost) -> Vec<u64> {
+            let mut awake = Vec::new();
+            for (place_id, _, _) in &rt.places {
+                if self.hosted_place(*place_id, u64::MAX).is_some() {
+                    awake.push(*place_id);
+                    continue;
+                }
+                match self.create_instance(rt, *place_id, host, false) {
+                    Some(_) => awake.push(*place_id),
+                    None => teleport_log(
+                        rt,
+                        &format!("place {place_id} did not start at server startup; it starts on first join"),
+                    ),
+                }
+            }
+            awake
         }
 
         /// The main-place instance new joiners land in (recreated when it
@@ -1478,6 +1507,7 @@ mod imp {
                     inst.local,
                     clients,
                     inst.keep_until.is_some_and(|until| Instant::now() < until),
+                    rt.sleep_places,
                 );
                 if !unload {
                     i += 1;
@@ -2030,8 +2060,11 @@ mod imp {
         local: bool,
         clients: usize,
         keep_until_future: bool,
+        sleep_places: bool,
     ) -> bool {
-        !is_rendered && !local && clients == 0 && !keep_until_future
+        // Sleep Places off (Server profile): an empty instance never
+        // unloads; it stays awake for the next join/teleport.
+        sleep_places && !is_rendered && !local && clients == 0 && !keep_until_future
     }
 
     enum KickStage {
@@ -3502,10 +3535,16 @@ mod imp {
             }
             println!("Starting {} server on port {} (UDP)", rt.game_name, listener.addr().port());
             println!("Place {} (GameId {}), teleport mode: MultiInstance", rt.main_place_id, rt.game_id);
-            println!(
-                "No place instance running yet: place {} starts on first join/teleport and unloads when empty",
-                rt.main_place_id
-            );
+            if rt.sleep_places {
+                println!(
+                    "No place instance running yet: place {} starts on first join/teleport and unloads when empty",
+                    rt.main_place_id
+                );
+            } else {
+                println!(
+                    "Sleep Places is off: every place instance starts now and never sleeps, even when empty"
+                );
+            }
             println!(
                 "Players join from the client standalone: Connect, this machine's IP, port {}",
                 listener.addr().port()
@@ -3526,6 +3565,18 @@ mod imp {
                 pending_joins: Vec::new(),
                 closing: Vec::new(),
             };
+            if !rt.sleep_places {
+                // Every bundled place awake from startup; joins and
+                // teleports land in these instances, and empty ones
+                // are never unloaded (instance_should_unload).
+                let awake = manager.wake_all_places(&rt, &mut host);
+                println!(
+                    "Place instances awake at startup: {} of {}",
+                    awake.len(),
+                    rt.places.len()
+                );
+                let _ = std::io::stdout().flush();
+            }
             let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
             std::thread::spawn(move || {
                 use std::io::BufRead as _;
@@ -3636,6 +3687,7 @@ mod imp {
                 allow_config_identity: allow_config,
                 allow_multiplayer: true,
                 block_user_id_1: true,
+                sleep_places: true,
                 debug_logs: false,
                 single_file: true,
                 template: TemplateKind::Client,
@@ -3720,13 +3772,96 @@ mod imp {
         fn empty_instances_unload_main_included() {
             // Server main: carries its Game in the instance, so it
             // is not rendered; empty means unload.
-            assert!(instance_should_unload(false, false, 0, false));
+            assert!(instance_should_unload(false, false, 0, false, true));
             // Occupied, rendered (local player's own), local solo,
             // and reconnect-grace instances stay.
-            assert!(!instance_should_unload(false, false, 1, false));
-            assert!(!instance_should_unload(true, false, 0, false));
-            assert!(!instance_should_unload(false, true, 0, false));
-            assert!(!instance_should_unload(false, false, 0, true));
+            assert!(!instance_should_unload(false, false, 1, false, true));
+            assert!(!instance_should_unload(true, false, 0, false, true));
+            assert!(!instance_should_unload(false, true, 0, false, true));
+            assert!(!instance_should_unload(false, false, 0, true, true));
+            // Sleep Places off: empty instances never unload.
+            assert!(!instance_should_unload(false, false, 0, false, false));
+        }
+
+        /// Sleep Places off on a Server: every bundled place instance
+        /// is awake at startup and empty instances survive; with it on
+        /// (the default) the same empty instances unload. Ignored by
+        /// default for the same process-wide globals as the guest
+        /// teleport test; run explicitly:
+        ///   cargo test -p rustudio-player --lib -- --ignored sleep_places_off
+        #[test]
+        #[ignore = "sets process-wide standalone globals; run explicitly"]
+        fn sleep_places_off_wakes_every_place_and_never_unloads() {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(sleep_places_off_inner)
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+
+        fn sleep_places_off_inner() {
+            struct Restore;
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    *RUNTIME
+                        .get_or_init(|| RwLock::new(None))
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    rustudio_engine::standalone::clear_standalone();
+                }
+            }
+            let _restore = Restore;
+            let mut rt = runtime(true, Config::default());
+            rt.template = TemplateKind::Server;
+            rt.sleep_places = false;
+            rt.main_place_id = 1;
+            rt.places = vec![
+                (1, "1.rbxl".into(), synthetic_place("PlaceOneMarker")),
+                (22, "22.rbxl".into(), synthetic_place("PlaceTwoMarker")),
+            ];
+            let rt = Arc::new(rt);
+            *RUNTIME
+                .get_or_init(|| RwLock::new(None))
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(rt.clone());
+            let listener = Listener::bind_standalone(
+                "127.0.0.1:0".parse().unwrap(),
+                bearer_key(&rt),
+            )
+            .expect("bind listener");
+            let port = listener.addr().port();
+            let mut manager = HostManager {
+                listener,
+                instances: Vec::new(),
+                limbo: Vec::new(),
+                next_id: 1,
+                rendered_id: 0,
+                has_local: false,
+                port,
+                pending_teleports: Vec::new(),
+                pending_joins: Vec::new(),
+                closing: Vec::new(),
+            };
+            // Both places awake at boot, nobody in either.
+            let awake = manager.wake_all_places(&rt, &mut ());
+            assert_eq!(awake, vec![1, 22]);
+            assert_eq!(manager.instances.len(), 2);
+            assert!(manager
+                .instances
+                .iter()
+                .all(|i| i.game.as_ref().is_some_and(|g| g.is_playing())));
+            // Empty and never sleeping: unload pass keeps both.
+            manager.unload_empty(&rt, &mut ());
+            assert_eq!(manager.instances.len(), 2, "empty instances slept");
+            // A join/teleport target finds the awake instance.
+            assert!(manager.hosted_place(22, u64::MAX).is_some());
+            // Sleep Places on (default): the same empty instances unload.
+            let mut sleeping = runtime(true, Config::default());
+            sleeping.template = TemplateKind::Server;
+            sleeping.sleep_places = true;
+            manager.unload_empty(&sleeping, &mut ());
+            assert!(manager.instances.is_empty(), "empty instances stayed awake");
         }
 
         #[test]

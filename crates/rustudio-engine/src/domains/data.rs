@@ -305,13 +305,22 @@ fn local_datastore_file(lua: &Lua) -> Option<std::path::PathBuf> {
     let base_dir = datastore_savefile_dir()
         .or_else(|| TEST_DATASTORE_DIR.with(|c| c.borrow().clone()))?;
     #[cfg(not(test))]
-    let base_dir = datastore_savefile_dir()
-        .or_else(|| {
-            std::env::var_os("RUSTUDIO_LOCAL_DATASTORE_DIR")
-                .filter(|v| !v.is_empty())
-                .map(std::path::PathBuf::from)
-        })
-        .unwrap_or_else(|| rustudio_core::paths::state().join("rustudio").join("datastores"));
+    let base_dir = match datastore_savefile_dir().or_else(|| {
+        std::env::var_os("RUSTUDIO_LOCAL_DATASTORE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    }) {
+        Some(dir) => dir,
+        // An exported standalone's savefile is pinned beside the exe; if
+        // that pin is ever missing it stays in memory rather than writing
+        // to the rustudio appdata state folder.
+        None if crate::standalone::is_standalone()
+            || rustudio_core::assets::standalone_offline_dir().is_some() =>
+        {
+            return None;
+        }
+        None => rustudio_core::paths::state().join("rustudio").join("datastores"),
+    };
     Some(base_dir.join(local_datastore_name(lua)))
 }
 

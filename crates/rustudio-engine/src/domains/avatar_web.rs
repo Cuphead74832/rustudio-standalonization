@@ -182,7 +182,11 @@ pub fn start_asset(id: u64, format: Option<String>) -> u64 {
             "assets/{id}_{}.bin",
             format.as_deref().unwrap_or("vlatest")
         ));
-        let r: Bytes = match std::fs::read(&cache) {
+        let r: Bytes = match if rustudio_core::assets::disk_cache_enabled() {
+            std::fs::read(&cache)
+        } else {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        } {
             Ok(b) if !b.is_empty() => Ok(b),
             _ => (|| {
                 if format.is_none() {
@@ -210,10 +214,12 @@ pub fn start_asset(id: u64, format: Option<String>) -> u64 {
                 if status != 200 {
                     return Err(http_error(status));
                 }
-                if let Some(dir) = cache.parent() {
-                    let _ = std::fs::create_dir_all(dir);
+                if rustudio_core::assets::disk_cache_enabled() {
+                    if let Some(dir) = cache.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let _ = std::fs::write(&cache, &bytes);
                 }
-                let _ = std::fs::write(&cache, &bytes);
                 Ok(bytes)
             })(),
         };

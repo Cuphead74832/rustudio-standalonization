@@ -9,7 +9,38 @@ use rustudio_engine::voice_stream::Packet;
 impl Game {
     /// What the active client's player said since the last call.
     pub(super) fn take_voice(&mut self) -> voice::Outgoing {
-        self.with_side(Side::Client, |rt, _, _| voice::take_outgoing(&rt.lua)).unwrap_or_default()
+        let said = self
+            .with_side(Side::Client, |rt, _, _| voice::take_outgoing(&rt.lua))
+            .unwrap_or_default();
+        // Standalone Debug logs only (phase log file set): why voice
+        // turned on or off, so a button turning itself off names its cause.
+        if let Some(is_on) = said.active {
+            crate::play::network::guest_phase_log(&format!(
+                "voice {}: {}",
+                if is_on { "on" } else { "off" },
+                said.active_reason.as_deref().unwrap_or("no reason recorded")
+            ));
+        }
+        said
+    }
+
+    /// Ends this Game's microphone users (server, active client and parked
+    /// client slots) when its Play session stops. Other Games in this
+    /// process (standalone place instances) keep theirs: the shared
+    /// microphone is not ended globally.
+    pub(crate) fn end_microphone_users(&mut self) {
+        let Some(s) = self.play.as_ref() else { return };
+        if let Some(server) = &s.server {
+            voice::end_microphone(&server.runtime.lua);
+        }
+        if let Some(client) = &s.client {
+            voice::end_microphone(&client.runtime.lua);
+        }
+        for slot in s.client_slots.iter().flatten() {
+            if let Some(side) = &slot.side {
+                voice::end_microphone(&side.runtime.lua);
+            }
+        }
     }
 
     /// A client that runs in this Game (without a network link) speaks.

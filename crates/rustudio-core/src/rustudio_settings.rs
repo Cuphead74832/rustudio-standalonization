@@ -821,7 +821,18 @@ fn default_file() -> PathBuf {
 /// the user's file, `RUSTUDIO_SETTINGS_FILE` an explicit one; never under
 /// `RUSTUDIO_DETERMINISTIC`.
 fn file_for(persist: bool, deterministic: bool, explicit: Option<PathBuf>) -> Option<PathBuf> {
-    if deterministic {
+    file_for_standalone(persist, deterministic, explicit, crate::assets::standalone_offline_dir().is_some())
+}
+
+/// An exported standalone never reads or writes the settings file (no
+/// rustudio appdata, no persisted consent), explicit path included.
+fn file_for_standalone(
+    persist: bool,
+    deterministic: bool,
+    explicit: Option<PathBuf>,
+    is_standalone: bool,
+) -> Option<PathBuf> {
+    if deterministic || is_standalone {
         return None;
     }
     explicit.or_else(|| persist.then(default_file))
@@ -3251,6 +3262,10 @@ mod tests {
         assert_eq!(file_for(true, true, None), None);
         assert_eq!(file_for(false, true, Some("/x.json".into())), None);
         assert_eq!(file_for(false, false, Some("/x.json".into())), Some(PathBuf::from("/x.json")));
+        // Standalone: no settings file at all, explicit path included, so
+        // consent/settings can never land in the rustudio appdata.
+        assert_eq!(file_for_standalone(true, false, None, true), None);
+        assert_eq!(file_for_standalone(false, false, Some("/x.json".into()), true), None);
     }
 
     #[test]

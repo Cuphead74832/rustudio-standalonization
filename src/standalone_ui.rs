@@ -123,6 +123,10 @@ pub struct ProfileDraft {
     /// it on). Guests joining with UserId 1 are refused; the host
     /// is unaffected.
     pub block_user_id_1: bool,
+    /// "Sleep Places" checkbox; on by default (the struct's serde
+    /// default fills it from `Default`, so old profiles load with
+    /// it on). Server profiles only; greyed out on Client.
+    pub sleep_places: bool,
     /// "MultiInstance" (default) | "HostTeleportsAll" | "LocalTeleport"
     pub teleport_mode: String,
     pub template_path: String,
@@ -153,6 +157,7 @@ impl Default for ProfileDraft {
             debug_logs: false,
             recrawl_on_export: false,
             block_user_id_1: true,
+            sleep_places: true,
             teleport_mode: "MultiInstance".into(),
             template_path: String::new(),
             output_dir: String::new(),
@@ -253,6 +258,7 @@ impl ProfileDraft {
             debug_logs: self.debug_logs,
             recrawl_on_export: self.recrawl_on_export,
             block_user_id_1: self.block_user_id_1,
+            sleep_places: self.sleep_places,
             teleport_mode: match self.teleport_mode.as_str() {
                 "HostTeleportsAll" => TeleportMode::HostTeleportsAll,
                 "LocalTeleport" => TeleportMode::LocalTeleport,
@@ -688,16 +694,16 @@ fn export_profiles_fields_height(window_h: f32, footer_extra_h: f32, notice_h: f
     // The 16 field rows are ~385px; never reserve more than that,
     // and keep at least a few rows visible on short screens (the
     // rest scrolls, scrollbar always visible). The reserve covers
-    // the pinned Options block with its five checkboxes and the
+    // the pinned Options block with its six checkboxes and the
     // fixed-height scrolling preservation note below them.
-    (window_h - 362.0 - footer_extra_h - notice_h).clamp(56.0, 385.0)
+    (window_h - 386.0 - footer_extra_h - notice_h).clamp(40.0, 385.0)
 }
 
 /// Height of the scrolling preservation note pinned under Options.
 /// Fixed (never derived from the text length or the window), so the
 /// long note wraps and scrolls inside it instead of growing the
 /// window; Options and the footer stay visible at every size.
-const EXPORT_PROFILES_NOTE_H: f32 = 84.0;
+const EXPORT_PROFILES_NOTE_H: f32 = 60.0;
 
 /// The preservation note under Options, in three parts so the middle
 /// part can be bold. Concatenated they are the exact note text;
@@ -1143,6 +1149,21 @@ pub fn show_export_profiles_window(
                             "On (default): a client joining with UserId 1 is \
                              disconnected immediately, so nobody can claim \
                              creator/admin power. The host is unaffected.",
+                        )
+                        .changed();
+                    // Server only: a Client profile shows it greyed out
+                    // and ignores it.
+                    let is_server = p.template == "Server" && p.platform().allows_server();
+                    changed |= ui
+                        .add_enabled(
+                            is_server,
+                            egui::Checkbox::new(&mut p.sleep_places, "Sleep Places"),
+                        )
+                        .on_hover_text(
+                            "Server only. On (default): a place instance starts \
+                             when the first player joins it and shuts off when \
+                             empty. Off: every place instance starts at server \
+                             startup and never sleeps, even with nobody in it.",
                         )
                         .changed();
                     changed |= ui
@@ -2975,6 +2996,26 @@ mod tests {
     }
 
     #[test]
+    fn sleep_places_defaults_on_and_persists() {
+        // New profiles and old export-profiles.json without the
+        // field both load with Sleep Places on.
+        assert!(ProfileDraft::default().sleep_places);
+        let draft: ProfileDraft =
+            serde_json::from_str(r#"{"platform":"Windows","template":"Server"}"#).unwrap();
+        assert!(draft.sleep_places);
+        assert!(draft.to_export_profile().sleep_places);
+        // Opting out round-trips through the persisted JSON and
+        // into the export profile.
+        let draft: ProfileDraft =
+            serde_json::from_str(r#"{"template":"Server","sleep_places":false}"#).unwrap();
+        assert!(!draft.sleep_places);
+        assert!(!draft.to_export_profile().sleep_places);
+        let text = serde_json::to_string(&draft).unwrap();
+        let back: ProfileDraft = serde_json::from_str(&text).unwrap();
+        assert!(!back.sleep_places);
+    }
+
+    #[test]
     fn export_preservation_note_is_exact() {
         // Spelling/punctuation intentional; do not "fix".
         assert_eq!(
@@ -2995,16 +3036,16 @@ mod tests {
             // the content minimum cannot grow the window offscreen.
             assert!(size[1] <= 646.0, "height {size:?} for {w}x{h}");
             let fields = export_profiles_fields_height(size[1], 0.0, 0.0);
-            assert!(fields + 362.0 <= size[1] + 0.5, "{w}x{h} fields {fields}");
-            assert!(fields >= 56.0, "{w}x{h} fields {fields}");
+            assert!(fields + 386.0 <= size[1] + 0.5, "{w}x{h} fields {fields}");
+            assert!(fields >= 40.0, "{w}x{h} fields {fields}");
         }
         // Default screen: fields + Options + footer fit un-scrolled.
         assert_eq!(export_profiles_size(1920.0, 1080.0), [840.0, 646.0]);
-        assert_eq!(export_profiles_fields_height(646.0, 0.0, 0.0), 284.0);
+        assert_eq!(export_profiles_fields_height(646.0, 0.0, 0.0), 260.0);
         // Short screen: fields shrink and scroll, footer stays.
         assert_eq!(export_profiles_size(800.0, 600.0), [760.0, 560.0]);
-        assert_eq!(export_profiles_fields_height(560.0, 15.0, 0.0), 183.0);
+        assert_eq!(export_profiles_fields_height(560.0, 15.0, 0.0), 159.0);
         // A notice shrinks the fields, never the pinned sections.
-        assert_eq!(export_profiles_fields_height(560.0, 15.0, 52.0), 131.0);
+        assert_eq!(export_profiles_fields_height(560.0, 15.0, 52.0), 107.0);
     }
 }

@@ -1887,6 +1887,10 @@ pub const MICROPHONE_POLL_S: f64 = 0.005;
 /// The microphone closes when the game that uses it hasn't run for this long
 /// (Play is paused or hangs).
 pub const MICROPHONE_LEASE_S: f64 = 1.0;
+/// A fresh claim by another client is held this long against a contender
+/// stepping in the same process: the holder refreshes every frame, so a
+/// claim older than this belongs to a client that stopped stepping.
+pub const MICROPHONE_CLAIM_HOLD_S: f64 = 0.25;
 /// Wait before opening a microphone that failed or was unplugged again.
 pub const MICROPHONE_RETRY_S: f64 = 1.0;
 /// How often the open microphone is compared with the system's default one.

@@ -266,3 +266,19 @@ Edit round 2 (2026-12-26, the test report):
   Window/taskbar frame fixes apply to the studio only, not standalones.
 - Auto-updater removed completely: official rustudio updates are never
   checked, downloaded or installed by this fork.
+
+- Standalone voice fix: exported games skip the microphone consent
+  popup entirely (permission is allowed there, the microphone button is
+  the choice, and no consent is persisted), the microphone indicator is
+  shown over the standalone game, one place instance stopping no longer
+  ends the microphone for the other instances in the process, and two
+  clients in one process no longer steal the microphone from each other
+  every frame. Debug logs name why voice turned on or off. Exported
+  standalones write nothing to the rustudio appdata: settings and game
+  settings are memory-only and disk caches (pipeline, bytecode, app
+  storage, collision) are off there.
+- Export wizard "Sleep Places" checkbox, on by default, Server
+  profiles only (greyed out on Client): on keeps place instances
+  lazy (start on first join, unload when empty); off starts every
+  bundled place instance at server startup and never unloads an
+  empty one. Old profiles and manifests default to on.

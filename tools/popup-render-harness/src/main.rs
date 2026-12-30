@@ -95,6 +95,7 @@ pub struct ProfileDraft {
     pub debug_logs: bool,
     pub recrawl_on_export: bool,
     pub block_user_id_1: bool,
+    pub sleep_places: bool,
     pub teleport_mode: String,
     pub template_path: String,
     pub output_dir: String,
@@ -124,6 +125,7 @@ impl Default for ProfileDraft {
             debug_logs: false,
             recrawl_on_export: false,
             block_user_id_1: true,
+            sleep_places: true,
             teleport_mode: "MultiInstance".into(),
             template_path: String::new(),
             output_dir: String::new(),
@@ -434,13 +436,13 @@ mod tests {
             assert!(size[1] <= h - 40.0, "height must fit {w}x{h}: {size:?}");
             assert!(size[1] <= 646.0, "height {size:?} for {w}x{h}");
             let fields = export_profiles_fields_height(size[1], 0.0, 0.0);
-            assert!(fields + 362.0 <= size[1] + 0.5, "{w}x{h} fields {fields}");
-            assert!(fields >= 56.0, "{w}x{h} fields {fields}");
+            assert!(fields + 386.0 <= size[1] + 0.5, "{w}x{h} fields {fields}");
+            assert!(fields >= 40.0, "{w}x{h} fields {fields}");
         }
         assert_eq!(export_profiles_size(1920.0, 1080.0), [840.0, 646.0]);
-        assert_eq!(export_profiles_fields_height(646.0, 0.0, 0.0), 284.0);
+        assert_eq!(export_profiles_fields_height(646.0, 0.0, 0.0), 260.0);
         assert_eq!(export_profiles_size(800.0, 600.0), [760.0, 560.0]);
-        assert_eq!(export_profiles_fields_height(560.0, 15.0, 0.0), 183.0);
-        assert_eq!(export_profiles_fields_height(560.0, 15.0, 52.0), 131.0);
+        assert_eq!(export_profiles_fields_height(560.0, 15.0, 0.0), 159.0);
+        assert_eq!(export_profiles_fields_height(560.0, 15.0, 52.0), 107.0);
     }
 }

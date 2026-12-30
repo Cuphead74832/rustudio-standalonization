@@ -1614,6 +1614,9 @@ pub fn asset_in_format(id: u64, format: &str) -> Option<Vec<u8>> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+    if rustudio_core::assets::offline() {
+        return None;
+    }
     use std::io::Read;
     let cache = rustudio_core::assets::cache_dir().join(format!("assets/{id}_{format}.bin"));
     if let Ok(b) = std::fs::read(&cache) {
@@ -1679,6 +1682,9 @@ fn meshpart_head(client: &SharedClient, id: u64) -> Option<Vec<u8>> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+    if rustudio_core::assets::offline() {
+        return None;
+    }
     let cache = rustudio_core::assets::cache_dir().join(format!("assets/{id}_avatar_meshpart_head.bin"));
     if let Ok(b) = std::fs::read(&cache) {
         if !b.is_empty() {

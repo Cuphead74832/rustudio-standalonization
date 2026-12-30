@@ -162,7 +162,7 @@ const CACHE_BUDGET: u64 = 512 << 20;
 fn cache_file(id: &str, fidelity: u32) -> Option<PathBuf> {
     use std::hash::{Hash, Hasher};
     // Generated ids can be reused for different geometry in the next session.
-    if id.starts_with("rbxtemp://") {
+    if id.starts_with("rbxtemp://") || !rustudio_core::assets::disk_cache_enabled() {
         return None;
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();

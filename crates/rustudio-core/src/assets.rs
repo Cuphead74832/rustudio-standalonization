@@ -88,6 +88,14 @@ pub fn content_dir() -> PathBuf {
     link
 }
 
+/// Whether disk caches under [`cache_dir`] may be read or written. An
+/// exported standalone writes nothing to the rustudio appdata/cache (and
+/// its script bytecode must not be extracted to disk), so every disk
+/// cache is off there; memory caches still work.
+pub fn disk_cache_enabled() -> bool {
+    standalone_offline_dir().is_none()
+}
+
 /// The asset cache folder: RUSTUDIO_CACHE_DIR, else ~/.cache/rustudio.
 pub fn cache_dir() -> PathBuf {
     if let Ok(p) = std::env::var("RUSTUDIO_CACHE_DIR") {

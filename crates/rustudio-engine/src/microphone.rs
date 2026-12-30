@@ -117,6 +117,10 @@ struct State {
     muted_users: HashSet<u64>,
     /// Clients that already applied their initial start-muted state.
     started_muted: HashSet<u64>,
+    /// Clients whose Play session ended ([`User::end`]): they get nothing
+    /// more, however often their VM steps while it closes. Other Games in
+    /// the same process (standalone place instances) keep their own.
+    ended_users: HashSet<u64>,
     /// The client that shows a microphone button of its own, and when it did.
     has_button: Option<(u64, Instant)>,
     capture: Option<Capture>,
@@ -170,12 +174,26 @@ pub fn shared() -> &'static Arc<Microphone> {
 }
 
 /// The person's answer, or no while a program controls rustudio: it isn't
-/// opened then and nobody is asked.
+/// opened then and nobody is asked. An exported standalone never asks: the
+/// microphone button the player presses is the choice, and no consent is
+/// written anywhere (its settings are memory-only, and asking there left
+/// the button toggling itself back off, as the question was never shown).
 pub fn permission() -> Permission {
-    if rustudio_core::speech::agent_controls() {
-        return Permission::Denied;
+    permission_for(
+        rustudio_core::speech::agent_controls(),
+        crate::standalone::is_standalone(),
+        rustudio_core::rustudio_settings::microphone(),
+    )
+}
+
+fn permission_for(agent_controls: bool, is_standalone: bool, saved: Permission) -> Permission {
+    if agent_controls {
+        Permission::Denied
+    } else if is_standalone {
+        Permission::Allowed
+    } else {
+        saved
     }
-    rustudio_core::rustudio_settings::microphone()
 }
 
 impl Microphone {
@@ -217,6 +235,7 @@ impl Microphone {
         s.speaker = None;
         s.muted_users.clear();
         s.started_muted.clear();
+        s.ended_users.clear();
         self.settle(&mut s);
     }
 
@@ -376,11 +395,66 @@ impl User {
     /// every frame. `is_sending`: as packets for other players too.
     pub fn claim(&self, speaker: i64, is_sending: bool) {
         let mut s = lock(&self.microphone.state);
-        if s.session == self.session {
+        if s.session == self.session && !s.ended_users.contains(&self.id) {
+            // One microphone, several clients in this process (standalone
+            // place instances, multi-client): a fresh claim by another
+            // unmuted client is not stolen, or the two would take it from
+            // each other every frame and both buttons would turn off. The
+            // holder gives it up by releasing (losing the focus mutes its
+            // audio, which releases), muting, ending, or going quiet for
+            // the lease.
+            let held_by_other = s.claim.as_ref().is_some_and(|c| {
+                c.user != self.id
+                    && c.at.elapsed() <= Duration::from_secs_f64(mech::MICROPHONE_CLAIM_HOLD_S)
+                    && !s.is_user_muted(c.user)
+                    && !s.ended_users.contains(&c.user)
+            });
+            if held_by_other {
+                return;
+            }
             s.speaker = Some(speaker);
             s.claim = Some(Claim { user: self.id, at: Instant::now(), is_sending });
             self.microphone.settle(&mut s);
         }
+    }
+
+    /// This client's Play session ended: the microphone closes for it and
+    /// it cannot claim again, without touching other clients or Games in
+    /// this process.
+    pub fn end(&self) {
+        let mut s = lock(&self.microphone.state);
+        s.ended_users.insert(self.id);
+        s.muted_users.remove(&self.id);
+        s.started_muted.remove(&self.id);
+        if s.claim.take_if(|c| c.user == self.id).is_some() {
+            self.microphone.settle(&mut s);
+        }
+    }
+
+    /// Why this client is not live, for the debug log; None when it is.
+    pub fn live_blocker(&self) -> Option<String> {
+        let s = lock(&self.microphone.state);
+        if s.ended_users.contains(&self.id) || s.session != self.session {
+            return Some("its Play session ended".into());
+        }
+        if !s.is_armed {
+            return Some("no person drives this window".into());
+        }
+        match (self.microphone.permission)() {
+            Permission::Ask => return Some("microphone permission not answered yet".into()),
+            Permission::Denied => return Some("microphone permission denied".into()),
+            Permission::Allowed => {}
+        }
+        if s.is_user_muted(self.id) {
+            return Some("muted".into());
+        }
+        if !s.claim.as_ref().is_some_and(|c| c.user == self.id) {
+            return Some("another client in this process has the microphone".into());
+        }
+        if let Some(problem) = s.capture.as_ref().and_then(|c| lock(&c.shared.problem).clone()) {
+            return Some(format!("device problem: {problem}"));
+        }
+        None
     }
 
     /// Who speaks into this computer's microphone, or did last: a
@@ -423,7 +497,7 @@ impl User {
 
     pub fn set_muted(&self, on: bool) {
         let mut s = lock(&self.microphone.state);
-        if s.session == self.session {
+        if s.session == self.session && !s.ended_users.contains(&self.id) {
             if on {
                 s.muted_users.insert(self.id);
             } else {
@@ -436,7 +510,7 @@ impl User {
     /// Mutes this client for the start of its session, once.
     pub fn start_muted(&self) {
         let mut s = lock(&self.microphone.state);
-        if s.session == self.session && s.started_muted.insert(self.id) {
+        if s.session == self.session && !s.ended_users.contains(&self.id) && s.started_muted.insert(self.id) {
             s.muted_users.insert(self.id);
             self.microphone.settle(&mut s);
         }
@@ -478,6 +552,7 @@ impl Drop for User {
         let mut s = lock(&self.microphone.state);
         s.muted_users.remove(&self.id);
         s.started_muted.remove(&self.id);
+        s.ended_users.remove(&self.id);
         if s.claim.take_if(|c| c.user == self.id).is_some() {
             self.microphone.settle(&mut s);
         }
@@ -752,6 +827,65 @@ mod tests {
             a.is_open()
         });
         assert!(a.is_live() && !mic.status().is_muted);
+    }
+
+    #[test]
+    fn a_standalone_never_asks_and_never_persists_consent() {
+        // Exported game: allowed without the question, whatever was saved;
+        // studio/player keep the saved answer; a program in control is
+        // refused either way.
+        assert_eq!(permission_for(false, true, Permission::Ask), Permission::Allowed);
+        assert_eq!(permission_for(false, true, Permission::Denied), Permission::Allowed);
+        assert_eq!(permission_for(false, false, Permission::Ask), Permission::Ask);
+        assert_eq!(permission_for(false, false, Permission::Denied), Permission::Denied);
+        assert_eq!(permission_for(true, true, Permission::Allowed), Permission::Denied);
+    }
+
+    #[test]
+    fn two_clients_in_one_process_do_not_steal_the_microphone_each_frame() {
+        let (mic, _fake) = microphone(Permission::Allowed);
+        mic.arm();
+        let (a, b) = (mic.user(), mic.user());
+        a.set_muted(false);
+        b.set_muted(false);
+        // Both step every frame, as two standalone instances do: the first
+        // holder keeps it, so its button stays on.
+        for _ in 0..20 {
+            a.claim(1, true);
+            b.claim(2, true);
+            assert!(a.is_live(), "holder turned off by the other client");
+            assert!(!b.is_live());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The holder ending (its instance unloads) frees it for the other,
+        // and the ended client cannot take it back while it closes.
+        a.end();
+        b.claim(2, true);
+        assert!(b.is_live());
+        a.claim(1, true);
+        assert!(b.is_live() && !a.is_live());
+        assert_eq!(a.live_blocker().as_deref(), Some("its Play session ended"));
+    }
+
+    #[test]
+    fn ending_one_game_leaves_another_games_microphone_on() {
+        // A standalone host runs several Games in one process; an empty
+        // instance unloading ends only its own clients.
+        let (mic, _fake) = microphone(Permission::Allowed);
+        mic.arm();
+        let rendered = mic.user();
+        let instance = mic.user();
+        rendered.set_muted(false);
+        rendered.claim(1, true);
+        assert!(rendered.is_live());
+        instance.end();
+        rendered.claim(1, true);
+        assert!(rendered.is_live(), "another Game stopping turned this one off");
+        rendered.set_muted(true);
+        assert!(!rendered.is_live());
+        rendered.set_muted(false);
+        rendered.claim(1, true);
+        assert!(rendered.is_live());
     }
 
     #[test]

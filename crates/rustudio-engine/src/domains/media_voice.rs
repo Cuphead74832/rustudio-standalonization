@@ -60,12 +60,22 @@ pub struct Voice {
     is_web_told: bool,
 }
 
+/// This VM's Play session ended: its microphone user ends with it, other
+/// Games in this process keep theirs (microphone.rs `User::end`).
+pub fn end_microphone(lua: &Lua) {
+    if let Ok(v) = voice(lua) {
+        v.microphone.end();
+    }
+}
+
 /// What a client has for the server.
 #[derive(Default)]
 pub struct Outgoing {
     pub packets: Vec<Packet>,
     /// The player's microphone went on or off.
     pub active: Option<bool>,
+    /// Why it went on or off, for the standalone debug log.
+    pub active_reason: Option<String>,
 }
 
 impl Voice {
@@ -282,7 +292,7 @@ fn step_client(lua: &Lua, has_peer: bool) -> mlua::Result<()> {
         voice(lua)?.microphone.release();
         return Ok(());
     };
-    let (own, my_id, has_voice, is_needed, has_company) = {
+    let (own, my_id, has_voice, is_needed, has_company, is_audio_muted) = {
         let v = voice(lua)?;
         let w = world(lua)?;
         let m = media(lua)?;
@@ -295,7 +305,7 @@ fn step_client(lua: &Lua, has_peer: bool) -> mlua::Result<()> {
         let has_voice = is_hidden || !heard.is_empty();
         // (the client that has the speakers has the microphone: the focused one)
         let is_needed = !w.input.audio_muted && (is_hidden || heard.iter().any(|i| !pb(d, *i, "Muted", false)));
-        (own, user_id(d, me), has_voice, is_needed, has_company)
+        (own, user_id(d, me), has_voice, is_needed, has_company, w.input.audio_muted)
     };
     if cfg!(target_arch = "wasm32") && is_needed && !std::mem::replace(&mut voice(lua)?.is_web_told, true) {
         let why = "AudioDeviceInput and voice chat are not available in the web version";
@@ -315,6 +325,17 @@ fn step_client(lua: &Lua, has_peer: bool) -> mlua::Result<()> {
         if is_live != v.is_live {
             v.is_live = is_live;
             v.outgoing.active = Some(is_live);
+            v.outgoing.active_reason = Some(if is_live {
+                "unmuted, permission allowed, this client has the microphone".into()
+            } else if !is_needed {
+                if is_audio_muted {
+                    "this client is not the audible/focused one".into()
+                } else {
+                    "no unmuted voice anybody can hear".into()
+                }
+            } else {
+                v.microphone.live_blocker().unwrap_or_else(|| "not live".into())
+            });
             if is_live {
                 v.speaking.insert(me);
             } else {
@@ -694,10 +715,15 @@ mod tests {
         let (_, far) = heard(43.5);
         assert!((0.15..0.35).contains(&(far / right)), "half way a quarter: {far} of {right}");
         assert_eq!(heard(90.0), (0.0, 0.0));
-        // Without the focus only the voice spoken on this computer.
+        // Without the focus only the voice spoken on this computer. (The
+        // unfocused client releases the microphone: its audio is muted.)
         let _ = heard(0.0);
+        world(&rt.lua).unwrap().input.audio_muted = true;
+        run(&rt, 0.05);
+        // (the focused client is one microphone user, claiming each frame)
+        let focused = microphone.user();
         for (speaker, is_heard) in [(9, false), (0, true)] {
-            microphone.user().claim(speaker, true);
+            focused.claim(speaker, true);
             let mut stereo = [0.0; 64];
             mix_default(&rt.lua, 0, &mut stereo, true).unwrap();
             assert_eq!(stereo.iter().any(|s| *s != 0.0), is_heard);
@@ -842,6 +868,34 @@ mod tests {
         core("assert(V.VoiceChatState ~= Enum.VoiceChatState.Joined) V:PublishPause(false)");
         run(&rt, 0.1);
         assert!(!refused.status().is_open);
+    }
+
+    /// A headless server instance and a host-side guest proxy step voice
+    /// every frame beside a real client: neither may claim this
+    /// computer's microphone (the guest's own process has theirs).
+    #[test]
+    fn server_and_guest_proxy_never_claim_the_microphone() {
+        for (why, server, proxy) in [("server", true, false), ("guest proxy", false, true)] {
+            let (rt, microphone) = client("");
+            {
+                let mut w = world(&rt.lua).unwrap();
+                let d = w.dm();
+                let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+                d.dom.insert(players, InstanceBuilder::new("Player").with_name("Other").with_property("UserId", 8i64));
+                w.has_peer = true;
+                if server {
+                    w.side = Side::Server;
+                }
+                if proxy {
+                    w.play_peer = Some(Box::default());
+                }
+            }
+            run(&rt, 0.3);
+            assert!(
+                !microphone.status().is_wanted && !microphone.status().is_open,
+                "{why} claimed the microphone"
+            );
+        }
     }
 
     #[test]

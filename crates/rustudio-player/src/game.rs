@@ -591,7 +591,10 @@ impl Game {
         Self {
             phys: Default::default(),
             fullscreen: false,
-            keep_game_settings: !cfg!(test),
+            // Standalone instance Games are made here too: no appdata.
+            keep_game_settings: !cfg!(test)
+                && rustudio_core::assets::standalone_offline_dir().is_none()
+                && !rustudio_engine::standalone::is_standalone(),
             default_player_scripts: true,
             log_cleared: false,
             log_drained: 0,

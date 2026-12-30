@@ -56,6 +56,9 @@ fn file_for(dir: &std::path::Path, info: &wgpu::AdapterInfo) -> Option<PathBuf> 
 /// pipeline cache for `info` (detected via a leftover `.guard` sentinel or a
 /// `.disabled` marker).
 pub fn is_disabled_for(info: &wgpu::AdapterInfo) -> bool {
+    if !rustudio_core::assets::disk_cache_enabled() {
+        return true;
+    }
     let dir = rustudio_core::assets::cache_dir();
     let Some(path) = file_for(&dir, info) else {
         return false;
@@ -87,6 +90,9 @@ pub fn is_disabled_for(info: &wgpu::AdapterInfo) -> bool {
 /// it: offscreen.rs `wgpu_options`), or a second time.
 pub fn init(device: &wgpu::Device, info: &wgpu::AdapterInfo, dir: PathBuf) {
     let _ = CACHE.get_or_init(|| {
+        if !rustudio_core::assets::disk_cache_enabled() {
+            return None;
+        }
         if std::env::var_os("RUSTUDIO_NO_PIPELINE_CACHE").is_some() {
             return None;
         }

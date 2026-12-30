@@ -112,7 +112,10 @@ impl PlayerApp {
         {
             game.account.restore();
         }
-        game.keep_game_settings = run.bench.is_none() && run.screenshot.is_none()
+        // An exported standalone writes nothing to the rustudio appdata:
+        // game settings stay in memory for the run.
+        game.keep_game_settings = standalone.is_none()
+            && run.bench.is_none() && run.screenshot.is_none()
             && run.input.actions.is_empty() && run.shots.is_empty()
             && std::env::var_os("RUSTUDIO_NO_LAYOUT").is_none();
         game.show_core_gui = run.show_core_gui;
@@ -154,6 +157,10 @@ impl PlayerApp {
         let mut standalone = self.standalone.take().expect("standalone");
         standalone.frame(&mut self.game, &mut self.host, ui, dt, shift);
         self.standalone = Some(standalone);
+        // The microphone indicator/button over the game, as in the player
+        // frame. No consent question in a standalone (microphone.rs
+        // permission is allowed there and nothing is persisted).
+        self.game.show_microphone(&ctx);
         self.game.scene.sync(&mut self.game.doc);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, self.game.viewport_rect);
         self.run.end_value = self.host.end_value.take().or(self.run.end_value.take());
@@ -920,7 +927,11 @@ pub fn run() -> eframe::Result<()> {
     let _ = rustudio_engine::runtime::process_start();
     rustudio_engine::runtime::luau_flags();
     rustudio_render::matpack::init_from_env();
-    rustudio_core::rustudio_settings::init(std::env::var_os("RUSTUDIO_LAYOUT").is_some());
+    // Standalone: settings are memory-only, never the rustudio appdata
+    // file, whatever the environment says about layout.
+    rustudio_core::rustudio_settings::init(
+        standalone.is_none() && std::env::var_os("RUSTUDIO_LAYOUT").is_some(),
+    );
     if profile_capture.is_none() {
         rustudio_core::profiler::load_saved_config();
     }

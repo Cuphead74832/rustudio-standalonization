@@ -219,7 +219,10 @@ asset crawling (that happens at export time only), studio detection
   and UserId, if the profile allows it.
 - **Server template:** the client, headless - no main menu, and it opens a
   console on Windows. A client can join a Server standalone on UDP port
-  `53640`; the game name, creator and GameId must match.
+  `53640`; the game name, creator and GameId must match. The export
+  wizard's "Sleep Places" option (Server profiles only, on by default)
+  starts a place instance on first join and unloads it when empty; off
+  starts every place instance at server startup and never sleeps.
 - **Identity stays local.** Standalones never request real user-ID or avatar
   information; only the established name/display name is used. If the
   profile's default UserId is empty, the standalone generates a persistent
@@ -296,8 +299,12 @@ On top of upstream rustudio, this fork changes the studio itself:
 - **Project Tree** replaces the Rojo tab, showing the Offline Project
   structure and switching between its place files.
 - Copy during a playtest works (copy, for example, a character, stop the
-  playtest, and paste it). Anticheat motion kicks and the microphone button
-  in chat are removed. Mouse behavior is the original upstream behavior,
+  playtest, and paste it). Anticheat motion kicks are removed. Voice chat
+  is local between the players of a session, microphone button included;
+  in an exported standalone there is no consent popup and nothing is
+  written to the rustudio appdata - settings, game settings and disk
+  caches stay in memory, and only the config, DataStore savefile and
+  optional debug log live beside the exe. Mouse behavior is the original upstream behavior,
   quirk included.
 
 ## The editor (upstream rustudio)

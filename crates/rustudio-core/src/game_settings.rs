@@ -24,11 +24,18 @@ fn path() -> std::path::PathBuf {
 }
 
 pub fn load() -> GameSettings {
+    // An exported standalone neither reads nor writes rustudio appdata.
+    if crate::assets::standalone_offline_dir().is_some() {
+        return GameSettings::default();
+    }
     std::fs::read_to_string(path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
 /// Changes the saved settings (read, change, write back).
 pub fn update(f: impl FnOnce(&mut GameSettings)) {
+    if crate::assets::standalone_offline_dir().is_some() {
+        return;
+    }
     let mut s = load();
     let before = s;
     f(&mut s);

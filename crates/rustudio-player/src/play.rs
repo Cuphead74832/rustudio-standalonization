@@ -4754,7 +4754,7 @@ impl Game {
         }
         rustudio_core::load_trace::mark("session: Stop asked");
         // (BindToClose may take a while: not with the microphone or speech on)
-        rustudio_engine::microphone::shared().end_session();
+        self.end_microphone_users();
         if !self.is_play_worker_game {
             rustudio_core::speech::end_session();
         }
@@ -4838,7 +4838,7 @@ impl Game {
         crate::game_view::web_release_any_pointer_lock();
         self.cancel_play_start();
         rustudio_core::load_trace::mark("session: ending");
-        rustudio_engine::microphone::shared().end_session();
+        self.end_microphone_users();
         if !self.is_play_worker_game {
             rustudio_core::speech::end_session();
         }

@@ -282,6 +282,14 @@ pub struct ExportProfile {
     /// `false` opts out.
     #[serde(default = "default_true")]
     pub block_user_id_1: bool,
+    /// Server template only: place instances start on first join and
+    /// unload when empty. Enabled by default; disabled starts every
+    /// bundled place instance at server startup and never unloads an
+    /// empty one. Client profiles ignore it (greyed out in the export
+    /// wizard). Absent in old profiles/manifests, hence the serde
+    /// default (true); a stored `false` opts out.
+    #[serde(default = "default_true")]
+    pub sleep_places: bool,
     /// Embed assets and contents in the exe payload instead of writing a
     /// `contents/` folder beside it. DataStores still live beside the exe.
     pub single_file: bool,
@@ -347,6 +355,7 @@ impl Default for ExportProfile {
             debug_logs: false,
             recrawl_on_export: false,
             block_user_id_1: true,
+            sleep_places: true,
             single_file: false,
             embed_places: true,
             bytecode_scripts: true,
@@ -558,6 +567,7 @@ mod tests {
         assert!(p.embed_places && p.bytecode_scripts && p.obfuscate && p.allow_multiplayer);
         assert!(!p.recrawl_on_export, "re-crawl on export is off by default");
         assert!(p.block_user_id_1, "Block UserId 1 is on by default");
+        assert!(p.sleep_places, "Sleep Places is on by default");
         assert_eq!(p.teleport_mode, TeleportMode::MultiInstance);
         assert_eq!(TeleportMode::default(), TeleportMode::MultiInstance);
     }
@@ -647,6 +657,7 @@ mod tests {
         assert_eq!(p.bundle_id, "");
         assert!(!p.recrawl_on_export, "old profile without the field loads as off");
         assert!(p.block_user_id_1, "old profile without the field loads as on");
+        assert!(p.sleep_places, "old profile without Sleep Places loads as on");
         // A stored opt-out is respected and round-trips.
         let p: ExportProfile =
             serde_json::from_str(r#"{"block_user_id_1":false}"#).unwrap();
@@ -654,6 +665,14 @@ mod tests {
         let back: ExportProfile =
             serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert!(!back.block_user_id_1);
+        // Sleep Places opt-out is respected and round-trips (manifest too,
+        // as the manifest carries the profile).
+        let p: ExportProfile =
+            serde_json::from_str(r#"{"template":"Server","sleep_places":false}"#).unwrap();
+        assert!(!p.sleep_places);
+        let back: ExportProfile =
+            serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert!(!back.sleep_places);
         // The opt-in round-trips through serialization.
         let p: ExportProfile =
             serde_json::from_str(r#"{"recrawl_on_export":true}"#).unwrap();

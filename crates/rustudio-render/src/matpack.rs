@@ -1459,6 +1459,9 @@ fn acr_bytes(pack: u64, _rep: usize) -> Result<Vec<u8>, String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn acr_bytes(pack: u64, rep: usize) -> Result<Vec<u8>, String> {
+    if rustudio_core::assets::offline() {
+        return Err(format!("pack {pack}: standalone serves bundled material packs only"));
+    }
     let (list, fid) = ACR_REPS[rep];
     let path = acr_cache_path(pack, fid);
     if let Ok(b) = std::fs::read(&path) {
