@@ -46,23 +46,8 @@ use rustudio_standalone::{
 /// never shared; a missing JDK only surfaces when an Android export
 /// is attempted (the export re-checks and errors clearly there).
 pub fn ensure_signing_keys_on_startup() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        std::thread::Builder::new()
-            .name("standalone-signing-key".into())
-            .spawn(|| {
-                if let Some(dir) = standalone_signing_dir() {
-                    match ensure_android_signing_key(&dir) {
-                        Ok(info) => eprintln!(
-                            "standalone: Android signing key ready (expires {})",
-                            info.expires_unix
-                        ),
-                        Err(e) => eprintln!("standalone: Android signing key: {e}"),
-                    }
-                }
-            })
-            .ok();
-    });
+    // Android standalone is scrapped and commented out: no signing
+    // key is generated or renewed on studio startup anymore.
 }
 
 /// The payload obfuscation key for this studio session: generated fresh

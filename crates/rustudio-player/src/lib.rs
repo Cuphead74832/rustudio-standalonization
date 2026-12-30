@@ -1,5 +1,8 @@
 //! Play sessions, the game viewport and the standalone player.
 
+#[cfg(test)]
+rustudio_core::isolate_tests!();
+
 pub mod account;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod asset_report;
@@ -11,12 +14,15 @@ pub mod game;
 pub mod game_view;
 pub mod keys;
 pub mod luau_eval;
+mod microphone_ui;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod offscreen;
 pub mod pixel_inspect;
 pub mod play;
 #[cfg(not(target_arch = "wasm32"))]
 mod play_link;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod device_play;
 pub mod play_teleport;
 pub mod touch;
 #[cfg(not(target_arch = "wasm32"))]

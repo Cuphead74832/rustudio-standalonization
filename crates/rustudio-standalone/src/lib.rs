@@ -104,7 +104,8 @@ impl<'de> Deserialize<'de> for TargetPlatform {
             "Windows" => Ok(TargetPlatform::Windows),
             "Linux" => Ok(TargetPlatform::Linux),
             "Mac" => Ok(TargetPlatform::Mac),
-            "Android" => Ok(TargetPlatform::Android),
+            // Android standalone is scrapped: migrate old profiles to Windows.
+            "Android" => Ok(TargetPlatform::Windows),
             // Removed platform: migrate to Windows on load.
             "Web" => Ok(TargetPlatform::Windows),
             other => Err(serde::de::Error::unknown_variant(
@@ -117,11 +118,12 @@ impl<'de> Deserialize<'de> for TargetPlatform {
 
 impl TargetPlatform {
     /// Every platform, in Export Profiles window order.
-    pub const ALL: [TargetPlatform; 4] = [
+    // Android standalone is scrapped (commented out): not offered.
+    pub const ALL: [TargetPlatform; 3] = [
         TargetPlatform::Windows,
         TargetPlatform::Linux,
         TargetPlatform::Mac,
-        TargetPlatform::Android,
+        // TargetPlatform::Android,
     ];
 
     /// Display/storage label (`"Windows"`, `"Mac"`, …). The persisted
@@ -141,7 +143,7 @@ impl TargetPlatform {
             "windows" | "win" => Some(TargetPlatform::Windows),
             "linux" => Some(TargetPlatform::Linux),
             "mac" | "macos" | "osx" | "darwin" => Some(TargetPlatform::Mac),
-            "android" | "apk" => Some(TargetPlatform::Android),
+            // "android" | "apk" => Some(TargetPlatform::Android), // scrapped
             _ => None,
         }
     }
@@ -613,7 +615,7 @@ mod tests {
             TargetPlatform::from_label("macOS"),
             Some(TargetPlatform::Mac)
         );
-        assert_eq!(TargetPlatform::from_label("APK"), Some(TargetPlatform::Android));
+        assert_eq!(TargetPlatform::from_label("APK"), None); // Android standalone scrapped
         assert_eq!(TargetPlatform::from_label("plan9"), None);
         // Bundle id derivation + explicit override.
         let mut profile = ExportProfile {
@@ -1098,14 +1100,14 @@ mod tests {
             report.warnings
         );
         assert!(!dir.join("out/contents").exists());
-        // Missing template error names the build script.
+        // Android standalone is scrapped: export errors clearly.
         let mut req = request(ExportProfile {
             platform: TargetPlatform::Android,
             ..ExportProfile::default()
         });
         req.template_path = dir.join("no-such-android-client.apk");
         let err = export_standalone(&req).unwrap_err();
-        assert!(err.contains("bash tools/standalone/build-android.sh"), "{err}");
+        assert!(err.contains("Android standalone support is scrapped"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

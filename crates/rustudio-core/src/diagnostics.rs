@@ -26,6 +26,14 @@ static LOGCAT_ONLY_LOCKED: AtomicBool = AtomicBool::new(false);
 /// only when the export profile's Debug logs setting is on.
 static LOGCAT_FULL_INFO: AtomicBool = AtomicBool::new(false);
 
+// wgpu-hal logs the allocator failure and then reports only "Device is lost"
+// through wgpu. Capture it before asynchronous log delivery or queue overflow.
+static GPU_ALLOCATOR_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn take_gpu_allocator_error() -> Option<String> {
+    GPU_ALLOCATOR_ERROR.lock().ok()?.take()
+}
+
 enum LogCmd {
     Record {
         level: ::log::Level,
@@ -249,6 +257,11 @@ impl ::log::Log for DiagnosticLogger {
             return;
         }
         let text = record.args().to_string();
+        if record.level() == ::log::Level::Error && record.target() == "wgpu_hal" && text.starts_with("gpu-allocator:") {
+            if let Ok(mut slot) = GPU_ALLOCATOR_ERROR.lock() {
+                *slot = Some(sanitize_log_text(&text).into_owned());
+            }
+        }
         #[cfg(target_os = "android")]
         write_android_logcat(record.level(), record.target(), &text);
         // Telemetry is studio-only; an exported game (logcat-only
@@ -435,6 +448,21 @@ mod tests {
         assert!(record_enabled(Level::Info, "rustudio::play", false, false));
         assert!(record_enabled(Level::Warn, "naga::front", false, false));
         assert!(!record_enabled(Level::Info, "naga::front", false, false));
+    }
+
+    #[test]
+    fn gpu_allocator_failure_survives_followup_validation_errors() {
+        use ::log::{Level, Log, Record};
+        let failure = "gpu-allocator: Failed to map: Mapping of a memory object has failed";
+        for (target, message) in [("wgpu_hal", failure), ("rustudio::gpu", "Buffer has been destroyed")] {
+            super::DiagnosticLogger.log(&Record::builder()
+                .level(Level::Error)
+                .target(target)
+                .args(format_args!("{message}"))
+                .build());
+        }
+        assert_eq!(super::take_gpu_allocator_error().as_deref(), Some(failure));
+        assert_eq!(super::take_gpu_allocator_error(), None);
     }
 
     #[test]

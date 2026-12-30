@@ -167,7 +167,7 @@ Protection is mandatory in every export.
   `.rbxl` on disk, in single-file and folder exports alike. Places load into
   memory and only requested files are materialized, in memory. In folder
   exports, `contents/gameasseting` assets stay on disk beside the executable
-  (inside the APK on Android), served from there.
+  served from there.
 - This is harder decompilation, not impossible decompilation - the key is in
   the binary. Treat it as a lock on a diary, not a vault, and not as DRM.
 - Known gap: path-based local asset lookups cannot see in-memory assets;
@@ -184,7 +184,6 @@ protected payload into it.
 | Windows | Client + Server | Supported; connected-guest teleport confirmed on real Windows hardware |
 | Linux | Client + Server | Supported |
 | macOS | Client, single-file `.app` only | **Unproven:** never built or run yet (see below) |
-| Android | Client APK (all architectures), no Server | **Unproven on device:** template compiles, not yet device-tested (see below) |
 
 Honest status notes, because compile success is not proof:
 
@@ -198,14 +197,10 @@ Honest status notes, because compile success is not proof:
   a signing tool (`codesign` on macOS, or `rcodesign`) is available, and an
   unsigned `.app` likely will not launch on Apple Silicon until it is signed
   (for example `codesign --force --deep --sign - Game.app` on a Mac).
-- **Android:** the APK covers all architectures with no Server template, and
-  has standalone parity with the desktop player (same menu, loading and
-  Teleporting screens, generated UserId, `IsStudio` false, no crawling or
-  fetching, client teleport by disconnect/reconnect, emulated purchase
-  prompt, debug logs off by default). The template **compiles** in CI, but
-  boot, menu, teleport, DataStores and text input on a real device are
-  **not yet proven**. A per-computer signing key is generated automatically
-  on first studio start and renewed as needed.
+- **Android standalone:** Android support is currently scrapped due to
+  lack of resources and heavy requirements, and it is commented out. There
+  are no plans to make an Android standalone due to this; however, the
+  studio part can still be attempted to compile.
 
 ## The standalone runtime
 
@@ -246,7 +241,6 @@ DataStores are implemented locally, on disk - no cloud, no account.
   DataStores, and players' saved data is never shipped with the game.
 - In a standalone, the savefile lives beside the executable on Windows/Linux
   (single-file and folder exports alike), inside the `.app` on macOS, and in
-  app-private storage on Android.
 - The savefile is created **lazily, only on the first actual write** - a game
   that never uses DataStores leaves no blank savefile behind. Writes go
   through a queue so concurrent writes cannot corrupt it, and if the
@@ -337,7 +331,7 @@ Luau, physics, characters and GUIs, without Wine.
   right-click an instance in Explorer and open **Save / Export**. (This is
   separate from standalone export.)
 - **Play, Multi-Client & Server Authority:** Play / Run with separate server
-  and client, **Server & Clients** local multi-client playtesting (`0–8`
+  and client, **Server & Clients** local multi-client playtesting (`0-8`
   simulated players), **Server Authority** (60 Hz fixed simulation, client
   prediction, rollback, and instance stitching), Device Simulator, remotes,
   physics following Studio's solver, R15/R6 characters, sounds, tweens, 2D
@@ -392,7 +386,7 @@ For upstream rustudio, download the latest build from the
   [web.rustudio.org/mobile](https://web.rustudio.org/mobile) or GitHub
   Releases - `rustudio-*-arm64-v8a.apk` for most 64-bit phones and tablets
   (`armeabi-v7a` for 32-bit ARM devices, `x86_64` for emulators/Chromebooks).
-  Future updates install in-app.
+  
 - **iOS / iPadOS (16+):** download `rustudio-*-ios.ipa` (ad-hoc signed, no
   JIT required) from [web.rustudio.org/mobile](https://web.rustudio.org/mobile)
   or GitHub Releases and sideload it with SideStore, AltStore, Sideloadly,
@@ -403,14 +397,14 @@ For upstream rustudio, download the latest build from the
   ([docs/WEB.md](docs/WEB.md)).
 
 Uninstalling keeps your projects, settings, sign-in and downloaded content.
-Downloaded desktop and Android builds check for updates on start (verified
-against SHA-256 checksums); set `RUSTUDIO_NO_UPDATE_CHECK=1` to turn that off.
+This fork has no auto-updater: official rustudio updates are never
+downloaded or installed by it.
 
 For **this fork**, with the offlination features and the player templates
 packed in, build from source (below) or run the GitHub Actions workflows:
 **all workflows are dispatch-only** - they never run on push, pull request
 or commit. Dispatching a studio build lets you pick the studio platform
-(Windows/Linux/Mac on native runners); the standalone templates are compiled
+(Windows/Linux on native runners; "all" builds both); the standalone templates are compiled
 and packed into the studio package, uploaded as workflow artifacts. The
 upstream Android/iOS workflows build the studio only, not standalone
 templates.
@@ -476,23 +470,26 @@ Studio platforms (upstream):
 | Linux ARM64 (Wayland or X11) | Supported (CI-built & packaged) |
 | Windows x86_64 (MSVC) | Supported (tested on Windows 11) |
 | macOS 11+ (Apple Silicon and Intel) | Supported (universal `.app`, tested on Apple Silicon) |
-| Android 9+ (ARM64, ARM32, x86_64) | Supported (native APK via [Releases](https://github.com/rustudio-org/rustudio/releases) & [web.rustudio.org/mobile](https://web.rustudio.org/mobile), in-app updates) |
+| Android 9+ (ARM64, ARM32, x86_64) | Supported (native APK via [Releases](https://github.com/rustudio-org/rustudio/releases) & [web.rustudio.org/mobile](https://web.rustudio.org/mobile) ) |
 | iOS / iPadOS 16+ | Supported (sideloadable `.ipa`, CI-built, no JIT required) |
 | Web (WASM - WebGPU / WebGL2) | Supported ([web.rustudio.org](https://web.rustudio.org) & self-hosted; desktop + mobile browsers) |
 
 Standalone export platforms are listed under
 [Export templates and platforms](#export-templates-and-platforms): Windows
-and Linux (Client + Server), macOS (single-file `.app`, unproven), Android
-(APK, unproven on device). No Web standalones, no iOS standalones.
+and Linux (Client + Server), macOS (single-file `.app`, unproven). Android
+standalone support is currently scrapped due to lack of resources and heavy
+requirements, and it is commented out, with no plans to make an Android
+standalone due to this; however, the studio part can still be attempted to
+compile. No Web standalones, no iOS standalones.
 
 - **Windows:** data and caches live in `%LOCALAPPDATA%\rustudio`, settings
   in `%APPDATA%\rustudio`. Video playback is off. Requires the Microsoft
-  Visual C++ 2015–2022 Redistributable (x64) if not already installed.
+  Visual C++ 2015-2022 Redistributable (x64) if not already installed.
 - **macOS:** data and settings live in
   `~/Library/Application Support/rustudio`, caches in
   `~/Library/Caches/rustudio`. Shortcuts follow Studio for Mac. Video
   playback needs `brew install libvpx opus`.
-- **Android:** supports Vulkan and OpenGL ES 3, in-app APK updates, SAF file
+- **Android:** supports Vulkan and OpenGL ES 3, SAF file
   saving, and hardware USB/Bluetooth keyboards and mice.
 - **iOS / iPadOS:** sideloadable universal `.ipa` with Files/Share Sheet
   import, hardware keyboard support, and background Team Create keepalive.

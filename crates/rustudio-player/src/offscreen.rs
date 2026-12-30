@@ -12,7 +12,9 @@
 //!
 //! Frames are paced at 60 Hz (a display's vsync, which a windowed test run
 //! gets from gamescope), or at `RUSTUDIO_HEADLESS_HZ`, except under --bench
-//! without it, which measures unpaced.
+//! without it, which measures unpaced. A run that only takes a picture of the
+//! edit view leaves the waits out while nothing is loading; the run's clock
+//! goes on as if it had waited (sim_clock::skip).
 //!
 //! `--device-scale S` draws at a device pixel scale, as a Roblox client on a
 //! HiDPI display: the GUI lays out in the `--window WxH` logical points and
@@ -124,6 +126,7 @@ pub fn run<A: eframe::App>(
     opts: Options,
     make: impl FnOnce(&egui::Context, Option<egui_wgpu::RenderState>) -> A,
     mut draw: impl FnMut(&mut A, &mut egui::Ui),
+    mut skips_wait: impl FnMut(&mut A) -> bool,
 ) -> i32 {
     let ctx = egui::Context::default();
     let rs = if opts.render {
@@ -148,8 +151,7 @@ pub fn run<A: eframe::App>(
     let points = egui::vec2(size[0] as f32 / scale, size[1] as f32 / scale);
     let frame = rs.as_ref().map(|rs| target(rs, size));
     let mut app = make(&ctx, rs.clone());
-    let start = Instant::now();
-    let sim_start = rustudio_core::sim_clock::now();
+    let start = rustudio_core::sim_clock::now();
     // RUSTUDIO_HEADLESS_HZ: another display rate (a 144 Hz monitor's vsync).
     let hz = std::env::var("RUSTUDIO_HEADLESS_HZ")
         .ok()
@@ -160,11 +162,7 @@ pub fn run<A: eframe::App>(
     let mut next = Instant::now();
     let mut events: Vec<egui::Event> = vec![egui::Event::WindowFocused(true)];
     loop {
-        let egui_time = if rustudio_core::sim_clock::on() {
-            rustudio_core::sim_clock::since(sim_start).as_secs_f64()
-        } else {
-            start.elapsed().as_secs_f64()
-        };
+        let egui_time = rustudio_core::sim_clock::since(start).as_secs_f64();
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
             time: Some(egui_time),
@@ -294,9 +292,15 @@ pub fn run<A: eframe::App>(
                 period
             };
             next += step;
+            let skips = skips_wait(&mut app);
             let now = Instant::now();
             if next > now {
-                std::thread::sleep(next - now);
+                if skips {
+                    rustudio_core::sim_clock::skip(next - now);
+                    next = now;
+                } else {
+                    std::thread::sleep(next - now);
+                }
             } else if now - next > step * 4 {
                 // (fell behind: don't run a burst of catch-up frames)
                 next = now;
@@ -311,6 +315,31 @@ pub fn interactive_mailbox() -> bool {
     rustudio_core::rustudio_settings::performance_value("present") != "fifo"
 }
 
+fn memory_hints(
+    backend: egui_wgpu::wgpu::Backend,
+    android32: bool,
+    android_low_ram: bool,
+) -> egui_wgpu::wgpu::MemoryHints {
+    use egui_wgpu::wgpu::{Backend, MemoryHints};
+    if backend == Backend::Vulkan {
+        if android32 {
+            // gpu-allocator maps the entire host-visible block. Growing to 32 MiB
+            // can exhaust contiguous address space even for a tiny staging write.
+            // wgpu 30 takes the two endpoints as min/max, and halves both for host.
+            let bytes = rustudio_core::mech::ANDROID32_VULKAN_BLOCK_BYTES;
+            return MemoryHints::Manual { suballocated_device_memory_block_size: bytes..bytes };
+        }
+        if android_low_ram {
+            // <= 4 GiB 64-bit Android devices share RAM with the GPU; bound
+            // suballocation blocks to 16 MiB (8 MiB host-visible) instead of
+            // gpu-allocator's 64 MiB default to avoid StagingBelt/texture OOMs.
+            let bytes: u64 = 16 << 20;
+            return MemoryHints::Manual { suballocated_device_memory_block_size: bytes..bytes };
+        }
+    }
+    MemoryHints::MemoryUsage
+}
+
 pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
     egui_wgpu::WgpuConfiguration {
         wgpu_setup: {
@@ -320,8 +349,16 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
             // every GPU call on the render thread and tore the device down
             // under it at exit (a SIGSEGV in libVkLayer_khronos_validation
             // while the render thread freed a buffer).
+            // Discard HAL labels by default as well: wgpu-hal's GLES backend
+            // forwards labels to `glPushDebugGroup`, which SIGSEGVs inside
+            // `libGLESv2_adreno.so` (`strlcpy`) on Android Adreno GLES drivers.
             // WGPU_VALIDATION=1 / WGPU_DEBUG=1 still turn them on.
-            setup.instance_descriptor.flags = egui_wgpu::wgpu::InstanceFlags::empty().with_env();
+            let base_flags = if std::env::var_os("WGPU_DEBUG").is_some() {
+                egui_wgpu::wgpu::InstanceFlags::empty()
+            } else {
+                egui_wgpu::wgpu::InstanceFlags::DISCARD_HAL_LABELS
+            };
+            setup.instance_descriptor.flags = base_flags.with_env();
             #[cfg(target_os = "android")]
             if egui_wgpu::wgpu::Backends::from_env().is_none() {
                 // Start with a Vulkan-only instance on Android so `create_surface`
@@ -427,7 +464,11 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
                 // Vulkan; Windows RTX 3070: 1.83-2.09 -> 1.58-1.61 GB).
                 // RUSTUDIO_GPU_MEMORY=performance: wgpu's default blocks.
                 if std::env::var("RUSTUDIO_GPU_MEMORY").ok().as_deref() != Some("performance") {
-                    d.memory_hints = egui_wgpu::wgpu::MemoryHints::MemoryUsage;
+                    d.memory_hints = memory_hints(
+                        adapter_info.backend,
+                        cfg!(all(target_os = "android", target_pointer_width = "32")),
+                        rustudio_render::gpu_caps::android_is_low_ram(),
+                    );
                 }
                 // Android only, invariant whatever the base descriptor or
                 // the additions above ask for: never require a feature the
@@ -473,6 +514,25 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_android32_vulkan_keeps_small_mapped_blocks() {
+        use egui_wgpu::wgpu::{Backend, MemoryHints};
+        let MemoryHints::Manual { suballocated_device_memory_block_size: block } =
+            super::memory_hints(Backend::Vulkan, true, false)
+        else {
+            panic!("32-bit Android must constrain Vulkan block growth");
+        };
+        assert_eq!((block.start, block.end), (8 << 20, 8 << 20));
+        let MemoryHints::Manual { suballocated_device_memory_block_size: low_ram_block } =
+            super::memory_hints(Backend::Vulkan, false, true)
+        else {
+            panic!("<= 4 GiB 64-bit Android must constrain Vulkan block growth");
+        };
+        assert_eq!((low_ram_block.start, low_ram_block.end), (16 << 20, 16 << 20));
+        assert!(matches!(super::memory_hints(Backend::Gl, true, true), MemoryHints::MemoryUsage));
+        assert!(matches!(super::memory_hints(Backend::Vulkan, false, false), MemoryHints::MemoryUsage));
+    }
+
     /// A debug-assertions build (the dev profile, these tests) creates its
     /// GPU instance without the validation layer and debug labels; only
     /// WGPU_VALIDATION / WGPU_DEBUG turn them on.
@@ -486,6 +546,14 @@ mod tests {
         };
         let checks = egui_wgpu::wgpu::InstanceFlags::VALIDATION | egui_wgpu::wgpu::InstanceFlags::DEBUG;
         assert!(!setup.instance_descriptor.flags.intersects(checks), "{:?}", setup.instance_descriptor.flags);
+        assert!(
+            setup
+                .instance_descriptor
+                .flags
+                .contains(egui_wgpu::wgpu::InstanceFlags::DISCARD_HAL_LABELS),
+            "HAL labels must be discarded by default to avoid Adreno GLES glPushDebugGroup crashes: {:?}",
+            setup.instance_descriptor.flags
+        );
     }
 
     #[cfg(target_os = "windows")]

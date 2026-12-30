@@ -72,7 +72,12 @@ pub fn studio_dirs() -> Vec<PathBuf> {
     if crate::studio_vfs::is_loaded() {
         return vec![PathBuf::from(VFS_STUDIO_ROOT)];
     }
-    let has = |p: &Path| p.join("ExtraContent/scripts/PlayerScripts").is_dir();
+    let has = |p: &Path| {
+        let ps = p.join("ExtraContent/scripts/PlayerScripts");
+        ps.join("PlayerScripts.rbxp").is_file()
+            || ps.join("StarterPlayerScripts/PlayerModule.lua").is_file()
+            || ps.join("StarterPlayerScripts/PlayerScriptsLoader.lua").is_file()
+    };
     if let Ok(p) = std::env::var("RUSTUDIO_STUDIO_DIR") {
         let p = PathBuf::from(p);
         return has(&p).then_some(p).into_iter().collect();
@@ -84,18 +89,16 @@ pub fn studio_dirs() -> Vec<PathBuf> {
         }
     };
     // Vinegar's Studio (kept current by Vinegar): newest version folders first.
-    if let Some(home) = std::env::var_os("HOME") {
-        let versions = PathBuf::from(home).join(".var/app/org.vinegarhq.Vinegar/data/vinegar/versions");
-        if let Ok(rd) = std::fs::read_dir(&versions) {
-            let mut dirs: Vec<(Option<std::time::SystemTime>, PathBuf)> = rd
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| has(p))
-                .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).ok(), p))
-                .collect();
-            dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-            for (_, p) in dirs {
-                push(p);
-            }
+    let versions = crate::paths::home().join(".var/app/org.vinegarhq.Vinegar/data/vinegar/versions");
+    if let Ok(rd) = std::fs::read_dir(&versions) {
+        let mut dirs: Vec<(Option<std::time::SystemTime>, PathBuf)> = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| has(p))
+            .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).ok(), p))
+            .collect();
+        dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, p) in dirs {
+            push(p);
         }
     }
     // The person's content link usually points 's own content/.
@@ -517,15 +520,51 @@ fn enable_server_authority(doc: &mut Document, module: Ref) {
 /// Installs the default player scripts into the StarterPlayer tree. Returns
 /// the names inserted.
 pub fn insert_player_scripts(doc: &mut Document) -> Result<Vec<&'static str>, String> {
-    let Some(root_dir) = studio_dir() else {
+    let fallback = |doc: &mut Document| -> Vec<&'static str> {
         if crate::authority::mode(doc) == crate::authority::Mode::Server {
             let mut added = insert_own_loader(doc);
             added.extend(insert_server_authority_fallback(doc));
-            return Ok(added);
+            added
+        } else {
+            insert_fallback_player_scripts(doc)
         }
-        return Ok(insert_fallback_player_scripts(doc));
     };
-    insert_player_scripts_from(doc, &root_dir)
+    let Some(root_dir) = studio_dir() else {
+        return Ok(fallback(doc));
+    };
+    let root = doc.dom.root_ref();
+    let wants_default_pm = doc
+        .find_child(root, "StarterPlayer")
+        .is_none_or(|sp| doc.prop(sp, "CreateDefaultPlayerModule") != Some(Variant::Bool(false)));
+    let has_player_module = |doc: &Document| -> bool {
+        let Some(sp) = doc.find_child(doc.dom.root_ref(), "StarterPlayer") else {
+            return false;
+        };
+        if child_named(doc, sp, "PlayerModule").is_some() {
+            return true;
+        }
+        child_named(doc, sp, "StarterPlayerScripts")
+            .is_some_and(|sps| child_named(doc, sps, "PlayerModule").is_some())
+    };
+    match insert_player_scripts_from(doc, &root_dir) {
+        Ok(mut added) => {
+            if wants_default_pm && !has_player_module(doc) {
+                log::warn!(
+                    "Studio PlayerScripts at {} did not provide PlayerModule; falling back to built-in PlayerModule",
+                    root_dir.display()
+                );
+                added.extend(fallback(doc));
+            }
+            Ok(added)
+        }
+        Err(err) => {
+            log::warn!(
+                "Could not load Studio PlayerModule from {} ({err}); falling back to built-in PlayerModule",
+                root_dir.display()
+            );
+            Ok(fallback(doc))
+        }
+    }
 }
 
 /// Minimal built-in fallback `PlayerModule` used when Roblox Studio content is
@@ -2050,7 +2089,9 @@ mod tests {
 
     #[test]
     fn default_scripts_from_studio_folder() {
-        let Some(_) = studio_dir() else { return }; // no Studio install on this machine
+        if !crate::test_files::has_studio() {
+            return;
+        }
         fn len(d: &Document, r: Ref) -> usize {
             match d.prop(r, "Source") {
                 Some(Variant::String(s)) => s.len(),
@@ -2143,7 +2184,9 @@ mod tests {
     /// Automatic place keeps them off, as the project file has them.
     #[test]
     fn server_authority_enables_the_player_module_scripts() {
-        let Some(_) = studio_dir() else { return }; // no Studio install on this machine
+        if !crate::test_files::has_studio() {
+            return;
+        }
         let enabled = |server: bool| {
             let mut d = place_with_flag(2);
             if server {
@@ -2174,7 +2217,9 @@ mod tests {
     /// server-authority Animate.
     #[test]
     fn server_authority_characters_get_the_server_authority_animate() {
-        let Some(_) = studio_dir() else { return };
+        if !crate::test_files::has_studio() {
+            return;
+        }
         let animate = |server: bool| {
             let mut d = Document::new_place();
             if server {

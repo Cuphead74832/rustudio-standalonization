@@ -185,10 +185,30 @@ pub fn draws_garment(doc: &Document, model: Ref, part: Ref) -> bool {
     if m.class != "Model" {
         return false;
     }
+    let has_wrap_target = |p: Ref| {
+        doc.dom.get_by_ref(p).is_some_and(|i| {
+            i.children()
+                .iter()
+                .any(|c| doc.class_of(*c).is_some_and(|k| k == "WrapTarget"))
+        })
+    };
+    if !has_wrap_target(part) {
+        return false;
+    }
     m.children().iter().any(|c| {
         doc.class_of(*c).is_some_and(|k| rustudio_core::doc::is_a(&k, "Accoutrement"))
-            && rustudio_core::default_scripts::child_named(doc, *c, "Handle")
-                .is_some_and(|h| is_layered_handle(doc, h) && attached_part(doc, h) == Some(part))
+            && rustudio_core::default_scripts::child_named(doc, *c, "Handle").is_some_and(|h| {
+                if !is_layered_handle(doc, h) {
+                    return false;
+                }
+                match attached_part(doc, h) {
+                    Some(att) if has_wrap_target(att) => att == part,
+                    // A garment attached to a non-WrapTarget part (e.g.
+                    // HumanoidRootPart via RootAttachment) or unattached falls
+                    // back in `fit()` to the highest-weight WrapTarget part.
+                    _ => true,
+                }
+            })
     })
 }
 
@@ -373,7 +393,7 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new()
         .name("layered clothing".into())
-        .spawn(move || {
+        .spawn(rustudio_core::loading::counted(move || {
             let st = match fit(&job) {
                 Ok(f) => State::Ready(Arc::new(f)),
                 Err(e) => State::Failed(e),
@@ -383,7 +403,7 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(key, st);
             GENERATION.fetch_add(1, Ordering::Relaxed);
-        })
+        }))
         .ok();
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move {

@@ -349,7 +349,7 @@ impl ClientBroadphase {
 }
 
 /// Collision and mass proof for a delegated `MeshPart` (either stored `BLOCK`
-/// box fidelity or stored `CSGPHS` v8 convex pieces). Both peers verify this
+/// box fidelity or stored `CSGPHS` convex pieces). Both peers verify this
 /// against their live solver collider and mass before sharing motion.
 #[derive(Clone, Debug, PartialEq)]
 enum MeshShapeProof {
@@ -381,7 +381,7 @@ fn has_mesh_id(d: &Document, r: Ref) -> bool {
 
 impl MeshProof {
     pub fn read(d: &Document, r: Ref) -> Option<Self> {
-        use crate::physics_mesh::{of_part_id, scale, Geometry, BOX_BLOB, FIDELITY_BOX};
+        use crate::physics_mesh::{of_part, scale, Geometry, BOX_BLOB, FIDELITY_BOX};
         let i = d.dom.get_by_ref(r)?;
         // Mesh heads and accessory handles can take character-specific mass paths.
         if i.class != "MeshPart"
@@ -399,6 +399,9 @@ impl MeshProof {
         else {
             return None;
         };
+        if s.data().is_empty() {
+            return None;
+        }
         let size = part_size(d, r)?;
         let mass = studio_part_mass(d, r)?;
         let massless = matches!(
@@ -411,8 +414,8 @@ impl MeshProof {
             _ => return None,
         };
         if s.data() == BOX_BLOB {
-            // The reflection default for an absent PhysicalConfigData is also
-            // BLOCK. Only an actual stored record certifies the collider.
+            // A part without PhysicalConfigData is a box too. Only an actual
+            // stored record certifies the collider.
             if explicit_fidelity.is_some_and(|f| f != FIDELITY_BOX) {
                 return None;
             }
@@ -423,16 +426,15 @@ impl MeshProof {
                 shape: MeshShapeProof::Box,
             });
         }
-        // Stored CSGPHS v8 convex pieces: physics.rs only constructs the stored
+        // Stored CSGPHS convex pieces: physics.rs only constructs the stored
         // convex collider when MeshId is non-empty and fidelity != Box.
         if !has_mesh_id(d, r) {
             return None;
         }
-        let (Geometry::Pieces(pieces), pid) = of_part_id(d, r)? else {
+        let Geometry::Pieces(pieces) = of_part(d, r)? else {
             return None;
         };
-        if pid == 0
-            || pieces.fidelity == FIDELITY_BOX
+        if pieces.fidelity == FIDELITY_BOX
             || explicit_fidelity.is_some_and(|f| f != pieces.fidelity)
         {
             return None;

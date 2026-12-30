@@ -46,6 +46,8 @@ use rustudio_core::mech::PhysicalProperties;
 use rustudio_core::body::{attachment_part, is_rigid_joint, joint_enabled, joint_frames, joint_parts};
 use rustudio_core::terrain;
 
+use crate::physics_mesh::MassProps;
+
 fn rv(v: Vec3) -> rp::Vector {
     rp::Vector::new(v.x, v.y, v.z)
 }
@@ -257,8 +259,9 @@ pub fn studio_part_mass(d: &Document, r: Ref) -> Option<crate::solver::mass::Par
 }
 
 /// Authored mesh/union mass properties (`UnscaledVolume`, `UnscaledCofm`,
-/// `UnscaledVolInertiaDiags`, `UnscaledVolInertiaOffDiags`) scaled from
-/// `InitialSize` to current `Size` by `solver::mass::scale`.
+/// `UnscaledVolInertiaDiags`, `UnscaledVolInertiaOffDiags`, else those of
+/// older collision data, as in Studio) scaled from `InitialSize` to current
+/// `Size` by `solver::mass::scale`.
 fn unscaled_mesh_mass(
     d: &Document,
     r: Ref,
@@ -272,18 +275,26 @@ fn unscaled_mesh_mass(
     if !rho.is_finite() || rho <= 0.0 {
         return None;
     }
-    let vol = match d.prop(r, "UnscaledVolume") {
-        Some(Variant::Float32(v)) => v,
-        Some(Variant::Float64(v)) => v as f32,
-        _ => return None,
+    let own = || {
+        let volume = match d.prop(r, "UnscaledVolume")? {
+            Variant::Float32(v) => v,
+            Variant::Float64(v) => v as f32,
+            _ => return None,
+        };
+        let own = MassProps {
+            volume,
+            cofm: vec3_of(d.prop(r, "UnscaledCofm")).unwrap_or(Vec3::ZERO),
+            inertia_diags: vec3_of(d.prop(r, "UnscaledVolInertiaDiags"))?,
+            inertia_off_diags: vec3_of(d.prop(r, "UnscaledVolInertiaOffDiags")).unwrap_or(Vec3::ZERO),
+        };
+        own.is_valid().then_some(own)
     };
-    if !vol.is_finite() || vol <= 1e-6 {
-        return None;
-    }
-    let cofm = vec3_of(d.prop(r, "UnscaledCofm")).unwrap_or(Vec3::ZERO);
-    let diag = vec3_of(d.prop(r, "UnscaledVolInertiaDiags"))?;
-    let off = vec3_of(d.prop(r, "UnscaledVolInertiaOffDiags")).unwrap_or(Vec3::ZERO);
-    if !cofm.is_finite() || !diag.is_finite() || !off.is_finite() {
+    let stored = || match crate::physics_mesh::of_part(d, r)? {
+        crate::physics_mesh::Geometry::Pieces(p) => p.mass,
+        crate::physics_mesh::Geometry::Block => None,
+    };
+    let MassProps { volume: vol, cofm, inertia_diags: diag, inertia_off_diags: off } = own().or_else(stored)?;
+    if vol <= 1e-6 {
         return None;
     }
     let initial = vec3_of(d.prop(r, "InitialSize"))
@@ -434,17 +445,17 @@ fn shape_extent(size: Vec3, shape: Shape) -> Vec3 {
 struct Sig {
     anchored: bool,
     collide: bool,
+    inactive: bool,
     size: Vec3,
     /// 0 block, 1 ball, 2 cylinder, 3 wedge, 4 corner wedge.
     kind: u8,
     /// A MeshPart's mesh and its Enum.CollisionFidelity.
     mesh: Option<std::sync::Arc<str>>,
     fidelity: u32,
-    /// A moving MeshPart's stored collision pieces (physics_mesh registry
-    /// id, 0 = none) and their stretch (Size / InitialSize).
-    pieces: u32,
+    /// Stored collision pieces and their stretch (Size / InitialSize).
+    pieces: Option<std::sync::Arc<crate::physics_mesh::Pieces>>,
     piece_scale: Vec3,
-    /// Local-space collider center offset when `pieces == 0` (off-center
+    /// Local-space collider center offset without stored pieces (off-center
     /// EditableMesh Box / flat fallback).
     box_offset: Vec3,
     /// The part's own friction and elasticity (its material's or its
@@ -501,14 +512,16 @@ pub fn root_weight(doc: &Document, r: Ref) -> f32 {
 }
 
 /// A part's claim to be its assembly's root, in Studio's order: Anchored,
-/// then not Massless, then RootPriority, then `root_weight`.
-fn root_claim(doc: &Document, r: Ref) -> ((bool, bool, i32), f32) {
+/// then not Massless (character Accessory Handles weigh nothing and never
+/// outrank body parts), then RootPriority, then `root_weight`.
+fn root_claim(doc: &Document, r: Ref) -> ((bool, bool, bool, i32), f32) {
     let anchored = matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
-    let massless = matches!(doc.prop(r, "Massless"), Some(Variant::Bool(true)));
-    ((anchored, !massless, root_priority(doc, r)), root_weight(doc, r))
+    let acc_handle = accessory_handle_on_character(doc, r);
+    let massless = acc_handle || matches!(doc.prop(r, "Massless"), Some(Variant::Bool(true)));
+    ((anchored, !acc_handle, !massless, root_priority(doc, r)), root_weight(doc, r))
 }
 
-fn claim_cmp(a: &((bool, bool, i32), f32), b: &((bool, bool, i32), f32)) -> std::cmp::Ordering {
+fn claim_cmp(a: &((bool, bool, bool, i32), f32), b: &((bool, bool, bool, i32), f32)) -> std::cmp::Ordering {
     a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1))
 }
 
@@ -637,10 +650,15 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
     };
     let anchored = matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
     let collide = !matches!(doc.prop(r, "CanCollide"), Some(Variant::Bool(false)));
-    let mut pieces = 0;
+    // Retain the fixed part for welds and surface velocity, but it can
+    // neither push nor report touches. Spatial queries use their own geometry.
+    let inactive = anchored && !collide && matches!(doc.prop(r, "CanTouch"), Some(Variant::Bool(false)));
+    let mut pieces = None;
     let mut piece_scale = Vec3::ONE;
     let mut box_offset = Vec3::ZERO;
-    let (mesh, fidelity) = if class == "MeshPart" {
+    let (mesh, fidelity) = if inactive {
+        (None, crate::collision::FIDELITY_BOX)
+    } else if class == "MeshPart" {
         let id = match doc.prop(r, "MeshId") {
             Some(Variant::ContentId(c)) => c.as_str().to_string(),
             Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
@@ -661,13 +679,13 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
             .or_else(|| vec3_of(doc.prop(r, "MeshSize")))
             .filter(|v| v.max_element() > 0.0)
             .unwrap_or(size);
-        if let Some((crate::physics_mesh::Geometry::Pieces(p), pid)) = crate::physics_mesh::of_part_id(doc, r) {
-            if p.fidelity == fid && pid != 0 {
-                pieces = pid;
+        if let Some(crate::physics_mesh::Geometry::Pieces(p)) = crate::physics_mesh::of_part(doc, r) {
+            if p.fidelity == fid {
+                pieces = Some(p);
                 piece_scale = crate::physics_mesh::scale(initial, size);
             }
         }
-        if pieces == 0 && rustudio_core::editable_source::is_raw_local_mesh(&id) {
+        if pieces.is_none() && rustudio_core::editable_source::is_raw_local_mesh(&id) {
             let cofm = vec3_of(doc.prop(r, "UnscaledCofm")).unwrap_or(Vec3::ZERO);
             if cofm.is_finite() && cofm.length_squared() > 1e-10 {
                 box_offset = cofm * crate::physics_mesh::scale(initial, size);
@@ -687,9 +705,9 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
         // into one convex blob 63 studs across, on which its loose stones
         // never came to rest.
         let fid = crate::physics_mesh::fidelity(doc, r).unwrap_or(crate::collision::FIDELITY_DEFAULT);
-        if let Some((crate::physics_mesh::Geometry::Pieces(p), pid)) = crate::physics_mesh::of_part_id(doc, r) {
-            if p.fidelity == fid && pid != 0 {
-                pieces = pid;
+        if let Some(crate::physics_mesh::Geometry::Pieces(p)) = crate::physics_mesh::of_part(doc, r) {
+            if p.fidelity == fid {
+                pieces = Some(p);
                 let initial = vec3_of(doc.prop(r, "InitialSize")).unwrap_or(size);
                 piece_scale = crate::physics_mesh::scale(initial, size);
             }
@@ -709,6 +727,7 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
         Sig {
             anchored,
             collide,
+            inactive,
             size,
             kind,
             mesh,
@@ -745,8 +764,7 @@ pub fn clear_caches() {
     crate::physics_mesh::clear_shape_caches();
 }
 
-/// Drops all physics/collision caches including decoded `PhysicalConfigData` pieces
-/// once no live `Physics` world exists (on Play stop).
+/// Drops all physics/collision caches, including decoded `PhysicalConfigData` pieces.
 pub fn clear_all_caches() {
     if let Some(m) = MESH_SHAPES.get() {
         if let Ok(mut g) = m.write() {
@@ -867,17 +885,28 @@ fn rounded_cylinders() -> bool {
     })
 }
 
-/// The collider shape for a part, the shape's own offset inside the part,
-/// and whether a better (mesh) shape is still on its way.
-fn collider(sig: &Sig) -> (rp::ColliderBuilder, rp::Pose, bool) {
-    let h = sig.size * 0.5;
-    let pts = |list: &[[f32; 3]]| -> Vec<rp::Vector> {
-        list.iter()
-            .map(|p| rp::Vector::new(p[0] * h.x, p[1] * h.y, p[2] * h.z))
-            .collect()
-    };
-    let mut offset = rp::Pose::IDENTITY;
-    let mut pending = false;
+type MeshKey<'a> = (u64, [u32; 3], &'a str, u32, [u32; 3], bool, bool);
+type PreparedMeshes<'a> = HashMap<MeshKey<'a>, (&'a Sig, Option<rp::SharedShape>)>;
+
+fn mesh_key(sig: &Sig) -> Option<MeshKey<'_>> {
+    let id = sig.mesh.as_deref()?;
+    if sig.fidelity == crate::collision::FIDELITY_BOX
+        || (cfg!(any(target_os = "ios", target_os = "android")) && !sig.collide)
+    {
+        return None;
+    }
+    Some((
+        sig.pieces.as_ref().map_or(0, |p| p.id),
+        sig.piece_scale.to_array().map(f32::to_bits),
+        id,
+        sig.fidelity,
+        sig.size.to_array().map(f32::to_bits),
+        sig.anchored,
+        sig.collide,
+    ))
+}
+
+fn collider_mesh(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
     // A moving CanCollide=false mesh only reports touches (it never pushes
     // anything): it touches as its convex hull (reduced to 50 extreme
     // points), not its decomposition. A compound of convex pieces on a moving
@@ -888,14 +917,14 @@ fn collider(sig: &Sig) -> (rp::ColliderBuilder, rp::Pose, bool) {
     // On iOS, CanCollide=false decorative MeshParts (foliage, props, fog
     // planes) stay plain cuboid sensors so cloning tens of thousands of
     // non-colliding meshes into Workspace never builds trimeshes or convex hulls.
-    let mesh = if cfg!(any(target_os = "ios", target_os = "android")) && !sig.collide {
+    if cfg!(any(target_os = "ios", target_os = "android")) && !sig.collide {
         None
     } else {
-        let stored = (sig.pieces != 0 && sig.mesh.is_some() && sig.fidelity != crate::collision::FIDELITY_BOX)
-            .then(|| crate::physics_mesh::collider_shape(sig.pieces, sig.piece_scale, !sig.collide, sig.anchored))
-            .flatten();
+        let stored = sig.pieces.as_ref()
+            .filter(|_| sig.mesh.is_some() && sig.fidelity != crate::collision::FIDELITY_BOX)
+            .and_then(|p| crate::physics_mesh::collider_shape(p, sig.piece_scale, !sig.collide, sig.anchored));
         if let Some(s) = stored {
-            Some((if sig.collide { s } else { crate::collision::touch_hull(&s) }, false))
+            Some((s, false))
         } else if !sig.collide
             && !sig.anchored
             && sig.mesh.is_some()
@@ -907,7 +936,24 @@ fn collider(sig: &Sig) -> (rp::ColliderBuilder, rp::Pose, bool) {
         } else {
             mesh_shape(sig)
         }
+    }
+}
+
+/// The collider shape for a part, the shape's own offset inside the part,
+/// and whether a better (mesh) shape is still on its way.
+fn collider(sig: &Sig) -> (rp::ColliderBuilder, rp::Pose, bool) {
+    collider_with_mesh(sig, collider_mesh(sig))
+}
+
+fn collider_with_mesh(sig: &Sig, mesh: Option<(rp::SharedShape, bool)>) -> (rp::ColliderBuilder, rp::Pose, bool) {
+    let h = sig.size * 0.5;
+    let pts = |list: &[[f32; 3]]| -> Vec<rp::Vector> {
+        list.iter()
+            .map(|p| rp::Vector::new(p[0] * h.x, p[1] * h.y, p[2] * h.z))
+            .collect()
     };
+    let mut offset = rp::Pose::IDENTITY;
+    let mut pending = false;
     let b = match sig.kind {
         _ if mesh.is_some() => {
             let (shape, p) = mesh.expect("mesh shape");
@@ -957,10 +1003,10 @@ fn collider(sig: &Sig) -> (rp::ColliderBuilder, rp::Pose, bool) {
     };
     // An off-centre union or EditableMesh Box/flat collider: its shape sits
     // where its geometry is. (Stored pieces are already placed about CFrame.)
-    let off = if sig.pieces == 0 && sig.box_offset != Vec3::ZERO {
+    let off = if sig.pieces.is_none() && sig.box_offset != Vec3::ZERO {
         sig.box_offset
     } else {
-        sig.mesh.as_deref().filter(|_| sig.pieces == 0).map(rustudio_core::mesh_bvh::union_offset).unwrap_or(Vec3::ZERO) * sig.size
+        sig.mesh.as_deref().filter(|_| sig.pieces.is_none()).map(rustudio_core::mesh_bvh::union_offset).unwrap_or(Vec3::ZERO) * sig.size
     };
     if off != Vec3::ZERO {
         offset = rp::Pose::from_parts(rp::Vector::new(off.x, off.y, off.z), rp::Rotation::IDENTITY);
@@ -971,6 +1017,7 @@ fn collider(sig: &Sig) -> (rp::ColliderBuilder, rp::Pose, bool) {
         .user_data(hum_body::weights_data(sig.friction_weight, sig.elasticity_weight))
         .density(mech::PART_DENSITY)
         .sensor(!sig.collide)
+        .enabled(!sig.inactive)
         .active_events(rp::ActiveEvents::COLLISION_EVENTS);
     (b, offset, pending)
 }
@@ -3207,38 +3254,24 @@ impl Physics {
         }
         drop(b3);
         let _b4 = rustudio_core::bench::scope("pb_asm");
-        // Pre-build unique mesh/union collider shapes in parallel across CPU cores
-        // so the deterministic sequential insertion loop below hits warm caches.
+        // Keep finished shapes through insertion: a large batch can evict the
+        // entire global cache several times before the first part is inserted.
+        let mut prepared = PreparedMeshes::default();
         if info.len() >= 64 {
             if let Some(pool) = par_pool() {
-                type WarmKey = (u32, [u32; 3], Option<std::sync::Arc<str>>, u32, [u32; 3], bool, bool);
-                let mut seen: HashSet<WarmKey> = HashSet::default();
-                let mut unique_sigs: Vec<&Sig> = Vec::new();
                 for (_, sig) in info.values() {
-                    if sig.mesh.is_none() || sig.fidelity == crate::collision::FIDELITY_BOX {
-                        continue;
-                    }
-                    if cfg!(any(target_os = "ios", target_os = "android")) && !sig.collide {
-                        continue;
-                    }
-                    let key: WarmKey = (
-                        sig.pieces,
-                        sig.piece_scale.to_array().map(f32::to_bits),
-                        sig.mesh.clone(),
-                        sig.fidelity,
-                        sig.size.to_array().map(f32::to_bits),
-                        sig.anchored,
-                        sig.collide,
-                    );
-                    if seen.insert(key) {
-                        unique_sigs.push(sig);
+                    if let Some(key) = mesh_key(sig) {
+                        prepared.entry(key).or_insert((sig, None));
                     }
                 }
-                if unique_sigs.len() >= 4 {
+                if prepared.len() >= 4 {
                     use rapier3d::rayon::prelude::*;
                     pool.install(|| {
-                        unique_sigs.par_iter().for_each(|sig| {
-                            let _ = collider(sig);
+                        prepared.par_iter_mut().for_each(|(_, (sig, shape))| {
+                            // Recheck pending decompositions at insertion, as before.
+                            if let Some((s, false)) = collider_mesh(sig) {
+                                *shape = Some(s);
+                            }
                         });
                     });
                 }
@@ -3265,7 +3298,7 @@ impl Physics {
             // tens of thousands of anchored scenery parts).
             if self.adj.get(&start).is_none_or(|v| v.is_empty()) && !support.contains(&start) {
                 done.insert(start);
-                self.add_assembly(doc, &[start], &info, &prev_vel, false, &groups_snap);
+                self.add_assembly(doc, &[start], &info, &prev_vel, false, &groups_snap, &prepared);
                 self.rebuilt += 1;
                 continue;
             }
@@ -3291,7 +3324,7 @@ impl Physics {
                 || group
                     .iter()
                     .any(|&r| self.neighbours(r).any(|n| !info.contains_key(&n) && Self::is_terrain(doc, ws, n)));
-            self.add_assembly(doc, &group, &info, &prev_vel, held, &groups_snap);
+            self.add_assembly(doc, &group, &info, &prev_vel, held, &groups_snap, &prepared);
             self.rebuilt += 1;
         }
     }
@@ -3304,7 +3337,14 @@ impl Physics {
         prev_vel: &HashMap<Ref, (Vec3, Vec3)>,
         held: bool,
         groups: &GroupSnapshot,
+        prepared: &PreparedMeshes<'_>,
     ) {
+        let part_collider = |sig: &Sig| {
+            match mesh_key(sig).and_then(|key| prepared.get(&key)) {
+                Some((_, Some(shape))) => collider_with_mesh(sig, Some((shape.clone(), false))),
+                _ => collider(sig),
+            }
+        };
         let filtered_out = self
             .step_filter
             .as_ref()
@@ -3331,7 +3371,7 @@ impl Physics {
             };
             for r in group {
                 let (xf, sig) = &info[r];
-                let (b, offset, pending) = collider(sig);
+                let (b, offset, pending) = part_collider(sig);
                 if let (true, Some(m)) = (pending, sig.mesh.clone()) {
                     self.mesh_pending.insert(*r, (m, sig.fidelity));
                 }
@@ -3394,14 +3434,16 @@ impl Physics {
             }
             return;
         }
-        // Studio assembly root priority: Anchored > non-Massless > RootPriority > `root_weight`.
+        // Studio assembly root priority: Anchored > non-Accessory-Handle > non-Massless > RootPriority > `root_weight`.
         let root = *group
             .iter()
             .max_by(|a, b| {
                 let sa = &info[*a].1;
                 let sb = &info[*b].1;
-                (sa.anchored, !sa.massless, sa.root_priority)
-                    .cmp(&(sb.anchored, !sb.massless, sb.root_priority))
+                let ha = accessory_handle_on_character(doc, **a);
+                let hb = accessory_handle_on_character(doc, **b);
+                (sa.anchored, !ha, !(sa.massless || ha), sa.root_priority)
+                    .cmp(&(sb.anchored, !hb, !(sb.massless || hb), sb.root_priority))
                     .then_with(|| root_weight(doc, **a).total_cmp(&root_weight(doc, **b)))
             })
             .expect("non-empty assembly");
@@ -3478,7 +3520,7 @@ impl Physics {
         for r in group {
             let (xf, sig) = &info[r];
             let local = inv * pose(xf);
-            let (b, offset, pending) = collider(sig);
+            let (b, offset, pending) = part_collider(sig);
             if let (true, Some(m)) = (pending, sig.mesh.clone()) {
                 self.mesh_pending.insert(*r, (m, sig.fidelity));
             }
@@ -3937,7 +3979,11 @@ impl Physics {
                     {
                         terrain = true;
                     }
-                    if structural(name.as_str()) {
+                    if structural(name.as_str())
+                        || (name == "CanTouch"
+                            && matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)))
+                            && matches!(doc.prop(r, "CanCollide"), Some(Variant::Bool(false))))
+                    {
                         if name == "Anchored" {
                             if let Some(am) = self.anchored_marks.as_mut() {
                                 am.push(r);
@@ -8897,9 +8943,26 @@ impl Physics {
             return 0.0;
         }
         let dir = delta / len;
+        let ignore_model = {
+            let mut cur = doc.dom.get_by_ref(ignore_part).map(|i| i.parent()).unwrap_or_else(Ref::none);
+            let mut found = None;
+            for _ in 0..8 {
+                let Some(inst) = doc.dom.get_by_ref(cur) else { break };
+                if inst.class == "Model" {
+                    found = Some(cur);
+                    break;
+                }
+                cur = inst.parent();
+            }
+            found
+        };
         let by_collider = &self.by_collider;
         let keep = |h: rp::ColliderHandle, _: &rp::Collider| {
-            by_collider.get(&h).is_none_or(|&r| r != ignore_part)
+            by_collider.get(&h).is_none_or(|&r| {
+                r != ignore_part
+                    && ignore_model.is_none_or(|m| !doc.is_ancestor(m, r))
+                    && !matches!(doc.prop(r, "AudioCanCollide"), Some(Variant::Bool(false)))
+            })
         };
         let qp = self.world.query_pipeline_with_filter(
             rp::QueryFilter::default().exclude_sensors().predicate(&keep),
@@ -11499,6 +11562,57 @@ mod tests {
     }
 
     #[test]
+    fn inactive_mesh_part_restores_sensor_and_solid_geometry_on_live_edits() {
+        use rbx_dom_weak::types::{ContentId, SharedString};
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let r = doc.dom.insert(ws, InstanceBuilder::new("MeshPart")
+            .with_property("Anchored", true)
+            .with_property("CanCollide", false)
+            .with_property("CanTouch", false)
+            .with_property("MeshId", ContentId::from("rbxtemp://rustudio/test/inactive"))
+            .with_property("PhysicalConfigData", SharedString::new(crate::physics_mesh::cube_blob())));
+        let mut p = Physics::new(&mut doc);
+        assert!(!p.world.colliders[p.parts[&r].collider].is_enabled());
+        for (key, on) in [("CanTouch", true), ("CanTouch", false), ("CanCollide", true)] {
+            doc.set_prop_live(r, ustr(key), Variant::Bool(on));
+            p.sync(&mut doc);
+            let co = &p.world.colliders[p.parts[&r].collider];
+            assert_eq!(co.is_enabled(), on);
+            assert_eq!(co.is_sensor(), key != "CanCollide");
+            assert_eq!(co.shape().as_convex_polyhedron().is_some(), on);
+        }
+    }
+
+    #[test]
+    fn batch_mesh_colliders_keep_each_parts_scale_and_material() {
+        use rbx_dom_weak::types::{ContentId, SharedString};
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let blob = SharedString::new(crate::physics_mesh::cube_blob());
+        let mut parts = Vec::new();
+        for i in 0..64 {
+            let width = 2.0 + (i % 4) as f32;
+            let material = if i % 8 < 4 { 256 } else { 1088 }; // Plastic / Metal
+            let part = doc.dom.insert(ws, InstanceBuilder::new("MeshPart")
+                .with_property("Anchored", true)
+                .with_property("MeshId", ContentId::from("rbxtemp://batch-cube"))
+                .with_property("PhysicalConfigData", blob.clone())
+                .with_property("Material", rbx_dom_weak::types::Enum::from_u32(material))
+                .with_property("CFrame", CFrame::identity())
+                .with_property("InitialSize", Vector3::new(2.0, 2.0, 2.0))
+                .with_property("Size", Vector3::new(width, 2.0, 2.0)));
+            parts.push((part, width));
+        }
+        let p = Physics::new(&mut doc);
+        for (part, width) in parts {
+            let co = &p.world.colliders[p.parts[&part].collider];
+            assert_eq!(co.shape().compute_local_aabb().extents().x, width);
+            assert_eq!(co.friction(), phys_props(&doc, part).friction);
+        }
+    }
+
+    #[test]
     fn anchored_mesh_part_uses_stored_physical_config_data_even_when_mesh_loaded() {
         use rbx_dom_weak::types::ContentId;
         let id = "rbxtemp://rustudio/test/physics-anchored-pcd-l.obj";
@@ -11532,7 +11646,7 @@ mod tests {
         let part = doc.dom.insert(ws, builder);
         let (_, sig) = part_sig(&doc, part).unwrap();
         assert_eq!(sig.fidelity, crate::collision::FIDELITY_PRECISE);
-        assert_ne!(sig.pieces, 0, "anchored MeshPart must use stored PhysicalConfigData pieces");
+        assert!(sig.pieces.is_some(), "anchored MeshPart must use stored PhysicalConfigData pieces");
         let ball = floating(&mut doc, Vec3::new(12.0, 5.5, 0.0));
         let mut p = Physics::new(&mut doc);
         run(&mut p, &mut doc, 240);
@@ -12681,9 +12795,9 @@ mod tests {
 
     #[test]
     fn pirate_island_ship_floats() {
-        let Some(home) = std::env::var_os("HOME") else { return };
-        let path = std::path::PathBuf::from(home).join(".cache/rustudio/templates/264719325/v53.rbxl");
+        let path = rustudio_core::paths::home().join(".cache/rustudio/templates/264719325/v53.rbxl");
         if !path.exists() {
+            rustudio_core::test_files::skip("the downloaded Pirate Island template");
             return;
         }
         let mut doc = Document::open(&path).expect("open Pirate Island template");
@@ -12762,6 +12876,34 @@ mod tests {
         run(&mut p, &mut doc, 30);
         let y = xform_of(&doc, head).unwrap().pos.y;
         assert!(y < 18.0, "the head and its hat fell from 20 to {y}");
+    }
+
+    #[test]
+    fn large_accessory_handle_does_not_outrank_character_body_part_as_assembly_root() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Character"));
+        doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let torso = doc.dom.insert(
+            model,
+            part("UpperTorso", Vec3::new(0.0, 20.0, 0.0), false)
+                .with_property("Size", Vector3::new(2.0, 2.0, 1.0)),
+        );
+        let acc = doc.dom.insert(model, InstanceBuilder::new("Accessory").with_name("Coat"));
+        let handle = doc.dom.insert(
+            acc,
+            part("Handle", Vec3::new(0.0, 20.0, 0.0), false)
+                .with_property("Size", Vector3::new(4.0, 5.0, 2.0))
+                .with_property("CanCollide", false),
+        );
+        doc.dom.insert(
+            handle,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(torso))
+                .with_property("Part1", Variant::Ref(handle)),
+        );
+        let roots = mechanism_roots(&doc, &[vec![torso, handle]], &[]);
+        assert_eq!(roots, vec![torso], "UpperTorso must remain assembly root over large Accessory Handle");
     }
 
     #[test]

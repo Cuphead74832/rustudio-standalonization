@@ -55,6 +55,25 @@ pub struct Plan {
     pub skipped: Vec<(Ref, String)>,
 }
 
+// A live create or reparent under Part resets the connection with 0x104.
+// MeshPart and storage folders both accepted the same SurfaceAppearance.
+pub(crate) const SURFACE_PARENT_WARNING: &str =
+    "Team Create cannot put a SurfaceAppearance under a Part. Select a MeshPart instead.";
+
+pub(crate) fn invalid_surface_parent(doc: &Document, class: &str, parent: Ref) -> bool {
+    class == "SurfaceAppearance"
+        && doc.class_of(parent).is_some_and(|c| {
+            rustudio_core::doc::is_a(&c, "BasePart") && !rustudio_core::doc::is_a(&c, "MeshPart")
+        })
+}
+
+/// Whether any of these instances is a package's link or has one inside it.
+pub(crate) fn has_package_link(doc: &Document, refs: &[Ref]) -> bool {
+    refs.iter()
+        .flat_map(|&r| doc.subtree(r))
+        .any(|r| doc.dom.get_by_ref(r).is_some_and(|i| i.class == "PackageLink"))
+}
+
 /// Plans one frame's journal marks. `allocate` hands out new instance
 /// referents in this session's namespace.
 pub fn plan(
@@ -140,14 +159,24 @@ pub fn plan(
                 moves.push(r);
                 continue;
             }
+            if invalid_surface_parent(doc, inst.class.as_str(), inst.parent()) {
+                out.unsynced.push((r, format!("{}: {SURFACE_PARENT_WARNING}", path(doc, r))));
+                continue;
+            }
             // DataModel services and NotCreatable classes cannot be created
             // over live replication; sending them resets the Team Create
             // session (receive packet error / 0x104).
             if !rustudio_core::doc::is_creatable_class(inst.class.as_str()) {
+                // Nothing under it can be created either: say how much.
+                let held = match doc.subtree(r).len().saturating_sub(1) {
+                    0 => String::new(),
+                    1 => " (nor the instance inside it)".into(),
+                    n => format!(" (nor the {n} instances inside it)"),
+                };
                 out.unsynced.push((
                     r,
                     format!(
-                        "{}: class {} is not creatable in Team Create",
+                        "{}: class {} is not creatable in Team Create{held}",
                         path(doc, r),
                         inst.class
                     ),
@@ -184,6 +213,10 @@ pub fn plan(
             continue;
         }
         let (Some(id), Some(inst)) = (model.server_id(r), doc.dom.get_by_ref(r)) else { continue };
+        if invalid_surface_parent(doc, inst.class.as_str(), inst.parent()) {
+            out.unsynced.push((r, format!("{}: {SURFACE_PARENT_WARNING}", path(doc, r))));
+            continue;
+        }
         match model.server_id(inst.parent()) {
             Some(parent) => out.ops.push(LiveOp::Reparent { reference: r, id, parent }),
             None => out.unsynced.push((r, format!("{}: moved under an instance that is not on the server", path(doc, r)))),
@@ -622,6 +655,9 @@ fn canonical_live_props<'a>(class: &str, name: &'a str) -> Vec<&'a str> {
         ("BodyColors", "RightLegColor") => return vec!["RightLegColor3"],
         ("BodyColors", "TorsoColor") => return vec!["TorsoColor3"],
         ("Humanoid", "Health") => return vec!["Health_XML"],
+        ("DoubleConstrainedValue" | "IntConstrainedValue", "Value" | "ConstrainedValue") => {
+            return vec!["value"];
+        }
         ("Sound", "Pitch") => return vec!["PlaybackSpeed"],
         ("Decal" | "Texture", "ColorMap" | "ColorMapContent") => return vec!["TextureContent"],
         ("TrussPart", "style") => return vec!["Style"],
@@ -1311,6 +1347,36 @@ mod tests {
         assert_eq!(parents, [0x11, id(folder), id(sub)]);
     }
 
+    #[test]
+    fn surface_appearance_checks_parent_class_before_create_and_move() {
+        let (mut live, [server, ..]) = Live::new();
+        live.start();
+        let part = live.new_inst(InstanceBuilder::new("Part").with_name("MeshPart"));
+        let mesh = live.new_inst(InstanceBuilder::new("MeshPart").with_name("Part"));
+        live.set_parent(part, server);
+        live.set_parent(mesh, server);
+        let surface = live.new_inst(InstanceBuilder::new("SurfaceAppearance"));
+        live.set_parent(surface, part);
+        let plan = live.plan();
+        assert_eq!(plan.ops.len(), 2);
+        assert_eq!(plan.unsynced[0].0, surface);
+        assert!(live.model.server_id(surface).is_none());
+
+        live.set_parent(surface, mesh);
+        let plan = live.plan();
+        let mesh_id = live.model.server_id(mesh).unwrap();
+        assert!(matches!(plan.ops.as_slice(), [LiveOp::Create { parent, .. }] if *parent == mesh_id));
+        let id = live.model.server_id(surface).unwrap();
+        live.set_parent(surface, part);
+        let plan = live.plan();
+        assert!(plan.ops.is_empty());
+        assert_eq!(plan.unsynced[0].0, surface);
+        assert_eq!(live.model.server_id(surface), Some(id));
+
+        live.set_parent(surface, server);
+        assert!(matches!(live.plan().ops.as_slice(), [LiveOp::Reparent { parent: 0x11, .. }]));
+    }
+
     /// Defaults are not sent (the server's NewObject omits them too); a value
     /// with no wire form drops only itself.
     #[test]
@@ -1454,6 +1520,25 @@ mod tests {
         assert!(plan.unsynced.is_empty(), "{:?}", plan.unsynced);
     }
 
+    /// Cut refuses packages in a live session because of this. The server's
+    /// copy has no link.
+    #[test]
+    fn a_copied_package_is_created_without_its_link() {
+        let (mut live, [server, a, ..]) = Live::new();
+        let link = Variant::Content(rbx_types::Content::from_uri("rbxassetid://9111823334"));
+        let package = InstanceBuilder::new("Model").with_name("Package").with_child(
+            InstanceBuilder::new("PackageLink").with_name("PackageLink").with_property("PackageContent", link),
+        );
+        let package = live.doc.dom.insert(server, package);
+        assert!(has_package_link(&live.doc, &[a, package]));
+        assert!(!has_package_link(&live.doc, &[a]));
+        live.start();
+        assert_eq!(live.doc.duplicate(&[package]).len(), 1);
+        let plan = live.plan();
+        assert_eq!(kinds(&plan), ["create String(\"Package\")"]);
+        assert!(plan.unsynced.iter().any(|(_, m)| m.contains("PackageLink is not creatable")), "{:?}", plan.unsynced);
+    }
+
     #[test]
     fn nested_non_creatable_and_service_classes_are_rejected_without_creating_children() {
         let (mut live, [server, ..]) = Live::new();
@@ -1483,6 +1568,47 @@ mod tests {
             "valid sibling Folder should still be created: {:?}",
             plan.ops
         );
+    }
+
+    /// Paste Into with a class newer than the reflection database in the
+    /// model: all of it is created on the server, not only what is outside
+    /// that instance.
+    #[test]
+    fn a_pasted_model_keeps_what_is_under_a_class_newer_than_the_database() {
+        let (mut live, [server, ..]) = Live::new();
+        let mut from = Document::from_play_dom(WeakDom::new(InstanceBuilder::new("DataModel")), "Clipboard".into());
+        let model = InstanceBuilder::new("Model").with_name("Door").with_child(
+            InstanceBuilder::new("NavigationModifier")
+                .with_name("Blocker")
+                .with_child(InstanceBuilder::new("Folder").with_name("Parts").with_child(InstanceBuilder::new("Part").with_name("Frame"))),
+        );
+        assert!(!rustudio_core::doc::db().classes.contains_key("NavigationModifier"), "pick a class the database lacks");
+        let root = from.dom.root_ref();
+        let model = from.dom.insert(root, model);
+        let bytes = from.copy(&[model]).unwrap();
+        live.start();
+        let pasted = live.doc.try_paste(&bytes, server, "Paste").unwrap();
+        assert_eq!(live.doc.subtree(pasted[0]).len(), 4);
+
+        let plan = live.plan();
+        assert!(plan.unsynced.is_empty(), "{:?}", plan.unsynced);
+        assert_eq!(
+            kinds(&plan),
+            ["Door", "Blocker", "Parts", "Frame"].map(|n| format!("create String({n:?})"))
+        );
+    }
+
+    /// What a refused class takes with it is said, not left out.
+    #[test]
+    fn a_refused_class_reports_how_much_it_held() {
+        let (mut live, [server, ..]) = Live::new();
+        live.start();
+        let link = live.new_inst(InstanceBuilder::new("Packages").with_name("Packages"));
+        let folder = live.doc.dom.insert(link, InstanceBuilder::new("Folder"));
+        live.doc.dom.insert(folder, InstanceBuilder::new("Part"));
+        live.set_parent(link, server);
+        let plan = live.plan();
+        assert!(plan.unsynced.iter().any(|(r, m)| *r == link && m.contains("2 instances inside")), "{:?}", plan.unsynced);
     }
 }
 

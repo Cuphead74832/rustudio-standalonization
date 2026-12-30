@@ -3816,6 +3816,17 @@ mod imp {
         #[test]
         #[ignore = "sets process-wide standalone globals; run explicitly"]
         fn guest_teleport_there_and_back_hosting_and_server() {
+            // Destination creation nests a place load; production
+            // runs it on a 64 MiB stack, the test thread does not.
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(guest_teleport_there_and_back_inner)
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+
+        fn guest_teleport_there_and_back_inner() {
             struct Restore;
             impl Drop for Restore {
                 fn drop(&mut self) {

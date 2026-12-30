@@ -301,14 +301,8 @@ impl Editor {
         self.command_eval_seq = self.command_eval_seq.wrapping_add(1);
         let id = (1u64 << 62) | self.command_eval_seq;
 
-        if self.game.is_playing() {
-            // The view in front: the focused window when each client has its
-            // own (`showing` stays on the server there), else the side shown.
-            let side = match self.game.focused_play_client() {
-                Some(_) => rustudio_engine::runtime::Side::Client,
-                None => rustudio_engine::runtime::Side::Server,
-            };
-            match self.game.mcp_eval_start(side, code, id) {
+        if let Some(side) = self.game.command_target() {
+            match self.game.command_start(side, code, id) {
                 Ok(()) => {
                     self.command_evals.push((Some(side), id));
                 }
@@ -375,7 +369,7 @@ impl Editor {
                             .unwrap_or_else(|e| Some(serde_json::json!({ "ok": false, "error": e })))
                     }
                 }
-                Some(s) => self.game.mcp_eval_poll(s, id),
+                Some(s) => self.game.command_poll(s, id),
             };
             match outcome {
                 Some(val) => {
@@ -400,11 +394,15 @@ impl Editor {
         let is_playing = self.game.is_playing();
         let play_side = self.native_play_side_label();
         let interactive = self.harness.plain();
+        let mut assist_logs: Vec<String> = Vec::new();
         for hosted in self.plugins.native_mut().loaded_mut() {
             if !hosted.meta.has_bottom_bar {
                 continue;
             }
             let mut r = Vec::new();
+            if let Some(bar) = hosted.plugin.as_any_mut().downcast_mut::<crate::command_bar::CommandBarPlugin>() {
+                bar.set_account(self.game.account.active_id(), self.game.account.shared_client());
+            }
             let mut ctx = NativeHostCtx {
                 doc: &mut self.game.doc,
                 cam: &mut self.game.cam,
@@ -414,12 +412,18 @@ impl Editor {
                 requests: &mut r,
             };
             hosted.plugin.render_bottom_bar(ui, &mut ctx);
+            if let Some(bar) = hosted.plugin.as_any_mut().downcast_mut::<crate::command_bar::CommandBarPlugin>() {
+                assist_logs.extend(bar.take_assist_logs());
+            }
             if !r.is_empty() {
                 all_reqs.push((hosted.meta.id.to_string(), r));
             }
         }
         for (pid, r) in all_reqs {
             self.apply_native_plugin_requests(Some(&pid), r);
+        }
+        for msg in assist_logs {
+            self.warn(msg);
         }
     }
 
@@ -978,7 +982,11 @@ impl Editor {
     }
 
     fn edit_audio_with_previews(&mut self, sounds: Vec<rbx_dom_weak::types::Ref>) {
-        if self.game.play.is_some() || self.place_loading() {
+        if self.place_loading() {
+            return;
+        }
+        if self.game.play.is_some() {
+            self.game.edit_audio_tick(Vec::new(), Vec::new(), None);
             return;
         }
         let (mut cmds, seeks, listener) = self.plugins.take_edit_audio_requests();

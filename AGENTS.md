@@ -5,10 +5,28 @@ what the project is; this is how to find your way around and check your work.
 
 ## Build and test
 
+For local agent iteration, prefer the fast incremental `agent` profile, scoped crate tests, and the concurrency-capped wrapper (`./tools/agent-cargo.sh`):
+
 ```sh
-cargo build --release
-cargo test --workspace
+# focused tests while you work
+./tools/agent-cargo.sh test --profile quick -p <crate> --lib <filter>
+# a binary to try out: target/agent/rustudio
+./tools/agent-cargo.sh build --profile agent --locked --bin rustudio
+# every test; slow, and CI runs it on every pull request
+./tools/agent-cargo.sh test --workspace
 ```
+
+Run focused tests while you work, and the full suite when a change reaches
+across crates. Reserve `--release` (`./tools/agent-cargo.sh build --release --locked --bin rustudio`)
+for performance benchmarking (`--bench`), release verification, and installs.
+To keep rebuilds short:
+
+- Don't set `CARGO_INCREMENTAL=0` on your own machine.
+- Keep one target directory and one build folder for each line of work, and
+  never set `CARGO_TARGET_DIR` under `/tmp` (RAM-backed `tmpfs`).
+- Copy sources to a build machine by content, not by file time: new file
+  times rebuild every crate in the workspace and `vendor/`
+  ([docs/DEVELOPING.md](docs/DEVELOPING.md#build-profiles) has the command).
 
 The workspace is the app (`src/`) plus `crates/rustudio-account` (Roblox
 session, downloads, publishing) and `crates/rustudio-net` (Team Create /

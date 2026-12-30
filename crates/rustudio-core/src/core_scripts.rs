@@ -313,6 +313,20 @@ fn fill_cache(cache: &mut Option<CachedPatch>, path: &Path) -> Result<bool, Stri
     Ok(hit)
 }
 
+/// True when the device should skip background `DataModelPatch.rbxm`
+/// prefetching (~95 MB decoded WeakDom) to stay within mobile Jetsam/OOM limits.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn skip_prefetch_for_low_ram() -> bool {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        mobile_low_ram()
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        false
+    }
+}
+
 /// Decodes `path` into the process-wide cache on a thread of its own, so
 /// the first Play's [`install_cached`] finds it decoded instead of spending
 /// ~0.4 s on it (measured) while a frame waits: started while a player
@@ -321,6 +335,9 @@ fn fill_cache(cache: &mut Option<CachedPatch>, path: &Path) -> Result<bool, Stri
 /// it).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn prefetch(path: PathBuf) {
+    if skip_prefetch_for_low_ram() {
+        return;
+    }
     let _ = std::thread::Builder::new().name("corescripts-decode".into()).spawn(move || {
         let mut guard = PATCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let _ = fill_cache(&mut guard, &path);
@@ -827,7 +844,7 @@ mod tests {
 
     #[test]
     fn studio_patch_has_the_core_scripts() {
-        let Some(path) = patch_path() else { return }; // no Studio install on this machine
+        let Some(path) = patch_path() else { return crate::test_files::skip("a Roblox Studio install") };
         if is_vfs_patch_path(&path) {
             return; // the bundled-patch test's tiny patch, not a Studio install
         }
@@ -894,7 +911,7 @@ mod tests {
 
     #[test]
     fn cached_install_reuses_decoded_patch() {
-        let Some(path) = patch_path() else { return };
+        let Some(path) = patch_path() else { return crate::test_files::skip("a Roblox Studio install") };
         if is_vfs_patch_path(&path) {
             return; // covered by bundled_patch_installs_from_memory
         }

@@ -76,7 +76,6 @@ pub const DEFS: &[Def] = &[
     Def { page: "Studio", cat: "Test", label: "Load User Plugins in Test Mode", class: "Studio", prop: "LoadUserPluginsInRunModes", kind: Kind::Bool, dflt: Dflt::B(true) },
     Def { page: "Studio", cat: "Find Replace All", label: "Max Results", class: "Studio", prop: "MaxFindReplaceAllResults", kind: Kind::Int, dflt: Dflt::N(20000.0) },
     Def { page: "Studio", cat: "Find Replace All", label: "Find as you type", class: "Studio", prop: "EnableFindOnType", kind: Kind::Bool, dflt: Dflt::B(true) },
-    Def { page: "Studio", cat: "Updates", label: "Automatically background download updates", class: "Studio", prop: "AutoUpdateEnabled", kind: Kind::Bool, dflt: Dflt::B(true) },
     Def { page: "Studio", cat: "Command Bar", label: "Font", class: "Studio", prop: "CommandBarFont", kind: Kind::Font, dflt: Dflt::F("Fira Mono", 10.0) },
     Def { page: "Studio", cat: "Command Bar", label: "Execute Command with Return", class: "Studio", prop: "CommandBarEnterExec", kind: Kind::Bool, dflt: Dflt::B(false) },
     Def { page: "Studio", cat: "Command Bar", label: "Command History Length", class: "Studio", prop: "CommandBarHistoryLen", kind: Kind::Int, dflt: Dflt::N(50.0) },

@@ -1,5 +1,29 @@
 //! Tuning constants and default limits used across the editor and engine.
 
+// Keep wgpu 30's initial MemoryUsage block sizes on 32-bit Android Vulkan.
+// Host-visible blocks are half this size and mapped in their entirety.
+pub const ANDROID32_VULKAN_BLOCK_BYTES: u64 = 8 * 1024 * 1024;
+
+// Native type checking uses the editor's existing idle interval as its budget.
+pub const SCRIPT_ANALYSIS_MS: u64 = 220;
+pub const SCRIPT_ANALYSIS_STACK: usize = 16 * 1024 * 1024;
+
+// Studio AvatarCompatibilityPreviewer encoded limit and native polling defaults.
+pub const AVATAR_SETUP_INLINE_BYTES: usize = 25_000_000;
+pub const AVATAR_SETUP_POLL_DELAY_S: u64 = 120;
+pub const AVATAR_SETUP_POLL_INTERVAL_S: u64 = 20;
+pub const AVATAR_SETUP_TIMEOUT_S: u64 = 600;
+
+// Rustudio estimates for the editable local avatar generator. Fractions
+// of mesh span, except for template-space coordinates and cage clearance.
+pub const UGC_CAGE_CLEARANCE: f32 = 0.015;
+pub const UGC_FACE_LANDMARKS: [f32; 5] = [0.18, 0.08, -0.20, 0.22, 0.10];
+pub const UGC_FACE_FALLOFF: f32 = 0.105;
+pub const UGC_EXPRESSION_TRAVEL: f32 = 0.075;
+
+// Studio 0.751 UGCValidation TriangleCountBounded, body parts only.
+pub const UGC_BODY_TRIANGLE_TOLERANCE_PERCENT: usize = 10;
+
 // Player ping refresh in the transport statistics path, Studio 0.750.
 pub const PLAYER_PING_INTERVAL_S: f64 = 0.5;
 
@@ -365,6 +389,9 @@ pub const UNDO_MERGE_MS: u64 = 700;
 
 // Harness
 pub const SCREENSHOT_FRAMES: u64 = 120;
+/// A `--headless` screenshot is taken once nothing has been loading for this
+/// many frames: what has loaded can ask for more the frame after (estimate).
+pub const SCREENSHOT_QUIET_FRAMES: u64 = 20;
 
 // Scripts (Luau runtime)
 /// A resume running longer than this errors "Script timeout: exhausted
@@ -372,6 +399,9 @@ pub const SCREENSHOT_FRAMES: u64 = 120;
 /// Studio.ScriptTimeoutLength, ("Lua Debugger");
 /// its GlobalSettings_13.xml holds 10. (Was an estimated 3 s.)
 pub const SCRIPT_TIMEOUT_S: f32 = 10.0;
+/// A WebSocket a script closed reports Closed after this long when the
+/// server has not ended the connection by then (estimate).
+pub const WEBSOCKET_CLOSE_TIMEOUT_S: f32 = 5.0;
 pub const MAX_DISPATCH_ROUNDS: usize = 128; // chained signal fires handled per frame (> MAX_REENTRANCY = 80)
 
 // Physics
@@ -544,6 +574,11 @@ pub const RESHADE_MAX_GROUPS: u64 = 1 << 20; // compute groups of a pass
 pub const PROJECT_DEBOUNCE_MS: u64 = 150; // a project folder's disk changes are applied once the folder has been quiet this long (well inside the 1 s promise)
 pub const SEAT_COOLDOWN_S: f32 = 1.0; // after leaving a seat the humanoid doesn't sit again for this long (estimated; Roblox debounces re-sitting)
 
+// Collision data of MeshParts and unions (rustudio-physics/src/csgphs.rs).
+pub const CSGPHS_MAX_BYTES: usize = 64 << 20; // most it may unpack to (matches Studio)
+pub const CSGPHS_MAX_VERTS: usize = 1 << 18; // corners of all hulls of one part (estimate; the largest seen has 3704)
+pub const CSGPHS_MAX_COORD: f32 = 1_000_000.0; // studs from the part's centre (estimate; past it a float can't place a hull's corners)
+
 pub const CLIMB_REACH: f32 = 0.7; // FindLadder caller Studio, (R6; scaled by head size); measured truss face 1.0 accepted, 1.1 rejected. Query length is twice this.
 pub const CLIMB_REACH_R15: f32 = 1.2; // Studio rig branch, constant; both rigs multiply by the character Model's scale (parent).
 pub const CLIMB_QUERY_TOP: f32 = 1.0; // Studio: the broad query box ends 1 stud above the root ; measured own Studio pid 6184 (truss bottom +0.9 climbs, +1.1 does not)
@@ -590,6 +625,7 @@ pub const DRAW_SYNC_BUDGET_MS: f32 = 4.0; // the viewport resolves changed parts
 pub const DRAW_SYNC_WINDOW: usize = 2048; // parts put off by the draw budget considered each frame: the nearest this many (a linear selection), not a sort of all of them (estimated: about 4 frames' worth at the budget)
 pub const MATERIAL_LAYERS_PER_FRAME: usize = 1; // material packs uploaded into the material texture arrays (14 MB of maps each, and any growth of the arrays) per frame; parts waiting on another try next frame (estimated; measured: a streamed area's packs all uploaded in one frame of 13 s growing + 4.6 s uploading on a busy laptop)
 pub const ANIM_LOAD_BUDGET_MS: f64 = 4.0; // an Animator step loads (parses) new clips until this much is spent; tracks of the rest load next step, Length 0 meanwhile, as Roblox's clips load asynchronously (estimated)
+pub const ANIM_CLIP_CACHE_KEYS: usize = 200_000; // parsed animation clips kept for the process's DataModels hold at most this many keys, the last used first (estimate: about 20 MB; a client's 25 default animations are about half of that)
 pub const ANIM_LOD_DISTANCE: [f32; 2] = [100.0, 200.0]; // animation LOD distances (studs): a rig simulated elsewhere is at LOD proportion 1 at the first, 2 at the second, from its squared distance to the camera [verified: matches Roblox, its AnimationLodDistanceMaxLod0/1 fast flags]
 pub const ANIM_LOD_INVERSE_VISIBILITY: [f32; 2] = [1000.0, 10000.0]; // the same ramp for a rig in view over 1/coverage − 1 of its bounding sphere; the smaller proportion wins [verified: matches Roblox, AnimationLodInverseVisibilityMinLod0/1]
 pub const ANIM_LOD_OUTSIDE_VIEW_DIST2: f32 = 10.0; // a rig out of view farther than this squared distance (studs²) is at proportion 2 [verified: matches Roblox, AnimationLodOutsideFrustumDistanceMaxLod0, compared with the squared distance]
@@ -610,6 +646,11 @@ pub const PLAY_STEP_WAIT_MS: f32 = 1000.0 / 15.0; // each display frame waits at
 // ~0.5 ms after the vblank and frames of 5 ms ran every other refresh with
 // winit's 1 (103 fps against 201 offscreen).
 pub const PRESENT_FRAMES_IN_FLIGHT: u8 = 2; // frame callbacks a window may wait on before its next redraw (winit upstream: 1)
+// Child windows (panels, Play clients) while the main window is hidden: how
+// soon after the last frame one's redraw may start the next, and when a redraw
+// that came sooner starts it. In refreshes.
+pub const CHILD_FRAME_EARLIEST: f32 = 0.8;
+pub const CHILD_FRAME_FALLBACK: f32 = 1.25;
 pub const PRESENT_READY_PHASE: f32 = 0.5; // a paced frame aims to be ready this fraction of the refresh after a vblank: half a refresh of slack either way for frame-time jitter (estimated)
 pub const PRESENT_GPU_MARGIN_MS: f32 = 1.0; // GPU work assumed after a frame's present returns (measured: submit to GPU done p90 0.5-1.3 ms in the synthetic scenes)
 pub const PRESENT_CHAIN_SAMPLES: usize = 32; // recent frames whose redraw time estimates the next one
@@ -644,6 +685,8 @@ pub const TERRAIN_FRICTION: f32 = 0.4; // terrain collider friction, one value f
 pub const TERRAIN_ELASTICITY: f32 = 0.1; // terrain collider elasticity, one value for all materials (estimated)
 pub const CLICK_DISTANCE: f32 = 32.0; // ClickDetector.MaxActivationDistance default (Roblox docs)
 pub const CLICK_SEE_THROUGH: f32 = 0.95; // a ClickDetector click passes parts above this Transparency that have no detector (Studio probe: 0.95 blocks, 0.96 passes)
+pub const NAME_SIGHT_CLEAR: f32 = 0.99; // a part above this Transparency doesn't hide a name or health bar behind it (Roblox docs, Character name/health display)
+pub const NAME_SIGHT_TERRAIN_STEP: f32 = 2.0; // studs between the terrain samples of a name's line of sight: half a voxel (estimated)
 pub const MOVE_TO_REACHED: f32 = 1.0; // Humanoid:MoveTo counts as reached within this many studs (estimated)
 pub const MOVE_TO_TIMEOUT_S: f32 = 8.0; // Humanoid:MoveTo gives up after 8 s (Roblox docs)
 pub const EXPLOSION_BLAST_RADIUS_MAX: f32 = 100.0; // Explosion.BlastRadius setter clamp
@@ -944,8 +987,10 @@ pub const TOUCH_LONG_PRESS_S: f64 = 0.5; // mouse-as-touch: a still press this l
 pub const TOUCH_ROTATE_START_RAD: f32 = 0.1; // LeftAlt + drag: TouchRotate begins once the turn passes this (measured, about 0.1 rad)
 pub const TOUCH_TAP_SLOP: f32 = 8.0; // a press that moves less than this (GUI points) is still a tap, and pans only past it (estimate)
 pub const TOUCH_SWIPE_MIN_SPEED: f32 = 400.0; // a drag let go at this speed or faster (points/s) is a TouchSwipe (estimate)
+pub const TOUCH_PART_DRAG_HOLD_S: f64 = 0.25; // editing by touch: a finger stays on a selected part this long before a drag carries it; sooner, the drag turns the camera (estimate, Studio has no touch editing to measure; below the 0.38 s of the long-press menu)
 pub const TOUCH_MARKER_SIZE: f32 = 46.0; // the disc drawn per finger while LeftAlt is held (measured: about 46 points across)
 pub const DEVICE_MENU_ROW: f32 = 17.5; // a dropdown row (measured: 26 screen px at 1.5x)
+pub const MENU_DISABLED_ALPHA: f32 = 0.5; // how opaque a disabled in-game menu button is next to an enabled one (measured on the Respawn text in Studio 0.751, which goes from TextTransparency 0 to 0.5 after SetCore ResetButtonCallback false; the key hint and outline follow the text)
 pub const GUI_FONT_EM_PER_TEXT_SIZE: f32 = 1.04; // font em = TextSize × this / (line height per em): a line is TextSize tall; the 1.04 matches TextService widths ("START GAME" in Oswald 14/18/24/32 → 46/58/78/104 px in Studio)
 pub const GUI_LEGACY_TEXT_SCALE: f32 = 1.5; // Font.Legacy (Arimo) is drawn at TextSize x this: a default TextLabel (Legacy 8) in Studio 0.747 draws "row 1" 26 px wide, 8 px tall (checks/plugins/widgets/captures/studio-wleft.png), Arimo at TextSize 12; other sizes not measured
 pub const GUI_TEXT_SHADOW_SIGMA: f32 = 1.5; // UIShadow Mode Text: the Gaussian blur's standard deviation per px of BlurRadius. Fitted to issue #266's picture of Studio (Merriweather Bold Italic, TextSize 50, black): the darkness of the rows below the words is within 0.01 of Studio's at 1 and 2 px, and of the same width but up to 0.05 lighter beside the letters at 4 px. (Shape shadows are 0.5.)
@@ -1063,6 +1108,15 @@ pub const ENV_REFLECT_UP_GAIN: f32 = 1.588235; // spec env × mix(SkyGradientBot
 pub const ENV_INDOOR_FACES: &str = "rbxasset://textures/sky/indoor512_"; // + bk/dn/ft/lf/rt/up .tex: the indoor environment (PrefilteredEnvIndoorTexture; its irradiance × EnvironmentDiffuseScale is AmbientCube[6..11])
 // CB0[28].y in the captured HQ SurfaceAppearance and terrain draws.
 pub const ENV_SPEC_FADE: f32 = 1.0 / 1200.0;
+// How far away, in studs, sky reflections fade out at quality levels 1 to 21
+// (0 = no reflections). The first row is without
+// Lighting.PrioritizeLightingQuality and the second is with it. LightingStyle
+// doesn't change it. Measured in Studio 0.751, except the 1200s, which are
+// ENV_SPEC_FADE's distance (checks/parity/sky-reflections.md).
+pub const ENV_SPEC_REACH: [[f32; 21]; 2] = [
+    [0., 0., 0., 0., 0., 0., 0., 0., 15., 31., 57., 98., 158., 238., 350., 499., 688., 916., 1200., 1200., 1200.],
+    [0., 0., 0., 0., 0., 35., 72., 121., 177., 244., 319., 402., 498., 606., 708., 818., 936., 1070., 1200., 1200., 1200.],
+];
 // Screen-space ambient occlusion, as Studio's SSAO passes (
 // SSAODepthDownFS, SSAOFS, SSAOBlurX/YFS, SSAOCompositFS; LinearizeDepthFS;
 // setup). On by default in Studio's edit view (calibration: a white
@@ -1452,6 +1506,87 @@ pub const ASSET_WORK_THREADS: usize = 4; // most asset worker threads (half the 
 pub const MESH_UPLOAD_BUDGET_BYTES: usize = 8 << 20; // parsed mesh bytes uploaded per frame before the rest wait a frame (estimated: an R15 body part is ~0.1 MB; Roblox's render thread allows 128 MiB / 500 ms per call, DFInt::RenderMeshBulkUpload*, but there it doesn't stall the frame's gameplay)
 pub const MESH_UPLOAD_BUDGET_MS: f32 = 3.0; // mesh upload time per frame before the rest wait a frame (estimated; textures keep their 6 ms, Roblox's FInt::RenderTextureProcessingBudgetMilliseconds is 4)
 pub const AUDIO_SYNC_DECODE_BYTES: usize = 64 << 10; // compressed audio decoded on the game thread per frame, so a cached AudioPlayer asset is ready in the frame it's parented; the rest decode on the workers (estimated: mp3s decoded here at 5-14 MB/s, so at most ~12 ms a frame; Roblox hands every AudioPlayer load off)
+pub const AUDIO_DEVICE_CHECK_SECS: f64 = 0.5; // how often the output device thread looks for a dead stream or a new default device (estimated: a gap this short is heard as a hiccup)
+pub const AUDIO_DEVICE_RETRY_SECS: f64 = 1.0; // wait after a failed open of the output device, doubled each time (estimated)
+pub const AUDIO_DEVICE_RETRY_MAX_SECS: f64 = 8.0; // and at most this long, so headphones plugged in later are found (estimated)
+// Acoustic simulation of AudioEmitters and AudioListeners (domains/
+// media_acoustics.rs). Roblox publishes the switches, not the model. Walls
+// and the way around them are fitted to losses measured in Studio 0.751, 20
+// studs from the source: walls of Wood, Fabric, Glass, Concrete and Metal, 1
+// to 16 studs of Concrete, two walls, a closed box, and ways around up to 10
+// studs longer. Rooms are fitted to closed boxes of 20 to 300 studs there, one
+// without a roof and a floor alone. Exceptions: a long hall (0.9 s instead of
+// 1.2) and a floor with a roof (0.7 s instead of 1.5, very quiet) ring too
+// short, and a source outside a room is 4 dB too loud inside it. Not measured:
+// longer ways, more than two walls, meshes, Terrain and rooms of odd shapes.
+pub const ACOUSTIC_RAYS_PER_FRAME: usize = 64; // most rays a frame, for all emitters and listeners together (estimated)
+pub const ACOUSTIC_REFRESH_SECS: f64 = 0.05; // how old a pair's path gets before it is traced again (estimated)
+pub const ACOUSTIC_SETTLE_SECS: f32 = 0.08; // how fast the sound follows what was traced (estimated)
+pub const ACOUSTIC_WALLS: usize = 4; // walls counted on a straight path at most (estimated)
+pub const ACOUSTIC_MUFFLE_HZ: f32 = 2750.0; // walls of mass 1 (density times studs) let pitches up to this through, first order (measured)
+pub const ACOUSTIC_MUFFLE_POWER: f32 = 1.7; // and walls of mass `m` up to that / m^this (measured)
+pub const ACOUSTIC_MUFFLE_MIN_HZ: f32 = 25.0; // but never less (measured: 16 studs of Concrete)
+pub const ACOUSTIC_DETOUR_LOSS_DB: f32 = 3.0; // a way around that is `d` studs longer loses this * d / (d + 1), at every pitch (measured)
+pub const ACOUSTIC_JUDGE_HZ: f32 = 1000.0; // the way through or around that is louder at this pitch is heard (estimated)
+pub const ACOUSTIC_DETOUR_RADII: [f32; 4] = [3.0, 8.0, 18.0, 40.0]; // how far around an obstacle a way past it is looked for, studs (estimated; Studio finds none past a wall of 400 studs)
+pub const ACOUSTIC_DETOUR_HALVINGS: usize = 4; // how often the gap between such a way and the wall is then halved to find its edge (estimated)
+pub const ACOUSTIC_ROOM_RAYS: usize = 32; // directions a listener's room is probed in (estimated)
+pub const ACOUSTIC_ROOM_REACH: f32 = 300.0; // a wall farther than this is open air, studs (estimated: rooms of 300 studs still ring in Studio)
+pub const ACOUSTIC_ROOM_WET_DB: f32 = -4.0; // a closed room's reverb against the sound itself, before what its walls take (measured)
+pub const ACOUSTIC_ROOM_TAKES_POWER: f32 = 0.75; // walls that take `a` of the sound leave (1 - a)^this of that level (measured, a fit)
+pub const ACOUSTIC_ROOM_SECS: f32 = 0.0451; // seconds to fall 60 dB, times volume over wall surface (studs) over `a` (measured, a fit: mostly within 15 %)
+pub const ACOUSTIC_ROOM_OPEN_TAKES: f32 = 0.5; // what an opening takes (measured, a fit)
+pub const ACOUSTIC_ROOM_DECAY: [f32; 2] = [0.1, 20.0]; // shortest and longest reverb, seconds (measured up to about 20)
+/// What of a room's sound each material takes. Only the material counts:
+/// neither CustomPhysicalProperties nor thickness changes it (measured in
+/// Studio 0.751; below 0.5 good to 10 %, above it to 20 %).
+const ACOUSTIC_ROOM_TAKES: [(&str, f32); 43] = [
+    ("Marble", 0.07), ("ForceField", 0.07), ("Slate", 0.08), ("CeramicTiles", 0.09),
+    ("Concrete", 0.10), ("DiamondPlate", 0.10), ("Metal", 0.12), ("Glass", 0.12), ("Foil", 0.13),
+    ("CorrodedMetal", 0.19), ("Limestone", 0.19), ("Rock", 0.19), ("Salt", 0.19), ("Basalt", 0.24),
+    ("SmoothPlastic", 0.25), ("Granite", 0.25), ("Ice", 0.25), ("Sandstone", 0.25), ("Wood", 0.30),
+    ("WoodPlanks", 0.31), ("Plastic", 0.36), ("ClayRoofTiles", 0.37), ("Neon", 0.38),
+    ("Plaster", 0.38), ("RoofShingles", 0.38), ("Brick", 0.44), ("CrackedLava", 0.44),
+    ("Asphalt", 0.49), ("Pebble", 0.50), ("Cobblestone", 0.57), ("Rubber", 0.65), ("Sand", 0.68),
+    ("Cardboard", 0.70), ("Fabric", 0.81), ("Mud", 0.81), ("Ground", 0.81), ("Pavement", 0.81),
+    ("Glacier", 0.83), ("Grass", 0.83), ("Carpet", 0.89), ("Leather", 0.92), ("LeafyGrass", 0.95),
+    ("Snow", 1.00),
+];
+/// The same by name. Plastic's for one that wasn't measured (estimate).
+pub fn acoustic_room_takes(material: &str) -> f32 {
+    ACOUSTIC_ROOM_TAKES.iter().find(|(m, _)| *m == material).map_or(0.36, |(_, a)| *a)
+}
+pub const AUDIO_COMPRESSOR_RAMP: [f32; 2] = [2.6, 2.8]; // AudioCompressor: its level follows in two equal steps, each with a time constant of Attack / the first while rising and Release / the second while falling (a fit to curves measured in Studio 0.751, mostly within 1 dB)
+pub const AUDIO_REVERB_EARLY: f32 = 0.793; // AudioReverb: level of the early reflections (this and the next four are a fit to levels and decays measured in Studio 0.751: steady levels within about 1 dB, 1.5 with a low DecayRatio or a strong LowShelfGain)
+pub const AUDIO_REVERB_EARLY_SECS: f32 = 0.1; // how long they go on
+pub const AUDIO_REVERB_TAIL: f32 = 0.322; // level of the late tail
+pub const AUDIO_REVERB_TAIL_EVENS: f32 = 0.3; // how much of the power a longer DecayTime adds to the tail is taken back (0 none, 1 all)
+pub const AUDIO_REVERB_SPARSE_GAIN: f32 = 1.7; // the tail at the lowest Density against the highest (in between: not measured)
+
+// Text-to-speech and speech-to-text (AudioTextToSpeech, AudioSpeechToText).
+pub const SPEECH_TEXT_MAX_CHARS: usize = 300; // longest AudioTextToSpeech.Text (Roblox's docs)
+pub const SPEECH_REQUESTS_PER_S: usize = 4; // text-to-speech requests a second and user (Roblox's docs: the client-side throttle)
+pub const SPEECH_TIMEOUT_S: f32 = 15.0; // one speech request, its CSRF retry included (estimated)
+pub const SPEECH_CACHE_BYTES: usize = 32 << 20; // generated speech kept in memory (estimated: about three minutes)
+pub const SPEECH_BACKOFF_S: f32 = 5.0; // no speech requests for this long after a 429 without Retry-After or a server failure; doubles each time (estimated)
+pub const SPEECH_BACKOFF_MAX_S: f32 = 120.0; // the longest such pause (estimated)
+pub const SPEECH_REFUSED_KEEP_S: f32 = 30.0; // text the service refused is not sent again for this long (estimated)
+pub const TRANSCRIBE_MAX_CLIP_S: f32 = 10.0; // longest recording AudioSpeechToText converts at once (Roblox's docs)
+pub const TRANSCRIBE_MIN_CLIP_S: f32 = 0.5; // a recording shorter than this is dropped (not documented by Roblox, not measured)
+pub const TRANSCRIBE_HOLD_S: f32 = 1.25; // silence that ends a recording; VoiceDetected stays true until then (not documented by Roblox, not measured)
+pub const TRANSCRIBE_LEAD_S: f32 = 0.1; // sound kept before and after the speech (not documented by Roblox, not measured)
+pub const TRANSCRIBE_LEVEL_DB: f32 = -48.0; // quietest level taken for speech (not documented by Roblox, not measured)
+pub const TRANSCRIBE_OVER_NOISE_DB: f32 = 8.0; // speech is this much louder than the background (estimated)
+pub const TRANSCRIBE_NOISE_RISE_DB_S: f32 = 2.0; // how fast the background estimate follows a level that stays up (estimated)
+pub const TRANSCRIBE_MAX_CROSSINGS: f32 = 0.3; // sign changes a sample above which sound is hiss, not speech (estimated)
+pub const TRANSCRIBE_QUEUE: usize = 4; // recordings waiting to be sent; older ones are dropped (estimated)
+pub const TRANSCRIBE_TEXT_MAX_CHARS: usize = 280; // AudioSpeechToText.Text keeps its last characters (not documented by Roblox, not measured)
+pub const AUDIO_WEB_DECODE_SLICE_MS: u64 = 4; // browser: time a slice of audio decoding takes from the page's only thread (estimated: a quarter of a 60 Hz frame)
+pub const AUDIO_WEB_DECODE_REST_MS: u64 = 8; // browser: least time between two such slices, so the server's and the client's step of one frame don't both take one (estimated)
+pub const AUDIO_WEB_LEAD_S: f64 = 0.02; // browser: how far ahead of the audio clock an empty queue starts again, for the block to reach the audio thread (estimated: a message takes a few ms, and Chrome renders up to ~10 ms at a time)
+pub const AUDIO_WEB_PCM_BYTES: usize = 128 << 20; // browser: decoded audio kept for reuse (estimated: six minutes of stereo; the page's memory never shrinks)
+pub const AUDIO_WEB_PCM_BYTES_SMALL: usize = 32 << 20; // the same on phones and consoles, as in the iOS and Android builds
+pub const AUDIO_WEB_SHORT_SOUND_S: f64 = 3.0; // browser: legacy Sounds with effects up to this long are decoded whole as they start, longer ones as they play (estimated: a few ms at most on the page's thread)
 pub const GUI_UNDRAWN_READS_PER_PASS: usize = 100; // listened, undrawn GUI objects whose box (and TextBounds) a layout-change pass works out; the rest wait for the next passes, their Changed that many frames late (estimated: a first read is ~50 µs, plus ~45 µs for its TextBounds; a game's ~2,200 at its start took 75-135 ms in one pass)
 pub const GPU_WORKER_EXIT_WAIT_S: f32 = 2.0; // most time an exit waits for worker threads still using the GPU device (light grid, pipelines, GUI mips) before going on anyway (estimated: a full light-grid build is ~0.1–0.5 s)
 pub const APP_THROTTLE_FPS: f32 = 30.0; // frame rate while RunService:setThrottleFramerateEnabled(true) (a CoreScript page out of focus) (estimated: the Roblox client binary names an "Is30FpsThrottleEnabled" setting)
@@ -1695,3 +1830,64 @@ pub const SELECTION_SPHERE_OUTLINE_SHELL: f32 = 1.0;
 /// Half-width (in studs) of each 3D border bar on SurfaceSelection face outlines (full bar width = 0.4).
 pub const SURFACE_SELECTION_BORDER_THICKNESS: f32 = 0.2;
 
+// Voice chat (rustudio's own, between its players). Estimates unless noted.
+/// Opus bits per second of one voice: wideband speech, clear at this rate.
+pub const VOICE_BITRATE: i32 = 32_000;
+/// How hard the Opus encoder tries, 0 to 10.
+pub const VOICE_COMPLEXITY: i32 = 5;
+/// The packet loss the encoder prepares for, in percent.
+pub const VOICE_EXPECTED_LOSS_PERCENT: i32 = 5;
+/// Largest Opus packet (20 ms) a speaker sends; a longer one is refused.
+/// Twice the size of an average packet, and small enough for one datagram.
+pub const VOICE_MAX_PACKET_BYTES: usize = 240;
+/// Packets a second one player may send: 50 are speech, the rest is slack.
+pub const VOICE_PACKETS_PER_SECOND: f64 = 60.0;
+/// Packets a player may send at once after a hitch (half a second of speech).
+pub const VOICE_BURST_PACKETS: f64 = 25.0;
+/// Voice packets sent together: at most this many of `VOICE_MAX_PACKET_BYTES`,
+/// with their speakers, stay below the 1200 bytes of a datagram.
+pub const VOICE_PACKETS_PER_DATAGRAM: usize = 4;
+/// Voice packets kept for a player whose connection isn't being served.
+pub const VOICE_QUEUE_PACKETS: usize = 100;
+/// How far behind the network another player's voice is played, to even out
+/// when its packets arrive.
+pub const VOICE_JITTER_DELAY_S: f64 = 0.06;
+/// Somebody talks until this long after the last packet of their voice.
+pub const VOICE_TALKING_S: f64 = 0.15;
+/// Of the clients without the focus that hear the same voice only the loudest
+/// plays it. Another takes over once it is this many times louder (3.5 dB).
+pub const VOICE_LOUDEST_BY: f32 = 1.5;
+/// What remains of a voice's level after each 128 frames: it halves in 60 ms.
+pub const VOICE_LOUDEST_FALL: f32 = 0.97;
+/// How far behind the microphone the local graph reads it.
+pub const MICROPHONE_DELAY_S: f64 = 0.03;
+/// Voice further behind than this, on top of its delay, jumps to the present.
+pub const VOICE_MAX_EXTRA_DELAY_S: f64 = 0.2;
+/// The most a voice is sped up or slowed down to follow another clock (half
+/// a percent, a twelfth of a semitone; sound cards differ by about 0.01 %).
+pub const VOICE_RATE_SHIFT: f64 = 0.005;
+/// Share of each block's distance from the wanted delay that counts at once.
+pub const VOICE_DRIFT_SMOOTHING: f64 = 0.05;
+/// Packets that may overtake a missing one before it counts as lost.
+pub const VOICE_REORDER_PACKETS: usize = 3;
+/// Frames made up when the next packet doesn't come, before falling silent.
+pub const VOICE_CONCEAL_FRAMES: u32 = 3;
+/// A jump in the packet numbers beyond this is a new stream, not a loss.
+pub const VOICE_MAX_GAP_PACKETS: u32 = 50;
+/// Speech quieter than this (RMS, about -60 dB) isn't sent...
+pub const VOICE_GATE_LEVEL: f32 = 0.001;
+/// ...once it has been that quiet for this many 20 ms frames.
+pub const VOICE_GATE_HOLD_FRAMES: u32 = 20;
+/// VoiceChatDistanceAttenuationType.Legacy: linear-squared between these
+/// distances in studs (Roblox's API reference).
+pub const VOICE_LEGACY_BOUNDS: (f32, f32) = (7.0, 80.0);
+
+/// How often the microphone's thread collects what it recorded.
+pub const MICROPHONE_POLL_S: f64 = 0.005;
+/// The microphone closes when the game that uses it hasn't run for this long
+/// (Play is paused or hangs).
+pub const MICROPHONE_LEASE_S: f64 = 1.0;
+/// Wait before opening a microphone that failed or was unplugged again.
+pub const MICROPHONE_RETRY_S: f64 = 1.0;
+/// How often the open microphone is compared with the system's default one.
+pub const MICROPHONE_DEFAULT_CHECK_S: f64 = 2.0;

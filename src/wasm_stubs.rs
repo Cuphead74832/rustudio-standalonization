@@ -68,35 +68,6 @@ pub mod frame_watchdog {
     }
 }
 
-pub mod update {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Action {
-        None,
-        Restart,
-    }
-
-    #[derive(Default)]
-    pub struct Updater;
-
-    impl Updater {
-        pub fn start() -> Self {
-            Self
-        }
-        pub fn check_now(&mut self) {}
-        pub fn show(&mut self, _ctx: &egui::Context) -> Action {
-            Action::None
-        }
-        pub fn available(&self) -> Option<&str> {
-            None
-        }
-        pub fn ui(&mut self, _ctx: &egui::Context) {}
-        pub fn banner(&mut self, _ui: &mut egui::Ui) {}
-    }
-
-    pub fn installed_exe() -> Option<std::path::PathBuf> {
-        None
-    }
-}
 
 pub mod hypr {
     use serde::{Deserialize, Serialize};

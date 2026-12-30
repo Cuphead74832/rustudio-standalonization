@@ -646,6 +646,27 @@ impl std::fmt::Debug for Session {
     }
 }
 
+/// Starts the error of a request that reached Roblox but got no usable
+/// answer: what it asked for may be done.
+pub(crate) const NO_ANSWER: &str = "No answer from Roblox";
+
+/// Tells a request that never left this computer from one whose answer is
+/// missing.
+fn send_error(e: ureq::Error) -> Error {
+    use std::io::ErrorKind::{AddrNotAvailable, ConnectionRefused, HostUnreachable, NetworkDown, NetworkUnreachable};
+    use ureq::{Error as E, Timeout};
+    let never_left = match &e {
+        E::HostNotFound | E::ConnectionFailed | E::ConnectProxyFailed(_) | E::InvalidProxyUrl | E::BadUri(_) => true,
+        E::Timeout(at) => matches!(at, Timeout::Resolve | Timeout::Connect),
+        E::Io(e) => {
+            matches!(e.kind(), AddrNotAvailable | ConnectionRefused | HostUnreachable | NetworkDown | NetworkUnreachable)
+                || e.to_string().contains("lookup address")
+        }
+        _ => false,
+    };
+    Error(format!("{} ({e})", if never_left { "Could not reach Roblox" } else { NO_ANSWER }))
+}
+
 /// A reply body read as text (bounded), with its status.
 fn text_of(mut r: ureq::http::Response<ureq::Body>) -> Result<(u16, String)> {
     let status = r.status().as_u16();
@@ -656,6 +677,54 @@ fn text_of(mut r: ureq::http::Response<ureq::Body>) -> Result<(u16, String)> {
         .reader()
         .read_to_string(&mut s)?;
     Ok((status, s))
+}
+
+fn auto_setup_url(location: &str) -> bool {
+    if asset_cdn_url(location) { return true; }
+    let Ok(uri) = location.parse::<ureq::http::Uri>() else { return false };
+    if uri.scheme_str() != Some("https") {
+        return false;
+    }
+    let Some(authority) = uri.authority() else { return false };
+    let authority = authority.as_str();
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority.strip_suffix(":443").unwrap_or(authority);
+    if host.eq_ignore_ascii_case("avatar-autosetup-475447645827.s3.amazonaws.com") {
+        return true;
+    }
+    const PREFIX: &str = "avatar-autosetup-475447645827.s3.";
+    const SUFFIX: &str = ".amazonaws.com";
+    let Some(rest) = host
+        .get(..PREFIX.len())
+        .filter(|p| p.eq_ignore_ascii_case(PREFIX))
+        .and_then(|_| host.get(PREFIX.len()..))
+    else {
+        return false;
+    };
+    let Some(region) = rest
+        .len()
+        .checked_sub(SUFFIX.len())
+        .and_then(|n| rest[n..].eq_ignore_ascii_case(SUFFIX).then_some(&rest[..n]))
+    else {
+        return false;
+    };
+    !region.is_empty()
+        && !region.starts_with('-')
+        && !region.ends_with('-')
+        && region.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let Ok(uri) = url.trim().parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    uri.scheme_str() == Some("http")
+        && uri.authority().is_some_and(|a| {
+            !a.as_str().contains('@')
+                && matches!(uri.host(), Some("127.0.0.1" | "[::1]" | "localhost"))
+        })
 }
 
 fn asset_cdn_url(location: &str) -> bool {
@@ -891,7 +960,7 @@ impl Session {
         self.apply_rotated_cookie(new);
     }
 
-    fn apply_rotated_cookie(&self, new: Cookie) {
+    pub(crate) fn apply_rotated_cookie(&self, new: Cookie) {
         // Hold this through persistence: a later downloader rotation must not
         // reach storage before this generation and then be overwritten by it.
         let mut held = self.cookie.lock().unwrap_or_else(|e| e.into_inner());
@@ -963,10 +1032,33 @@ impl Session {
     fn asset_version_with(
         id: u64,
         context: u64,
-        mut get: impl FnMut(&str, bool) -> Result<ureq::http::Response<ureq::Body>>,
+        get: impl FnMut(&str, bool) -> Result<ureq::http::Response<ureq::Body>>,
     ) -> Result<(u16, Vec<u8>)> {
         let url = format!("https://assetdelivery.roblox.com/v1/asset/?assetversionid={id}&serverplaceid={context}&scriptinsert=1&clientinsert=0");
-        let mut response = get(&url, true)?;
+        Self::download_with(&url, asset_cdn_url, get)
+    }
+
+    /// Whether the cookie may go to `url`: a Roblox host over HTTPS, or the
+    /// local mock server for a session that has no real one.
+    pub(crate) fn may_reach(&self, url: &str) -> bool {
+        is_roblox_https_url(url) || (!self.persist && is_loopback_http_url(url))
+    }
+
+    /// Auto Setup can return a GLB directly or a signed storage URL.
+    /// Only the original API request receives the account's credentials.
+    pub fn fetch_auto_setup_result(&self, url: &str) -> Result<(u16, Vec<u8>)> {
+        if !self.may_reach(url) {
+            return Err(Error::new("invalid auto setup result url"));
+        }
+        Self::download_with(url, auto_setup_url, |url, auth| self.get_bytes_response(url, auth))
+    }
+
+    fn download_with(
+        url: &str,
+        allowed: fn(&str) -> bool,
+        mut get: impl FnMut(&str, bool) -> Result<ureq::http::Response<ureq::Body>>,
+    ) -> Result<(u16, Vec<u8>)> {
+        let mut response = get(url, true)?;
         let mut redirects = 0;
         while matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             if redirects == 5 {
@@ -974,7 +1066,7 @@ impl Session {
             }
             let location = response.headers().get("location")
                 .and_then(|v| v.to_str().ok())
-                .filter(|url| asset_cdn_url(url))
+                .filter(|url| allowed(url))
                 .ok_or_else(|| Error::new("invalid asset redirect"))?;
             response = get(location, false)?;
             redirects += 1;
@@ -1224,6 +1316,20 @@ impl Session {
         body: &[u8],
         timeout: Option<Duration>,
     ) -> Result<(u16, String)> {
+        let (status, _, text) = self.send_csrf_with_retry_after(method, url, content_type, body, timeout)?;
+        Ok((status, text))
+    }
+
+    /// The same, with the seconds of the reply's `Retry-After` between the
+    /// status and the text.
+    pub(crate) fn send_csrf_with_retry_after(
+        &self,
+        method: &str,
+        url: &str,
+        content_type: &str,
+        body: &[u8],
+        timeout: Option<Duration>,
+    ) -> Result<(u16, Option<u64>, String)> {
         let started = Instant::now();
         for _ in 0..=CSRF_MAX_RETRIES {
             let token = self.csrf.lock().ok().and_then(|g| g.clone());
@@ -1243,10 +1349,11 @@ impl Session {
                 }
                 req = self.agent.configure_request(req).timeout_global(Some(remaining)).build();
             }
-            let r = self.agent.run(req)?;
+            let r = self.agent.run(req).map_err(send_error)?;
             self.apply_rotation(&r);
             let fresh = r.headers().get("x-csrf-token").and_then(|v| v.to_str().ok()).map(str::to_string);
-            let (status, text) = text_of(r)?;
+            let retry_after = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.trim().parse().ok());
+            let (status, text) = text_of(r).map_err(|e| Error(format!("{NO_ANSWER} ({e})")))?;
             match fresh {
                 Some(t) if status == 403 && !t.is_empty() && token.as_deref() != Some(t.as_str()) => {
                     if let Ok(mut g) = self.csrf.lock() {
@@ -1254,7 +1361,7 @@ impl Session {
                     }
                     continue;
                 }
-                _ => return Ok((status, text)),
+                _ => return Ok((status, retry_after, text)),
             }
         }
         Err(Error::new("Roblox kept refusing the CSRF token"))
@@ -1307,8 +1414,14 @@ impl Session {
     /// a session that has not talked to a rotating endpoint since the value
     /// went stale.
     pub fn refresh_cookie(&self) -> Result<bool> {
+        self.refresh_cookie_at(AUTHENTICATED_URL)
+    }
+
+    /// [`Session::refresh_cookie`] through the hosts of [`crate::Endpoints`]
+    /// (a mock server in tests).
+    pub(crate) fn refresh_cookie_at(&self, identity_url: &str) -> Result<bool> {
         let before = self.held();
-        let (status, _) = self.get(AUTHENTICATED_URL)?;
+        let (status, _) = self.get(identity_url)?;
         Ok(status == 200 && self.held().0 != before.0)
     }
 
@@ -2059,6 +2172,34 @@ mod rotation {
             }).unwrap();
             assert_eq!(reply, (status, b"direct".to_vec()));
         }
+    }
+
+    #[test]
+    fn auto_setup_signed_result_drops_credentials() {
+        let signed = "https://avatar-autosetup-475447645827.s3.amazonaws.com/avatar?signature=test";
+        let regional = "https://avatar-autosetup-475447645827.s3.us-east-1.amazonaws.com/avatar?signature=test";
+        assert!(!asset_cdn_url(signed));
+        assert!(auto_setup_url(signed));
+        assert!(auto_setup_url(regional));
+        assert!(auto_setup_url("https://avatar-autosetup-475447645827.s3.us-west-2.amazonaws.com:443/avatar"));
+        assert!(!auto_setup_url("https://avatar-autosetup-475447645827.s3..amazonaws.com/file"));
+        assert!(!auto_setup_url("https://avatar-autosetup-475447645827.s3.us.east.amazonaws.com/file"));
+        assert!(!auto_setup_url("https://other.s3.amazonaws.com/file"));
+        assert!(!auto_setup_url(&signed.replace("https:", "http:")));
+        assert!(!auto_setup_url(&signed.replace(".com/", ".com@other.com/")));
+        let mut requests = vec![];
+        let (_, bytes) = Session::download_with("api", auto_setup_url, |url, auth| {
+            requests.push((url.to_owned(), auth));
+            Ok(ureq::http::Response::builder()
+                .status(if url == "api" { 302 } else { 200 })
+                .header("Location", regional)
+                .body(ureq::Body::builder().data(b"glTF".to_vec())).unwrap())
+        }).unwrap();
+        assert_eq!(bytes, b"glTF");
+        assert_eq!(requests, [("api".into(), true), (regional.into(), false)]);
+        let s = Session::unchecked(Cookie::new("test-secret-cookie").unwrap(), mock(""));
+        assert!(s.fetch_auto_setup_result("https://evil.example.com/steal").is_err());
+        assert!(s.fetch_auto_setup_result("http://apis.roblox.com/insecure").is_err());
     }
 
     #[test]

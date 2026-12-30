@@ -194,6 +194,7 @@ pub fn wire_name_for<'a>(class: &str, name: &'a str) -> &'a str {
         ("Model", "Scale") => return "ScaleFactor",
         ("TrussPart", "Style") => return "style",
         ("Humanoid", "Health") => return "Health_XML",
+        ("DoubleConstrainedValue" | "IntConstrainedValue", "Value" | "ConstrainedValue") => return "value",
         ("Sound", "PlaybackSpeed") => return "Pitch",
         ("MaterialService", "Use2022Materials") => return "Use2022MaterialsXml",
         ("WeldConstraint", "Part0") => return "Part0Internal",
@@ -2491,6 +2492,25 @@ mod tests {
             assert!(err.contains("not creatable"), "{bad}: {err}");
             assert!(create(&schema, 7, bad, 1, &[]).is_err(), "{bad}");
         }
+    }
+
+    /// A class newer than the reflection database is written when the server
+    /// lists it, and refused when it does not.
+    #[test]
+    fn create_writes_a_class_newer_than_the_database_the_server_lists() {
+        let schema = |class: &str| Schema {
+            classes: vec![SchemaClass {
+                name: class.into(),
+                props: vec![SchemaProp { name: "Name".into(), ty: 0x31 }],
+                events: vec![],
+            }],
+            ..Default::default()
+        };
+        assert!(!rustudio_core::doc::db().classes.contains_key("NavigationModifier"));
+        let props = [("Name".to_string(), PropValue::String("Blocker".into()))];
+        assert!(create(&schema("NavigationModifier"), 7, "NavigationModifier", 1, &props).is_ok());
+        let err = create(&schema("Folder"), 7, "NavigationModifier", 1, &props).unwrap_err();
+        assert!(err.contains("not replicated by this server"), "{err}");
     }
 
     #[test]

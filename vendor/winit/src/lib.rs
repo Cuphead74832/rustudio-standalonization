@@ -214,4 +214,13 @@ mod platform_impl;
 mod utils;
 pub mod window;
 
+/// Studio-only opt-in: clamp undecorated maximized windows to the
+/// monitor work area so they never cover the Windows taskbar. The
+/// standalone player does not call this.
+#[cfg(windows)]
+pub fn set_taskbar_frame_clamping(enabled: bool) {
+    crate::platform_impl::windows_frame::TASKBAR_FRAME_CLAMPING
+        .store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub mod platform;

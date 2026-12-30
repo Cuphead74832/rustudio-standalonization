@@ -26,6 +26,7 @@ WASM_DIRS = [
     "src",
     "crates/rustudio-web/src",
     "crates/rustudio-core/src",
+    "crates/rustudio-fonts/src",
     "crates/rustudio-render/src",
     "crates/rustudio-engine/src",
     "crates/rustudio-physics/src",
@@ -71,7 +72,6 @@ ALLOWED_FILES = {
     "crates/rustudio-core/src/android_adpf.rs",
     "crates/rustudio-core/src/android_telemetry.rs",
     "crates/rustudio-core/src/core_scripts.rs",
-    "crates/rustudio-engine/src/audio.rs",
     "crates/rustudio-engine/src/domains/services_stream.rs",
     "crates/rustudio-player/src/offscreen.rs",
 }

@@ -42,7 +42,7 @@ cp tools/windows/install.ps1 tools/windows/install.cmd \
 # ones are catalogued as not built with the reason, so the export UI
 # can say exactly what is missing and how to build it.
 EXTRA_TEMPLATES="${EXTRA_TEMPLATES:-dist/templates}"
-for name in mac-client android-client.apk; do
+for name in mac-client android-client.apk.scrapped; do
   if [ -f "$EXTRA_TEMPLATES/$name" ]; then
     cp "$EXTRA_TEMPLATES/$name" "$OUT/templates/$name"
     chmod +x "$OUT/templates/$name" 2>/dev/null || true

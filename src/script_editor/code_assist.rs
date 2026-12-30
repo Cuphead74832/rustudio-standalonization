@@ -59,7 +59,8 @@ impl Cfg {
     pub fn from_settings() -> Self {
         use crate::studio_settings::flag;
         Self {
-            enabled: flag("Studio", "EnableCodeAssist", true),
+            enabled: !rustudio_core::rustudio_settings::hide_ai_features()
+                && flag("Studio", "EnableCodeAssist", true),
             auto_trigger: flag("Studio", "Automatically trigger AI Code Completion", true),
         }
     }
@@ -1023,6 +1024,31 @@ impl CodeAssistManager {
         self.request_owners
             .insert(req.request_id.clone(), script_ref);
         w.tx.send(WorkerCmd::Request { script_ref, req }).is_ok()
+    }
+
+    /// Like [`Self::poll_events`], for a manager that serves a single text
+    /// field with no script behind it (the Command Bar).
+    pub fn poll_single(&mut self, text: &str, state: &mut BufferState) -> Vec<String> {
+        let mut logs = Vec::new();
+        let Some(w) = &self.worker else {
+            return logs;
+        };
+        while let Ok(ev) = w.rx.try_recv() {
+            match ev {
+                WorkerEvt::StreamConnected(ok) => self.stream_connected = ok,
+                WorkerEvt::StreamPacket { packet } => {
+                    if self.request_owners.contains_key(&packet.request_id) {
+                        apply_stream_packet(state, text, packet);
+                    }
+                }
+                WorkerEvt::HttpDone { request_id, outcome, .. } => {
+                    if let Some(msg) = apply_http_outcome(state, text, &request_id, outcome) {
+                        logs.push(msg);
+                    }
+                }
+            }
+        }
+        logs
     }
 
     /// Drains worker events and updates matching script buffers. Returns any user-facing output error messages.

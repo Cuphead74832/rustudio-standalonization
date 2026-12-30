@@ -8,7 +8,7 @@
 #   rustudio.app bundle directory (mac).
 # Templates are read from dist/templates/ (override: EXTRA_TEMPLATES):
 #   windows-client.exe windows-server.exe linux-client linux-server
-#   mac-client android-client.apk
+#   mac-client android-client.apk.scrapped
 # Absent templates are catalogued built:false in templates.json.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -26,7 +26,7 @@ else
   chmod +x "$OUT/$(basename "$STUDIO")" 2>/dev/null || true
 fi
 for name in windows-client.exe windows-server.exe linux-client \
-            linux-server mac-client android-client.apk; do
+            linux-server mac-client android-client.apk.scrapped; do
   if [ -f "$EXTRA_TEMPLATES/$name" ]; then
     cp "$EXTRA_TEMPLATES/$name" "$OUT/templates/$name"
     chmod +x "$OUT/templates/$name" 2>/dev/null || true

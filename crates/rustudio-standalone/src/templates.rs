@@ -84,7 +84,7 @@ impl TemplateCatalog {
             templates,
             note: "Client and Server templates are the same player binary where both \
                    exist; the exported payload profile decides menu vs headless \
-                   server. Mac/Android are Client-only."
+                   server. Mac is Client-only; Android standalone is scrapped."
                 .to_string(),
         }
     }
@@ -164,6 +164,9 @@ pub fn missing_template_error(
     kind: TemplateKind,
     reason: Option<&str>,
 ) -> String {
+    if platform == TargetPlatform::Android {
+        return "Android standalone support is scrapped (lack of resources and heavy requirements) and commented out".into();
+    }
     let kind = match kind {
         TemplateKind::Client => "Client",
         TemplateKind::Server => "Server",
@@ -193,8 +196,8 @@ mod tests {
             &["windows-client.exe", "linux-client"],
             "not built for this package",
         );
-        // 2 (Windows) + 2 (Linux) + 1 each Mac/Android.
-        assert_eq!(catalog.templates.len(), 6);
+        // 2 (Windows) + 2 (Linux) + 1 Mac. Android standalone scrapped.
+        assert_eq!(catalog.templates.len(), 5);
         let mac = catalog
             .entry(TargetPlatform::Mac, TemplateKind::Client)
             .unwrap();
@@ -235,12 +238,7 @@ mod tests {
         );
         let err = bundled_template_path(&dir, TargetPlatform::Android, TemplateKind::Client)
             .unwrap_err();
-        assert!(
-            err.contains("Android Client template is not included"),
-            "{err}"
-        );
-        assert!(err.contains("bash tools/standalone/build-android.sh"), "{err}");
-        assert!(err.contains("template not built"), "{err}");
+        assert!(err.contains("Android standalone support is scrapped"), "{err}");
         // Server on Mac is a platform-rule error, not a missing file.
         let err =
             bundled_template_path(&dir, TargetPlatform::Mac, TemplateKind::Server).unwrap_err();

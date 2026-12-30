@@ -16,8 +16,9 @@ name: Studio Build (with templates)
 # scarce and a queued/timed-out Mac job must never abort the other
 # template/studio jobs. The Mac template is built locally with
 # bash tools/standalone/build-mac.sh and dropped into templates/;
-# packages catalogue mac-client as not built until then. (The mac
-# studio platform choice below still needs a macOS runner.)
+# packages catalogue mac-client as not built until then. There is
+# no studio-mac or template-android job: "all" builds the Windows
+# and Linux studios with Windows and Linux templates only.
 
 on:
   workflow_dispatch:
@@ -30,7 +31,6 @@ on:
         options:
           - windows
           - linux
-          - mac
           - all
 
 permissions:
@@ -92,53 +92,10 @@ jobs:
             dist/templates/linux-server
           retention-days: 14
 
-  template-android:
-    timeout-minutes: 90
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
-      - uses: Swatinem/rust-cache@v2
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - name: Install Android NDK 27 & SDK 35
-        run: |
-          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-          "$SDK/cmdline-tools/latest/bin/sdkmanager" \
-            "platforms;android-35" \
-            "build-tools;35.0.0" \
-            "ndk;27.2.12479018"
-      - name: Build all-ABI Android client template APK (unsigned)
-        run: bash tools/standalone/build-android.sh dist/templates
-      - name: Verify template APK contents
-        run: |
-          APK=dist/templates/android-client.apk
-          test -f "$APK"
-          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
-            unzip -l "$APK" | grep -q "lib/$abi/librustudio_android.so"
-          done
-          unzip -l "$APK" | grep -q 'classes.dex'
-          # Template purity: payload/contents/gameasseting are
-          # copied in at export time only, never baked in here.
-          if unzip -l "$APK" | grep -qE 'assets/standalone-payload\.bin|assets/contents/'; then
-            echo "template APK must not contain payload/contents entries" >&2
-            exit 1
-          fi
-      - uses: actions/upload-artifact@v4
-        with:
-          name: standalone-template-android
-          path: dist/templates/android-client.apk
-          retention-days: 14
 
   studio-windows:
     if: inputs.platform == 'windows' || inputs.platform == 'all'
-    needs: [template-windows, template-linux, template-android]
+    needs: [template-windows, template-linux]
     timeout-minutes: 90
     runs-on: windows-latest
     steps:
@@ -152,10 +109,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: standalone-template-linux
-          path: dist/templates
-      - uses: actions/download-artifact@v4
-        with:
-          name: standalone-template-android
           path: dist/templates
       - name: Build Windows studio (native MSVC)
         shell: bash
@@ -176,7 +129,7 @@ jobs:
 
   studio-linux:
     if: inputs.platform == 'linux' || inputs.platform == 'all'
-    needs: [template-windows, template-linux, template-android]
+    needs: [template-windows, template-linux]
     timeout-minutes: 90
     runs-on: ubuntu-latest
     steps:
@@ -192,10 +145,6 @@ jobs:
         with:
           name: standalone-template-linux
           path: dist/templates
-      - uses: actions/download-artifact@v4
-        with:
-          name: standalone-template-android
-          path: dist/templates
       - name: Build Linux studio
         run: cargo build --release --locked -p rustudio
       - name: Package studio with templates
@@ -209,38 +158,3 @@ jobs:
           path: dist/rustudio-studio-linux
           retention-days: 14
 
-  studio-mac:
-    if: inputs.platform == 'mac' || inputs.platform == 'all'
-    needs: [template-windows, template-linux, template-android]
-    timeout-minutes: 120
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-apple-darwin,aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/download-artifact@v4
-        with:
-          name: standalone-template-windows
-          path: dist/templates
-      - uses: actions/download-artifact@v4
-        with:
-          name: standalone-template-linux
-          path: dist/templates
-      - uses: actions/download-artifact@v4
-        with:
-          name: standalone-template-android
-          path: dist/templates
-      - name: Build universal Mac studio app
-        run: bash tools/macos/bundle.sh --universal
-      - name: Package studio with templates
-        run: |
-          bash tools/standalone/package-studio.sh mac \
-            dist/rustudio-studio-mac target/macos/rustudio.app
-          cat dist/rustudio-studio-mac/templates/templates.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: rustudio-studio-mac
-          path: dist/rustudio-studio-mac
-          retention-days: 14

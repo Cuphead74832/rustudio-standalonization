@@ -32,6 +32,18 @@ pub struct Pointer {
     pub side: Side,
 }
 
+impl Pointer {
+    /// The same pointer over a GUI: whoever resolves its ray later (the
+    /// gameplay worker) leaves it without a ClickDetector.
+    pub(crate) fn covered(self) -> Self {
+        Self { click: Some((Ref::none(), self.origin)), ..self }
+    }
+
+    fn is_covered(&self) -> bool {
+        self.click.is_some_and(|(r, _)| r.is_none())
+    }
+}
+
 /// Input the viewport collected for the next play tick.
 #[derive(Default)]
 pub struct PlayInput {
@@ -113,6 +125,14 @@ fn tool_handle(d: &Document, tool: Ref) -> Option<Ref> {
     d.dom.get_by_ref(tool)?.children().iter().copied().find(|c| {
         d.dom.get_by_ref(*c).is_some_and(|i| i.name == "Handle" && doc::is_a(&i.class, "BasePart"))
     })
+}
+
+/// The text over a tool's hotbar slot while the mouse is on it.
+fn tool_tip(d: &Document, tool: Ref) -> String {
+    match d.prop(tool, "ToolTip") {
+        Some(Variant::String(s)) => s,
+        _ => String::new(),
+    }
 }
 
 /// Roblox `Tool.RequiresHandle` defaults to `true`: if `true`, the Tool must
@@ -279,6 +299,8 @@ pub struct GameState {
     hover_detector: Option<(Ref, bool)>,
     /// Whether the cursor is over something clickable (hand cursor).
     pub clickable: bool,
+    /// The cursor image of the detector under the mouse or being dragged.
+    pub(super) detector_icon: Option<String>,
     equipped: Option<Equipped>,
     active_server_tool: Option<Ref>,
     active_client_tool: Option<Ref>,
@@ -1300,6 +1322,42 @@ fn click_see_through(d: &Document, part: Ref) -> bool {
     f32_prop(d, part, "Transparency", 0.0) > mech::CLICK_SEE_THROUGH && click_detector_in(d, part).is_none()
 }
 
+/// Studio's own DragDetector cursors (content/textures/Cursors/DragDetector),
+/// for the "default icon" of a blank CursorIcon / ActivatedCursorIcon.
+const DRAG_HOVER_CURSOR: &str = "rbxasset://textures/Cursors/DragDetector/HoverCursor.png";
+const DRAG_ACTIVE_CURSOR: &str = "rbxasset://textures/Cursors/DragDetector/ActivatedCursor.png";
+
+fn cursor_property(d: &Document, detector: Ref, name: &str) -> Option<String> {
+    rustudio_render::scene::content_string(d.prop(detector, name)).filter(|id| !id.trim().is_empty())
+}
+
+/// The cursor image over `part`, met at `hit`, for a character at `root`:
+/// the CursorIcon of the deepest ClickDetector or DragDetector above it (the
+/// first of siblings), when that one is on and in reach. None leaves the
+/// cursor as it is; a blank ClickDetector's default is the system's hand.
+fn hover_icon(d: &Document, part: Ref, hit: Vec3, root: Option<Vec3>) -> Option<String> {
+    let ws = d.workspace()?;
+    let mut at = part;
+    while at.is_some() && at != ws {
+        let inst = d.dom.get_by_ref(at)?;
+        for &c in inst.children() {
+            let Some(class) = d.class_of(c) else { continue };
+            if class == "ClickDetector" {
+                return cursor_property(d, c, "CursorIcon").filter(|_| reach_in(d, c, hit, root));
+            }
+            if class == "DragDetector" {
+                // A drag measures its reach to the part's middle (play_drag.rs).
+                let middle = rustudio_render::scene::xform_of(d, part).map_or(hit, |x| x.pos);
+                let on = !matches!(d.prop(c, "Enabled"), Some(Variant::Bool(false)));
+                return (on && reach_in(d, c, middle, root))
+                    .then(|| cursor_property(d, c, "CursorIcon").unwrap_or_else(|| DRAG_HOVER_CURSOR.into()));
+            }
+        }
+        at = inst.parent();
+    }
+    None
+}
+
 fn click_detector_in(d: &Document, part: Ref) -> Option<Ref> {
     {
         let ws = d.workspace()?;
@@ -1345,6 +1403,23 @@ impl Game {
             return rustudio_render::scene::xform_of(cd, root).map(|xf| xf.pos);
         }
         None
+    }
+
+    /// The cursor image a detector asks for: ActivatedCursorIcon while one is
+    /// dragged, else the CursorIcon of the one under the mouse. The client's
+    /// DataModel is read, where its scripts set them.
+    fn detector_cursor(&self) -> Option<String> {
+        let s = self.play.as_ref()?;
+        let client = s.other_doc.as_ref();
+        if let Some(det) = super::drag_input::active_detector() {
+            let copy = client.and_then(|cd| Some((cd, *s.map.s2c.get(&det)?)));
+            let (d, det) = copy.unwrap_or((&self.doc, det));
+            return Some(cursor_property(d, det, "ActivatedCursorIcon").unwrap_or_else(|| DRAG_ACTIVE_CURSOR.into()));
+        }
+        let p = s.game.last_pointer?;
+        let (part, at) = p.click?;
+        let d = if p.side == Side::Client { client.unwrap_or(&self.doc) } else { &self.doc };
+        hover_icon(d, part, at, self.character_pos())
     }
 
     fn in_reach(&self, detector: Ref, hit: Vec3) -> bool {
@@ -1540,6 +1615,10 @@ impl Game {
 
         // DragDetectors
         self.guest_drag_detectors(&input.buttons, out_actions);
+        let icon = self.detector_cursor();
+        if let Some(s) = self.play.as_mut() {
+            s.game.detector_icon = icon;
+        }
 
         // Hotbar reorder
         for (from, to) in input.slot_moves {
@@ -1671,7 +1750,7 @@ impl Game {
         }
 
         // Escape menu Reset Character
-        if self.play.as_mut().is_some_and(|s| std::mem::take(&mut s.game.reset_request)) {
+        if self.take_menu_reset() {
             out_actions.push(GuestAction::ResetCharacter);
         }
     }
@@ -1681,8 +1760,11 @@ impl Game {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn apply_peer_actions(&mut self, actions: Vec<super::network::wire::GuestAction>) {
         use super::network::wire::GuestAction;
+        let mut voice = Vec::new();
         for action in actions {
             match action {
+                GuestAction::Voice(packet) => voice.push(packet),
+                GuestAction::VoiceActive(is_on) => self.set_speaking(is_on),
                 GuestAction::ClickDetector { det, event } => {
                     if !matches!(
                         event.as_str(),
@@ -1834,6 +1916,7 @@ impl Game {
                 }
             }
         }
+        self.relay_voice(voice, rustudio_core::time::Instant::now());
     }
 
     /// The input the viewport queued, before the server's scripts run.
@@ -1920,6 +2003,10 @@ impl Game {
 
         // DragDetector drags (play_drag.rs).
         self.drag_detectors(&input.buttons);
+        let icon = self.detector_cursor();
+        if let Some(s) = self.play.as_mut() {
+            s.game.detector_icon = icon;
+        }
 
         for (from, to) in input.slot_moves {
             if let Some(s) = self.play.as_mut() {
@@ -2567,6 +2654,9 @@ impl Game {
         self.unequip_client_tool(true);
         let Some(s) = self.play.as_mut() else { return };
         let Some(cd) = s.other_doc.as_ref() else { return };
+        if !cd.exists(tool) {
+            return;
+        }
         let parts: Vec<Ref> = cd.dom.descendants_of(tool).filter(|i| doc::is_a(&i.class, "BasePart")).map(|i| i.referent()).collect();
         let handle = tool_handle(cd, tool);
         let base = handle.and_then(|h| rustudio_render::scene::xform_of(cd, h));
@@ -2639,6 +2729,9 @@ impl Game {
     fn follow_client_tool_welds(&mut self) {
         let Some(s) = self.play.as_mut() else { return };
         let (Some(e), Some(cd)) = (s.game.client_tool.as_mut(), s.other_doc.as_ref()) else { return };
+        if !cd.exists(e.tool) {
+            return;
+        }
         let Some(handle) = tool_handle(cd, e.tool) else { return };
         let Some(hx) = rustudio_render::scene::xform_of(cd, handle) else { return };
         let mut edges: Vec<(Ref, Ref)> = Vec::new();
@@ -3543,12 +3636,24 @@ impl Game {
         if !rustudio_core::assets::place_content_ok(id) {
             return Fetch::Unavailable(format!("{id}: local files aren't place content while scripts run"));
         }
+        if let Some(b) = rustudio_core::assets::generated(id) {
+            return Fetch::Ready(b);
+        }
+        if let Some(fetch) = rustudio_core::assets::device_local_fetch_with_priority(
+            id,
+            rustudio_core::assets::LOCAL_PRIO_URGENT,
+        ) {
+            return fetch;
+        }
         let dir = self
             .doc
             .path
             .as_ref()
             .and_then(|p| p.parent())
             .map(|p| p.to_path_buf());
+        if let Some(b) = rustudio_core::assets::generated(id) {
+            return Fetch::Ready(b);
+        }
         if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
             return Fetch::Ready(b);
         }
@@ -3624,6 +3729,9 @@ impl Game {
             if let Some(aud) = s.game.audio.as_mut() {
                 aud.set_local_muted(!a);
             }
+            if let Some(w) = s.client.as_mut().and_then(|c| c.world.as_mut()) {
+                w.input.audio_muted = !a;
+            }
             return;
         }
         let multi = s.multi_client || s.client_count > 1;
@@ -3648,8 +3756,12 @@ impl Game {
             .as_ref()
             .and_then(|c| c.world.as_ref())
             .is_some_and(|w| w.play_peer.is_some());
+        let active_aud = is_audible(active_idx, active_is_peer);
         if let Some(a) = s.game.audio.as_mut() {
-            a.set_local_muted(!is_audible(active_idx, active_is_peer));
+            a.set_local_muted(!active_aud);
+        }
+        if let Some(w) = s.client.as_mut().and_then(|c| c.world.as_mut()) {
+            w.input.audio_muted = !active_aud;
         }
         for (idx, slot) in s.client_slots.iter_mut().enumerate() {
             if let Some(slot) = slot.as_mut() {
@@ -3658,8 +3770,12 @@ impl Game {
                     .as_ref()
                     .and_then(|c| c.world.as_ref())
                     .is_some_and(|w| w.play_peer.is_some());
+                let slot_aud = is_audible(idx, slot_is_peer);
                 if let Some(a) = slot.game.audio.as_mut() {
-                    a.set_local_muted(!is_audible(idx, slot_is_peer));
+                    a.set_local_muted(!slot_aud);
+                }
+                if let Some(w) = slot.side.as_mut().and_then(|c| c.world.as_mut()) {
+                    w.input.audio_muted = !slot_aud;
                 }
             }
         }
@@ -3789,6 +3905,7 @@ impl Game {
                         a.stop(key);
                     }
                     s.game.tracks.remove(&key);
+                    s.game.occlusion_ema.remove(&key);
                 }
             }
         }
@@ -4320,9 +4437,15 @@ impl Game {
 
     pub(super) fn game_tick_end_client(&mut self, now: f64, update_server: bool) {
         let audible = self.active_client_audible();
-        if let Some(a) = self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
-            a.set_local_muted(!audible);
+        if let Some(s) = self.play.as_mut() {
+            if let Some(a) = s.game.audio.as_mut() {
+                a.set_local_muted(!audible);
+            }
+            if let Some(w) = s.client.as_mut().and_then(|c| c.world.as_mut()) {
+                w.input.audio_muted = !audible;
+            }
         }
+        self.relay_own_voice();
 
         if self
             .play
@@ -4354,6 +4477,7 @@ impl Game {
                 if let Some(s) = self.play.as_mut() {
                     for k in gone {
                         s.game.tracks.remove(&k);
+                        s.game.occlusion_ema.remove(&k);
                         if let Some(a) = s.game.audio.as_mut() {
                             a.stop(k);
                         }
@@ -4393,6 +4517,9 @@ impl Game {
                 self.fire_sound_event(server.filter(|_| update_server), client, "DidLoop", &id, Some(count));
             }
             for k in done {
+                if let Some(s) = self.play.as_mut() {
+                    s.game.occlusion_ema.remove(&k);
+                }
                 let Some((server, client, detached, id)) = self
                     .play
                     .as_mut()
@@ -4479,11 +4606,29 @@ impl Game {
                     );
                     let (groups, s_cfg) =
                         rustudio_engine::audio_scene::settings(d, r, ear, right, None);
-                    let occ_raw = if let Some((emit_pos, emit_part)) = emitter {
-                        self.play
-                            .as_ref()
-                            .map(|ps| ps.physics.acoustic_occlusion(d, ear, emit_pos, emit_part))
-                            .unwrap_or(0.0)
+                    // Legacy Sound occlusion only runs when AcousticSimulationEnabled is opted in
+                    // (Roblox defaults SoundService.AcousticSimulationEnabled to false).
+                    let acoustic_on = d
+                        .find_child(d.dom.root_ref(), "SoundService")
+                        .is_some_and(|ss| {
+                            matches!(
+                                d.prop(ss, "AcousticSimulationEnabled"),
+                                Some(Variant::Bool(true))
+                            )
+                        })
+                        && !matches!(
+                            d.prop(r, "AcousticSimulationEnabled"),
+                            Some(Variant::Bool(false))
+                        );
+                    let occ_raw = if acoustic_on {
+                        if let Some((emit_pos, emit_part)) = emitter {
+                            self.play
+                                .as_ref()
+                                .map(|ps| ps.physics.acoustic_occlusion(d, ear, emit_pos, emit_part))
+                                .unwrap_or(0.0)
+                        } else {
+                            0.0
+                        }
                     } else {
                         0.0
                     };
@@ -5120,6 +5265,9 @@ impl Game {
                     if interact.clicked() && self.hotbar_mouse_drag.is_none() {
                         slots.push(n);
                     }
+                    if interact.hovered() && self.hotbar_mouse_drag.is_none() {
+                        self.gui.draw_hotbar_tip(&ctx, &painter, &mut self.assets, r, &info[n].tip);
+                    }
                 }
             }
             if !native_touch_hotbar {
@@ -5406,10 +5554,7 @@ impl Game {
             }
             if !menu {
                 s.game.input.pointer = if over_gui && !touch_pointer_override {
-                    pointer.map(|mut p| {
-                        p.click = None;
-                        p
-                    })
+                    pointer.map(Pointer::covered)
                 } else {
                     pointer
                 };
@@ -5421,7 +5566,8 @@ impl Game {
             s.game.input.slots.extend(slots);
             s.game.input.slot_moves.extend(slot_moves);
             s.game.input.drop_tool |= drop_tool;
-            if s.game.clickable && !menu && !over_gui && !studio {
+            let image_drawn = ctx.output(|o| o.cursor_icon == egui::CursorIcon::None);
+            if s.game.clickable && !menu && !over_gui && !studio && !image_drawn {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }
@@ -5470,7 +5616,7 @@ impl Game {
         rustudio_engine::gui::Gui::hotbar_rects(hotbar_rect, count)
     }
 
-    pub(crate) fn play_hotbar(&self) -> Vec<(String, String, bool)> {
+    pub(crate) fn play_hotbar(&self) -> Vec<rustudio_engine::gui::HotbarSlot> {
         let Some(s) = self.play.as_ref() else { return Vec::new() };
         if let Some(view) = self.active_client_view() {
             return view.hotbar.clone();
@@ -5494,7 +5640,7 @@ impl Game {
                     let texture = rustudio_render::scene::content_string(cd.prop(tool, "TextureId"))
                         .unwrap_or_default();
                     let is_eq = cmodel.is_some() && Some(inst.parent()) == cmodel;
-                    Some((name, texture, is_eq))
+                    Some(rustudio_engine::gui::HotbarSlot { name, texture, tip: tool_tip(cd, tool), equipped: is_eq })
                 })
                 .collect();
         }
@@ -5505,7 +5651,8 @@ impl Game {
             let name = d.and_then(|d| d.dom.get_by_ref(tool)).map(|i| i.name.clone()).unwrap_or_default();
             let texture = rustudio_render::scene::content_string(d.and_then(|d| d.prop(tool, "TextureId")))
                 .unwrap_or_default();
-            (name, texture, Some(tool) == equipped)
+            let tip = d.map(|d| tool_tip(d, tool)).unwrap_or_default();
+            rustudio_engine::gui::HotbarSlot { name, texture, tip, equipped: Some(tool) == equipped }
         }).collect()
     }
 
@@ -5533,7 +5680,11 @@ impl Game {
             Some((r, t)) if hit.is_none_or(|(_, at)| (at - ray.origin).length() > t) => Some((r, ray.at(t))),
             _ => hit,
         };
-        pointer.click = near(self.click_pick(pointer.side, &ray, pointer.hit));
+        pointer.click = if pointer.is_covered() {
+            None
+        } else {
+            near(self.click_pick(pointer.side, &ray, pointer.hit))
+        };
         pointer.hit = near(pointer.hit);
         pointer
     }
@@ -6220,6 +6371,88 @@ mod click_tests {
         assert!(!click_see_through(&d, clickable), "a Transparency 1 part with a ClickDetector is clicked");
     }
 
+    /// The deepest detector's icon, within its reach, and a DragDetector's
+    /// own default when it names none.
+    #[test]
+    fn a_detector_shows_its_cursor_icon_in_reach() {
+        use rbx_dom_weak::types::{Content, ContentId};
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let p = part(&mut d, model, 0.0);
+        let outer = detector(&mut d, model, 32.0);
+        let (near, far) = (Some(Vec3::ZERO), Some(Vec3::X * 40.0));
+        let icon = |d: &Document, root| hover_icon(d, p, Vec3::ZERO, root);
+        assert_eq!(icon(&d, near), None, "a blank icon leaves the cursor as it is");
+        d.set_prop_live(outer, ustr("CursorIcon"), Variant::ContentId(ContentId::from("rbxassetid://1".to_string())));
+        assert_eq!(icon(&d, near).as_deref(), Some("rbxassetid://1"));
+        assert_eq!(icon(&d, far), None, "out of MaxActivationDistance");
+        let drag = d.dom.insert(p, InstanceBuilder::new("DragDetector").with_property("MaxActivationDistance", 32.0f32));
+        assert_eq!(icon(&d, near).as_deref(), Some(DRAG_HOVER_CURSOR), "the deepest detector decides");
+        d.set_prop_live(drag, ustr("CursorIconContent"), Variant::Content(Content::from_uri("rbxassetid://2")));
+        assert_eq!(icon(&d, near).as_deref(), Some("rbxassetid://2"), "CursorIconContent is the same icon");
+        assert_eq!(icon(&d, far), None);
+        d.set_prop_live(drag, ustr("Enabled"), Variant::Bool(false));
+        assert_eq!(icon(&d, near), None, "a DragDetector that is off shows nothing");
+    }
+
+    /// The order of the cursor's sources: a detector in reach, then
+    /// UserInputService.MouseIcon, then Mouse.Icon; no detector through a GUI.
+    #[test]
+    fn a_detector_icon_wins_over_the_mouse_icons() {
+        let mut game = Game::new(None);
+        game.show_core_gui = false;
+        let ws = game.doc.workspace().unwrap();
+        let part = game.doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Target").with_property("Anchored", true));
+        game.doc.dom.insert(
+            part,
+            InstanceBuilder::new("ClickDetector")
+                .with_property("MaxActivationDistance", 1000.0f32)
+                .with_property("CursorIcon", rbx_dom_weak::types::ContentId::from("rbxassetid://1".to_string())),
+        );
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..20 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        // (Play works on a copy: its refs, on the side in front)
+        let side = game.play.as_ref().unwrap().showing;
+        let ws = game.doc.workspace().unwrap();
+        let target = game.doc.find_named(ws, "Target").expect("the part in Play");
+        let mut shown = |code: &str, click: Option<Ref>| {
+            assert_eq!(game.run_luau(Side::Client, code), None);
+            let s = game.play.as_mut().unwrap();
+            s.game.input.pointer = Some(Pointer {
+                origin: Vec3::ZERO,
+                dir: Vec3::NEG_Z,
+                hit: None,
+                click: click.map(|r| (r, Vec3::ZERO)),
+                xy: [0.0; 2],
+                view: [800.0, 600.0],
+                side,
+            });
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            game.play.as_ref().unwrap().cursor_image.clone().unwrap_or_default()
+        };
+        let mouse = r#"game:GetService("Players").LocalPlayer:GetMouse().Icon = "rbxassetid://3""#;
+        let uis = r#"game:GetService("UserInputService").MouseIcon = "rbxassetid://2""#;
+        assert_eq!(shown(mouse, None), "rbxassetid://3");
+        assert_eq!(shown(uis, None), "rbxassetid://2", "MouseIcon over Mouse.Icon");
+        assert_eq!(shown("", Some(target)), "rbxassetid://1", "the detector over both");
+        assert_eq!(shown("", None), "rbxassetid://2", "back once it is left");
+        let pointer = Pointer {
+            origin: Vec3::Y * 100.0,
+            dir: Vec3::NEG_Y,
+            hit: None,
+            click: None,
+            xy: [0.0; 2],
+            view: [800.0, 600.0],
+            side: Side::Client,
+        };
+        assert!(game.resolve_play_pointer(pointer).click.is_some(), "the baseplate below");
+        assert!(game.resolve_play_pointer(pointer.covered()).click.is_none(), "a GUI covers it");
+    }
+
     #[test]
     fn detector_in_a_model_above_the_part() {
         let mut d = Document::new_place();
@@ -6716,7 +6949,7 @@ mod world_mouse_tests {
         game.show_core_gui = true;
         game.play_shows_client = true;
         let pack = game.doc.find_child(game.doc.dom.root_ref(), "StarterPack").unwrap();
-        let tool = game.doc.dom.insert(pack, InstanceBuilder::new("Tool").with_name("TapTool"));
+        let tool = game.doc.dom.insert(pack, InstanceBuilder::new("Tool").with_name("TapTool").with_property("ToolTip", "Tap to use"));
         game.doc.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
         game.start_play_joined();
 
@@ -6731,6 +6964,7 @@ mod world_mouse_tests {
         game.viewport_rect = rect;
         let slot_rects = game.native_hotbar_rects(rect);
         assert_eq!(slot_rects.len(), 1);
+        assert_eq!(game.play_hotbar()[0].tip, "Tap to use", "Tool.ToolTip");
         let tap_pos = slot_rects[0].center();
 
         for phase in [egui::TouchPhase::Start, egui::TouchPhase::End] {
@@ -7341,5 +7575,19 @@ end)
         assert!(formatted.ends_with("\n(Error Code: 267)"));
         assert!(formatted.contains(&"a".repeat(200)));
         assert!(!formatted.contains(&"a".repeat(201)));
+    }
+
+    #[test]
+    fn play_sound_bytes_resolves_imported_generated_audio() {
+        let uri = "rbxtemp://rustudio/import/test-play-sound-bytes/step.wav";
+        let payload = b"RIFFtest-audio".to_vec();
+        rustudio_core::assets::register_generated(uri, payload.clone());
+        let mut game = Game::new(None);
+        let fetched = game.sound_bytes(uri);
+        rustudio_core::assets::unregister_generated(uri);
+        match fetched {
+            rustudio_core::assets::Fetch::Ready(bytes) => assert_eq!(bytes.as_slice(), payload.as_slice()),
+            other => panic!("expected Fetch::Ready for imported generated sound, got {:?}", std::mem::discriminant(&other)),
+        }
     }
 }

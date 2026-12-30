@@ -61,6 +61,8 @@ fn show_startup_error(error: &eframe::Error) {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    winit::set_taskbar_frame_clamping(true);
     rustudio_core::profiler::alloc::CountingAlloc::mark_installed();
     rustudio_core::profiler::set_build(option_env!("RUSTUDIO_GIT_SHA").unwrap_or(""));
     let result = rustudio::run();

@@ -36,6 +36,7 @@ const GUI_DECODES_IN_FLIGHT: usize = 16;
 #[path = "gui_input.rs"]
 mod input;
 pub use input::InlineEditResult;
+pub(crate) use input::surface_studs_canvas;
 #[path = "gui_message.rs"]
 mod message;
 #[path = "gui_walk.rs"]
@@ -49,6 +50,8 @@ mod canvas_gpu;
 mod adorn;
 #[path = "gui_textbox.rs"]
 pub mod textbox;
+#[path = "gui_names.rs"]
+mod names;
 
 /// Fast map type for GUI layout readbacks (`AbsolutePosition`/`AbsoluteSize`/etc.).
 pub type GuiLayoutMap = rustc_hash::FxHashMap<Ref, GuiBox>;
@@ -366,6 +369,11 @@ pub struct GuiShare {
     /// Mouse/touch drags of Draggable objects / UIDragDetectors for the scripts:
     /// (object, 0 begin / 1 move / 2 end, GUI x, y).
     pub drags: Vec<(Ref, u8, f32, f32)>,
+    /// Fingers whose touch stopped being the pressed object's: a
+    /// ScrollingFrame or UIPageLayout scrolls with it, or a Draggable object
+    /// / UIDragDetector follows it (what took it, touch id). Their gestures
+    /// end for GuiObjects (domains/gui_input.luau `gui_gesture`).
+    pub touch_taken: Vec<(Ref, u32)>,
     /// Automatic viewport detail. None uses the manual detail setting.
     pub blur_detail: Option<u8>,
     /// ParticleEmitter2D:Emit(n) / Clear() from the scripts (n = 0: clear).
@@ -468,6 +476,19 @@ thread_local! {
 /// Selects this thread's GUI channel (see `share`) until the guard drops.
 pub fn share_channel(ch: u8) -> ShareChannel {
     ShareChannel(SHARE_CHANNEL.with(|c| c.replace(ch)))
+}
+
+/// What the GUI shares, for one of the tests that need it at a time and away
+/// from the other tests' (one that opens the in-game menu takes the others'
+/// clicks).
+#[cfg(test)]
+pub(crate) fn own_share() -> impl Drop {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct Own(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>, #[allow(dead_code)] ShareChannel);
+    impl Drop for Own {
+        fn drop(&mut self) {}
+    }
+    Own(ONE.lock().unwrap_or_else(|e| e.into_inner()), share_channel(2))
 }
 
 pub struct ShareChannel(u8);
@@ -1200,6 +1221,8 @@ struct Hit {
     painted: bool,
     /// True when this hit came from a `CoreGui` root (e.g. SettingsHub, Topbar).
     core: bool,
+    /// On a SurfaceGui, which takes clicks but not mouse movement.
+    surface: bool,
 }
 
 enum Img {
@@ -1334,7 +1357,7 @@ fn decode_off_thread(job: Box<dyn FnOnce() + Send>) {
         Mutex::new(tx)
     });
     if let Ok(tx) = pool.lock() {
-        let _ = tx.send(job);
+        let _ = tx.send(Box::new(rustudio_core::loading::counted(job)));
     }
 }
 
@@ -1371,6 +1394,8 @@ pub struct Gui {
     /// Mouse-as-touch: the finger the pointer is (its touch id). The GUI
     /// then gets Touch InputObjects, no hover, and no right button or wheel.
     pub touch_id: Option<u32>,
+    /// Finger supplying a plugin click when the platform sent no primary pointer down.
+    pub(crate) plugin_touch: Option<u64>,
     /// Per-finger pressed GUI target `(ref, is_button)` for real multi-touch input (`Gui::input_touches`).
     pub(crate) touch_pressed: HashMap<u32, (Ref, bool)>,
     /// Per-finger hovered GUI targets for real multi-touch input (`Gui::input_touches`).
@@ -1506,6 +1531,8 @@ pub struct Gui {
     pressed: Option<(Ref, u8)>,
     /// Whether the pointer was over a sinking GuiObject on the last `input` call.
     last_over_sink: bool,
+    /// Whether `last_over_sink` was only because of a SurfaceGui.
+    last_sink_on_surface: bool,
     /// Whether the mouse wheel was over a sinking / scrolling GuiObject on the last `input` call.
     last_wheel_sunk: bool,
     /// The object being dragged with the left button.
@@ -1587,6 +1614,9 @@ pub struct Gui {
     /// nameplates and health bars.
     humanoid_roots: Vec<Ref>,
     humanoid_roots_set: HashSet<Ref>,
+    /// Which overhead names are in the camera's sight (gui_names.rs); None
+    /// until a view casts for them, and then no name is hidden.
+    name_sight: Option<names::NameSight>,
     /// Handle adornments under Workspace (gui_adorn.rs).
     adorn_roots: HashSet<Ref>,
     /// Projected 2D screen bounding boxes of visible adornments drawn this
@@ -1772,6 +1802,17 @@ pub struct DrawIn<'a> {
     pub roots: Roots,
 }
 
+/// A tool on the native Backpack hotbar (`Gui::draw_hotbar`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HotbarSlot {
+    pub name: String,
+    /// Tool.TextureId.
+    pub texture: String,
+    /// Tool.ToolTip.
+    pub tip: String,
+    pub equipped: bool,
+}
+
 /// The GUIs a `Gui` draws.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Roots {
@@ -1805,8 +1846,11 @@ fn udim(d: &Document, r: Ref, name: &str) -> [f32; 2] {
 /// A UISizeConstraint bound times the UIScale above it. MaxSize defaults to
 /// infinity, and infinity × a UIScale of 0 (a GUI tweened in from nothing)
 /// is NaN, which `f32::clamp` panics on: an infinite bound stays infinite.
+/// A Scale below 0 or not a number (a file or the Properties panel can give
+/// one; a script's is held to 1e-7 and up) counts as 0: a negative one put
+/// MaxSize below MinSize, the other panic of `clamp`.
 pub(crate) fn constraint_bound(bound: f32, scale: f32) -> f32 {
-    if bound.is_infinite() { bound } else { bound * scale }
+    if bound.is_infinite() { bound } else { bound * scale.max(0.0) }
 }
 
 fn vec2(d: &Document, r: Ref, name: &str, default: [f32; 2]) -> [f32; 2] {
@@ -4283,13 +4327,21 @@ fn face_file(
     }
 }
 
-/// Fonts for glyphs a game font lacks, matching Roblox Studio's fallback order:
-/// Builder Sans & Source Sans Pro (for display fonts lacking Latin/symbols),
-/// RobloxEmoji (Robux/Verified/Premium PUA), TwemojiMozilla (colour emoji,
-/// before Arimo/CJK so emoji render in colour), Arimo (Hebrew/Cyrillic/Greek),
-/// Studio's Noto UI script faces (Arabic, Bengali, Devanagari, Georgian,
-/// Khmer, Myanmar, Sinhala, Thai), Studio's PlatformContent NotoSansCJK
-/// (Chinese/Japanese/Korean) or OS CJK fallback, then system symbol fonts.
+/// Fonts for glyphs a game font lacks, matching Roblox Studio's bundled
+/// fallback chain (`FontSubsystem`): Builder Sans & Source Sans Pro (for
+/// display fonts lacking Latin/symbols), RobloxEmoji (Robux/Verified/Premium
+/// PUA), TwemojiMozilla (colour emoji, before Arimo/CJK so emoji render in
+/// colour), Arimo (Hebrew/Cyrillic/Greek), Studio's Noto UI script faces
+/// (Arabic, Bengali, Devanagari, Georgian, Khmer, Myanmar, Sinhala, Thai),
+/// and Studio's PlatformContent NotoSansCJK (or cached/OS CJK fallback when
+/// Studio's CJK font is absent).
+///
+/// Intentionally excludes OS system symbol fonts (`AppleSymbols`,
+/// `NotoSansSymbols*`, `DejaVuSans`, `seguisym`) so Roblox GUI text in the
+/// viewport matches Roblox Client glyph coverage instead of silently hiding
+/// symbols like `♛` (U+265B) or `⌖` (U+2316) that turn into missing-glyph
+/// boxes after publishing. Editor UI chrome and the Script Editor append
+/// [`editor_extra_fallback_fonts`] separately in `ti.rs`.
 pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
     static CACHE: std::sync::Mutex<Option<(u64, u64, bool, &'static [&'static [u8]])>> = std::sync::Mutex::new(None);
     let vfs_gen = rustudio_core::studio_vfs::generation();
@@ -4405,30 +4457,6 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
             }
         }
 
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        let mut sys_budget: u64 = 8 * 1024 * 1024;
-        for p in rustudio_core::platform::fallback_font_files().iter().map(std::path::PathBuf::from) {
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            {
-                let is_ttc = p
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("ttc") || e.eq_ignore_ascii_case("otc"));
-                if is_ttc {
-                    continue;
-                }
-                let Ok(meta) = std::fs::metadata(&p) else {
-                    continue;
-                };
-                let len = meta.len();
-                if len == 0 || len > 6 * 1024 * 1024 || len > sys_budget {
-                    continue;
-                }
-                sys_budget -= len;
-            }
-            files.push(p);
-        }
-
         for p in &files {
             if let Ok(b) = std::fs::read(p) {
                 if !b.is_empty() {
@@ -4448,6 +4476,51 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
         *guard = Some((vfs_gen, content_gen, studio_ready, leaked));
     }
     leaked
+}
+
+/// Extra OS system symbol fallback fonts (`AppleSymbols`, `NotoSansSymbols*`,
+/// `DejaVuSans`, `seguisym`) used ONLY by Rustudio's own editor UI and Script
+/// Editor (`ti.rs`), kept out of Roblox game GUI `rbx:*` families so glyphs
+/// unsupported by Roblox Client surface immediately before publishing.
+pub(crate) fn editor_extra_fallback_fonts() -> &'static [&'static [u8]] {
+    static CACHE: std::sync::OnceLock<&'static [&'static [u8]]> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        if cfg!(target_arch = "wasm32") {
+            return &[];
+        }
+        let mut out: Vec<&'static [u8]> = Vec::new();
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let mut sys_budget: u64 = 8 * 1024 * 1024;
+        for p in rustudio_core::platform::fallback_font_files()
+            .iter()
+            .map(std::path::PathBuf::from)
+        {
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            {
+                let is_ttc = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ttc") || e.eq_ignore_ascii_case("otc"));
+                if is_ttc {
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(&p) else {
+                    continue;
+                };
+                let len = meta.len();
+                if len == 0 || len > 6 * 1024 * 1024 || len > sys_budget {
+                    continue;
+                }
+                sys_budget -= len;
+            }
+            if let Ok(b) = std::fs::read(&p) {
+                if !b.is_empty() {
+                    out.push(Box::leak(b.into_boxed_slice()));
+                }
+            }
+        }
+        Box::leak(out.into_boxed_slice())
+    })
 }
 
 /// Non-blocking fallback font lookup for realtime Play/UI frames: returns
@@ -4494,7 +4567,7 @@ fn fallback_fonts_ready(ctx: &egui::Context) -> Option<&'static [&'static [u8]]>
             let repaint = ctx.clone();
             let spawned = std::thread::Builder::new()
                 .name("rustudio-fonts".into())
-                .spawn(move || {
+                .spawn(rustudio_core::loading::counted(move || {
                     let g = rustudio_core::studio_vfs::generation();
                     let cg = rustudio_core::studio_content::generation();
                     let sr = rustudio_core::default_scripts::studio_dir().is_some();
@@ -4504,7 +4577,7 @@ fn fallback_fonts_ready(ctx: &egui::Context) -> Option<&'static [&'static [u8]]>
                     }
                     LOADING.store(false, std::sync::atomic::Ordering::Release);
                     repaint.request_repaint();
-                });
+                }));
             if spawned.is_err() {
                 LOADING.store(false, std::sync::atomic::Ordering::Release);
             }
@@ -4536,7 +4609,7 @@ impl Gui {
                     FaceLookup::Pending => 0.15,
                     FaceLookup::Missing => 1.0,
                 };
-                at.elapsed().as_secs_f32() >= delay && store.allows(&k.0)
+                rustudio_core::sim_clock::since(*at).as_secs_f32() >= delay && store.allows(&k.0)
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -4544,7 +4617,7 @@ impl Gui {
         for key in due {
             let lookup = face_file(store, &key.0, key.1, key.2, &self.fonts_failed);
             found |= matches!(lookup, FaceLookup::Ready(_));
-            self.faces.insert(key, (lookup, rustudio_core::time::Instant::now()));
+            self.faces.insert(key, (lookup, rustudio_core::sim_clock::now()));
         }
         found
     }
@@ -4611,11 +4684,11 @@ impl Gui {
         let key = font.clone();
         let lookup = match self.faces.get(&key) {
             Some((l @ FaceLookup::Ready(_), _)) => l.clone(),
-            Some((FaceLookup::Pending, at)) if at.elapsed().as_secs_f32() < 0.15 => FaceLookup::Pending,
-            Some((FaceLookup::Missing, at)) if at.elapsed().as_secs_f32() < 1.0 => FaceLookup::Missing,
+            Some((FaceLookup::Pending, at)) if rustudio_core::sim_clock::since(*at).as_secs_f32() < 0.15 => FaceLookup::Pending,
+            Some((FaceLookup::Missing, at)) if rustudio_core::sim_clock::since(*at).as_secs_f32() < 1.0 => FaceLookup::Missing,
             _ => {
                 let l = face_file(store, &font.0, font.1, font.2, &self.fonts_failed);
-                self.faces.insert(key, (l.clone(), rustudio_core::time::Instant::now()));
+                self.faces.insert(key, (l.clone(), rustudio_core::sim_clock::now()));
                 l
             }
         };
@@ -4720,11 +4793,11 @@ impl Gui {
                     let repaint = ctx.clone();
                     let spawned = std::thread::Builder::new()
                         .name("rustudio-font-prep".into())
-                        .spawn(move || {
+                        .spawn(rustudio_core::loading::counted(move || {
                             let ligs = parse_ttf_ligatures(&spawn_bytes);
                             let _ = tx.send((spawn_bytes, ligs));
                             repaint.request_repaint();
-                        });
+                        }));
                     if spawned.is_ok() {
                         self.fonts_preparing.insert(path, rx);
                         self.no_cache = Some("font parsing");
@@ -5136,6 +5209,32 @@ impl Gui {
         Some(std::mem::take(&mut self.layout_delta))
     }
 
+    /// The tooltip of a native hotbar slot, as BackpackScript.lua draws it:
+    /// the tool's ToolTip, SourceSans 14 white on Color3(0.4, 0.4, 0.4), 16 px
+    /// high (TOOLTIP_HEIGHT), 6 px wider than its text (TOOLTIP_BUFFER) and
+    /// 25 px above the slot's top (TOOLTIP_OFFSET). An empty one shows nothing.
+    pub fn draw_hotbar_tip(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        store: &mut AssetStore,
+        slot: Rect,
+        tip: &str,
+    ) {
+        if tip.is_empty() {
+            return;
+        }
+        let font = self.core_font(ctx, store, "SourceSans", 14.0);
+        let galley = ctx.fonts_mut(|f| f.layout_no_wrap(tip.to_string(), font, Color32::WHITE));
+        let width = galley.size().x + 6.0;
+        let bar = Rect::from_min_size(
+            Pos2::new(slot.center().x - width / 2.0, slot.min.y - 25.0),
+            egui::vec2(width, 16.0),
+        );
+        painter.rect_filled(bar, 0.0, Color32::from_rgb(102, 102, 102));
+        painter.galley(Pos2::new(bar.min.x + 3.0, bar.min.y), galley, Color32::WHITE);
+    }
+
     /// The Backpack hotbar as Roblox's CoreScript draws it (Studio 0.744
     /// ExtraContent/scripts/CoreScripts/Modules/BackpackScript.lua): ICON_SIZE
     /// 60 slots ICON_BUFFER 5 apart, centred in a 70 px bar on the bottom
@@ -5171,7 +5270,7 @@ impl Gui {
     /// wrapped) only when TextureId is empty; the slot number (SourceSans 14
     /// in a 15 % box at the top left); the equipped slot's four edge frames,
     /// SLOT_EQUIP_THICKNESS 0.1 of the slot, SLOT_EQUIP_COLOR 90,142,233, over
-    /// the number. Slots are (name, TextureId, equipped); returns their rects.
+    /// the number. Returns the slots' rects.
     pub fn draw_hotbar(
         &mut self,
         ctx: &egui::Context,
@@ -5179,11 +5278,11 @@ impl Gui {
         store: &mut AssetStore,
         doc_dir: Option<&std::path::Path>,
         view: Rect,
-        slots: &[(String, String, bool)],
+        slots: &[HotbarSlot],
     ) -> Vec<Rect> {
         const ICON: f32 = 60.0;
         let rects = Self::hotbar_rects(view, slots.len());
-        for (i, ((name, texture, equipped), &r)) in slots.iter().zip(&rects).enumerate() {
+        for (i, (HotbarSlot { name, texture, equipped, .. }, &r)) in slots.iter().zip(&rects).enumerate() {
             painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(31, 31, 31, 128));
             let icon = (!texture.is_empty())
                 .then(|| self.texture(ctx, store, doc_dir, texture))
@@ -7025,6 +7124,7 @@ mod calibrate {
     fn oswald_width() {
         let path = rustudio_core::assets::content_dir().join("fonts/Oswald-Regular.ttf");
         let Ok(bytes) = std::fs::read(&path) else {
+            rustudio_core::test_files::skip("Roblox Studio's fonts");
             return;
         };
         let ctx = egui::Context::default();
@@ -7057,6 +7157,7 @@ mod calibrate {
     fn fallback_color_emoji_and_bidi_metrics() {
         let ss_path = rustudio_core::assets::content_dir().join("fonts/SourceSansPro-Regular.ttf");
         let Ok(ss_bytes) = std::fs::read(&ss_path) else {
+            rustudio_core::test_files::skip("Roblox Studio's fonts");
             return;
         };
         let ctx = egui::Context::default();
@@ -7112,6 +7213,24 @@ mod calibrate {
             let g = ui.ctx().fonts_mut(|fo| fo.layout_job(job));
             let first_chr = g.rows[0].row.glyphs.first().map(|gl| gl.chr);
             assert_eq!(first_chr, Some('H'), "RTL paragraph should place 'Hello 42' on the left");
+
+            // 3. Roblox game GUI fallback excludes OS system symbol fonts so glyphs
+            // absent from Roblox's bundled fonts (e.g. ♛ U+265B, ⌖ U+2316) surface
+            // as missing in the viewport instead of silently breaking after publish.
+            for non_roblox in ['\u{265B}', '\u{2316}'] {
+                assert!(
+                    !ui.ctx().fonts_mut(|fo| fo.has_glyph(&font_id, non_roblox)),
+                    "Roblox GUI fallback must not include OS-only symbol U+{:04X}",
+                    non_roblox as u32
+                );
+            }
+            for roblox_bundled in ['\u{25B6}', '\u{2699}', '\u{2714}', '\u{1F3AE}'] {
+                assert!(
+                    ui.ctx().fonts_mut(|fo| fo.has_glyph(&font_id, roblox_bundled)),
+                    "Roblox GUI fallback must preserve bundled glyph U+{:04X}",
+                    roblox_bundled as u32
+                );
+            }
         });
         output.textures_delta.clear();
     }
@@ -7992,6 +8111,21 @@ mod unbound_font_tests {
     use super::*;
 
     #[test]
+    fn direct_play_layout_survives_unbound_web_fonts() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        ctx.fonts_mut(|f| {
+            for family in ["rbxasset://fonts/SourceSanPro-Regular.ttf",
+                           "rbx:rbxasset://fonts/BuilderSans-Medium.otf"] {
+                let font = egui::FontId::new(15.0, FontFamily::Name(family.into()));
+                assert!(f.row_height(&font) > 0.0);
+                let galley = f.layout_no_wrap("Play".into(), font, Color32::WHITE);
+                assert!(galley.rect.width() > 0.0);
+            }
+        });
+    }
+
+    #[test]
     fn measured_layout_falls_back_when_rbx_font_family_is_unbound() {
         let ctx = egui::Context::default();
         ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
@@ -8311,7 +8445,7 @@ mod ui_fix_tests {
             && rustudio_core::assets::resolve("rbxasset://fonts/FredokaOne-Regular.ttf", None)
                 .is_some_and(|p| p.is_file());
         if !has_fredoka {
-            eprintln!("no Studio FredokaOne font installed: test skipped");
+            rustudio_core::test_files::skip("Roblox Studio's fonts");
             return;
         }
         let ctx = egui::Context::default();

@@ -350,8 +350,10 @@ impl Kind {
             | "DisplayImage"
             | "CameraButtonIcon"
             | "CameraButtonIconContent" => Ok(Self::Image),
-            // MeshPart scales the mesh to its Size. Keep SpecialMesh (native
-            // scale), wrap cages and reference geometry out of this path.
+            // Wrap geometry requires native mesh delivery. Never let the
+            // static GLB packer recenter or rescale a cage.
+            "CageMeshContent" if matches!(class, "WrapLayer" | "WrapTarget") => Ok(Self::Mesh),
+            "ReferenceMeshContent" if class == "WrapLayer" => Ok(Self::Mesh),
             "MeshContent" if class == "MeshPart" => Ok(Self::Mesh),
             _ => Err(format!(
                 "Cannot publish local {class}.{property}. Upload it separately and assign a Roblox asset ID first."
@@ -409,8 +411,22 @@ pub struct LocalAsset {
 }
 
 impl LocalAsset {
+    fn is_cage(&self) -> bool {
+        self.kind == Ok(Kind::Mesh) && self.props.iter().any(|(_, key, _)| {
+            matches!(key.as_str(), "CageMeshId" | "CageMeshContent" | "ReferenceMeshId" | "ReferenceMeshContent")
+        })
+    }
+
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// All distinct content URIs referencing this local asset.
+    pub fn sources(&self) -> impl Iterator<Item = &str> {
+        let mut seen = std::collections::HashSet::new();
+        std::iter::once(self.source.as_str())
+            .chain(self.props.iter().map(|(_, _, uri)| uri.as_ref()))
+            .filter(move |s| seen.insert(*s))
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -433,7 +449,7 @@ impl LocalAsset {
             return Err("File changed. Refresh Local Assets and review it again.".into());
         }
         let data = assets::generated(self.source.trim()).ok_or("Missing imported file")?;
-        if blake3::hash(&data).to_hex().as_str() != self.key() {
+        if Some(blake3::hash(&data).to_hex().as_str()) != digest(self.source.trim()) {
             return Err("Imported asset checksum mismatch".into());
         }
         Ok(data)
@@ -590,6 +606,12 @@ fn scan_with(snapshot: &SaveSnapshot, dir: Option<&Path>, content: &Path) -> Vec
             row.props.push((id, *key, original));
         }
     });
+    // Never reuse an earlier GLB receipt for a mesh now used as a cage.
+    for row in &mut rows {
+        if row.is_cage() {
+            row.key.insert_str(0, "cage:");
+        }
+    }
     rows.sort_by(|a, b| a.name.cmp(&b.name).then(a.source.cmp(&b.source)));
     rows
 }
@@ -783,6 +805,81 @@ pub fn model_mesh_id(bytes: &[u8], model: u64) -> Option<u64> {
     model_mesh_info(bytes, model).map(|m| m.id)
 }
 
+fn parse_asset_uri_id(raw: &str, exclude: u64) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = if let Some(a) = assets::cloud_asset_ref(trimmed) {
+        if a.version.is_some() {
+            return None;
+        }
+        a.id
+    } else {
+        trimmed.parse::<u64>().ok()?
+    };
+    (parsed > 0 && parsed != exclude).then_some(parsed)
+}
+
+/// Extracts the underlying Image asset ID from a downloaded Roblox Decal asset
+/// (supporting LZ4/Zstd-compressed binary `.rbxm`, XML `.rbxmx`, gzipped
+/// payloads, and raw text URL fallback).
+pub fn decal_image_id(bytes: &[u8], decal: u64) -> Option<u64> {
+    if let Some(dom) = decode_model_dom(bytes) {
+        for inst in dom.descendants() {
+            if !matches!(
+                inst.class.as_str(),
+                "Decal" | "Texture" | "ImageLabel" | "ImageButton" | "Shirt" | "Pants"
+            ) {
+                continue;
+            }
+            for prop in ["TextureContent", "Texture", "ColorMapContent", "Image"] {
+                let Some(val) = inst.properties.get(&ustr(prop)) else {
+                    continue;
+                };
+                if let Some(id) = uri(val).and_then(|s| parse_asset_uri_id(s, decal)) {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    // Fallback for raw XML/uncompressed snippets that fail full DOM decode.
+    use std::io::Read;
+    let mut inflated = Vec::new();
+    let data = if bytes.starts_with(&[0x1f, 0x8b]) {
+        if flate2::read::GzDecoder::new(bytes)
+            .take(4 * 1024 * 1024)
+            .read_to_end(&mut inflated)
+            .is_ok()
+        {
+            inflated.as_slice()
+        } else {
+            bytes
+        }
+    } else {
+        bytes
+    };
+    let text = String::from_utf8_lossy(data);
+    for needle in [
+        "roblox.com/asset/?id=",
+        "roblox.com/asset?id=",
+        "rbxassetid://",
+    ] {
+        let mut rest = text.as_ref();
+        while let Some(pos) = rest.find(needle) {
+            let after = &rest[pos + needle.len()..];
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(id) = digits.parse::<u64>() {
+                if id > 0 && id != decal {
+                    return Some(id);
+                }
+            }
+            rest = after;
+        }
+    }
+    None
+}
+
 /// Extract `MeshPart` mesh IDs and `InitialSize`s by exact instance name from a
 /// multi-mesh Model uploaded from a packed GLB. Any name that appears more than
 /// once (e.g. if Roblox split one mesh into multiple parts) is excluded so it
@@ -880,7 +977,17 @@ impl Upload {
         let data = asset.bytes()?;
         let raw = mesh_bytes(data.as_slice())?;
         let (mesh, lods) = mesh::parse_for_upload(&raw)?;
-        if mesh.skin.is_some() || !lods.face_offsets.is_empty() {
+        let cage = asset.is_cage();
+        if cage || mesh.skin.is_some() || !lods.face_offsets.is_empty() {
+            // Imported OBJ cages have no native envelope. Reuse the FBX
+            // writer so their stud coordinates and UV order survive.
+            let raw = if cage && !raw.starts_with(b"version ") && mesh.skin.is_none() && lods.face_offsets.is_empty() {
+                std::borrow::Cow::Owned(crate::fbx::mesh_v2(&crate::fbx::Geometry {
+                    positions: mesh.positions.clone(), normals: mesh.normals.clone(), uvs: mesh.uvs.clone(), skin: None,
+                }))
+            } else {
+                raw
+            };
             // Studio mesh upload serializes FileMeshData
             // (type 4). Keep the original envelopes, subset palettes,
             // bind frames and LOD table together in one Mesh.
@@ -1361,5 +1468,48 @@ local frame = string.format("rbxasset://models/porto/tide%03d.jpg", 0)
         assert!(!sw.message.contains("comment_only"), "{}", sw.message);
         assert!(!sw.message.contains("block_comment"), "{}", sw.message);
         assert!(!sw.message.contains("face.png"), "{}", sw.message);
+    }
+
+    #[test]
+    fn decal_image_id_decodes_lz4_compressed_binary_rbxm_and_xml() {
+        let mut dom = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let decal = dom.insert(
+            root,
+            InstanceBuilder::new("Decal")
+                .with_name("Decal")
+                .with_property(
+                    "Texture",
+                    Variant::ContentId(rbx_dom_weak::types::ContentId::from(
+                        "http://www.roblox.com/asset/?id=987654321",
+                    )),
+                ),
+        );
+        let decal2 = dom.insert(
+            root,
+            InstanceBuilder::new("Decal")
+                .with_name("Decal2")
+                .with_property(
+                    "Texture",
+                    Variant::ContentId(rbx_dom_weak::types::ContentId::from(
+                        "http://www.roblox.com/asset/?id=987654321",
+                    )),
+                ),
+        );
+        let mut binary = Vec::new();
+        crate::doc::binary_serializer()
+            .compression_type(rbx_binary::CompressionType::Zstd)
+            .serialize(&mut binary, &dom, &[decal, decal2])
+            .expect("serialize compressed binary decal");
+        // Verify raw text scan cannot find the URL inside the Zstd-compressed chunk.
+        assert!(
+            !String::from_utf8_lossy(&binary).contains("987654321"),
+            "test fixture should actually be compressed"
+        );
+        assert_eq!(decal_image_id(&binary, 111), Some(987654321));
+        assert_eq!(decal_image_id(&binary, 987654321), None);
+
+        let xml = br#"<roblox version="4"><Item class="Decal"><Properties><Content name="Texture"><url>rbxassetid://445566</url></Content></Properties></Item></roblox>"#;
+        assert_eq!(decal_image_id(xml, 111), Some(445566));
     }
 }

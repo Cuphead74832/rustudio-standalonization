@@ -544,6 +544,55 @@ fn multi_client_server_authority_isolation_and_prediction() {
     assert_eq!(mis1, 0, "Client 1 agreed with server and must not mispredict, got {mis1}");
 }
 
+#[test]
+fn properties_sound_playing_controls_client_transport() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    let ws = game.doc.workspace().unwrap();
+    game.doc.dom.insert(ws, InstanceBuilder::new("Sound").with_name("Probe"));
+    game.start_play_joined();
+    tick(&mut game, 4);
+    game.show_play_client(0, &mut ());
+    let r = game.doc.find_child(game.doc.workspace().unwrap(), "Sound").unwrap();
+    for playing in [true, false] {
+        game.doc.set_props("Set Playing", vec![(r, "Playing".into(), rbx_dom_weak::types::Variant::Bool(playing))], None);
+        tick(&mut game, 1);
+        assert_eq!(eval_client(&mut game, 0, "workspace.Probe.IsPlaying"), playing.to_string());
+    }
+    game.stop_play(&mut ());
+}
+
+#[test]
+fn command_bar_keeps_selected_client_after_switching_back_to_server() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 4);
+    game.show_play_client(1, &mut ());
+    game.show_play_side(Side::Server, &mut ());
+    {
+        let session = game.play.as_mut().unwrap();
+        session.multi_window = true;
+        session.inspected_client = Some(1);
+        session.focused_client = Some(0);
+    }
+    let target = game.command_target().unwrap();
+    {
+        let session = game.play.as_mut().unwrap();
+        session.inspected_client = None;
+        session.focused_client = None;
+        session.multi_window = false;
+    }
+    game.command_start(target, r#"Instance.new("Sound", workspace).Name = "ClientProbe"; task.wait(); return true"#, 700).unwrap();
+    tick(&mut game, 6);
+    assert_eq!(game.command_poll(target, 700).unwrap()["ok"], true);
+    let exists = r#"workspace:FindFirstChild("ClientProbe") ~= nil"#;
+    assert_eq!(eval_server(&mut game, exists), "false");
+    assert_eq!(eval_client(&mut game, 0, exists), "false");
+    assert_eq!(eval_client(&mut game, 1, exists), "true");
+    game.stop_play(&mut ());
+}
+
 /// View switching (`Server | Player1 | Player2`) swaps `game.doc` cleanly,
 /// Output lines carry `[Server]`, `[Player1]`, `[Player2]` tags, and `stop_play`
 /// restores the edit DataModel.
@@ -1090,7 +1139,7 @@ fn multi_client_audio_mutes_non_viewed_clients_and_server_view() {
 /// release W so the character stops walking.
 #[test]
 fn multi_client_server_view_camera_keys_do_not_move_player() {
-    if rustudio_core::default_scripts::studio_dir().is_none() {
+    if !rustudio_core::test_files::has_studio() {
         return;
     }
     let mut game = Game::new(None);
@@ -1157,7 +1206,7 @@ fn multi_client_server_view_camera_keys_do_not_move_player() {
 /// (or to neither when the Main Server window is focused).
 #[test]
 fn multi_client_multi_window_focus_routes_input_and_audio() {
-    if rustudio_core::default_scripts::studio_dir().is_none() {
+    if !rustudio_core::test_files::has_studio() {
         return;
     }
     let mut game = Game::new(None);
@@ -2162,7 +2211,7 @@ fn multi_window_client_scene_reflects_local_script_hide_move_and_spawn() {
 /// between clients through `render_client_window_opts` + `play_tick`.
 #[test]
 fn multi_client_direct_both_players_orbit_camera_via_client_windows() {
-    if rustudio_core::default_scripts::studio_dir().is_none() {
+    if !rustudio_core::test_files::has_studio() {
         return;
     }
     let mut game = Game::new(None);
@@ -2709,6 +2758,18 @@ fn active_client_keeps_high_quality_when_os_unfocused_but_releases_input() {
     let ctx = egui::Context::default();
     let started = rustudio_core::sim_clock::now();
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let win = &mut game.play.as_mut().unwrap().client_windows[0];
+    win.mouse_behavior = 1;
+    win.grab_use_confined = true;
+    ctx.run_ui(egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![egui::Event::PointerMoved(screen.center())],
+        ..Default::default()
+    }, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, true);
+        });
+    }).textures_delta.clear();
     let raw_focused = egui::RawInput {
         focused: true,
         screen_rect: Some(screen),
@@ -2729,6 +2790,7 @@ fn active_client_keeps_high_quality_when_os_unfocused_but_releases_input() {
     out.textures_delta.clear();
     assert!(game.play.as_ref().unwrap().client_windows[0].phys.iter().any(|k| k == egui::Key::W));
     assert!(game.play.as_ref().unwrap().client_windows[0].pending_keyboard.is_some());
+    assert!(game.client_main_grab.is_some());
 
     let raw_unfocused = egui::RawInput {
         focused: false,
@@ -2742,8 +2804,64 @@ fn active_client_keeps_high_quality_when_os_unfocused_but_releases_input() {
         });
     });
     out.textures_delta.clear();
+    let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(cmds.iter().any(|c| matches!(c, egui::ViewportCommand::CursorGrab(egui::viewport::CursorGrab::None))));
+    assert!(!cmds.iter().any(|c| matches!(c, egui::ViewportCommand::CursorPosition(_))));
+    assert!(game.client_main_grab.is_none() && game.client_main_cursor_hidden.is_none());
     let win0 = &game.play.as_ref().unwrap().client_windows[0];
     assert!(win0.phys.iter().next().is_none(), "unfocused window must release physical keys");
     assert!(win0.pending_keyboard.is_none(), "unfocused window must clear pending keyboard");
+
+    // A redraw may contain both focus edges. Keep new keys for both docked
+    // (pre-captured) and popped clients, but never apply the old grab's motion.
+    let press = |key| egui::Event::Key {
+        key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+    };
+    for pre_capture in [true, false] {
+        game.frame_no += 1;
+        ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(screen.center()), press(egui::Key::W)],
+            ..Default::default()
+        }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, false);
+            });
+        }).textures_delta.clear();
+        let win = &mut game.play.as_mut().unwrap().client_windows[0];
+        assert!(win.game_grab.is_some() && win.phys.down(egui::Key::W));
+        assert!(win.world_mouse.event(2, true, true));
+        game.frame_no += 1;
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                press(egui::Key::A),
+                egui::Event::WindowFocused(false),
+                egui::Event::WindowFocused(true),
+                egui::Event::PointerMoved(screen.center()),
+                egui::Event::MouseMoved(egui::vec2(24.0, 8.0)),
+                press(egui::Key::D),
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            if pre_capture {
+                game.pre_capture_focused_client_input(&ctx);
+                let win = &game.play.as_ref().unwrap().client_windows[0];
+                assert!(!win.phys.down(egui::Key::W) && win.phys.down(egui::Key::D));
+                assert!(!win.world_mouse.is_held(2));
+            }
+            egui::CentralPanel::default().show(ui, |ui| {
+                game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, true);
+            });
+        });
+        out.textures_delta.clear();
+        let win = &game.play.as_ref().unwrap().client_windows[0];
+        assert!(!win.phys.down(egui::Key::W) && win.phys.down(egui::Key::D));
+        assert_eq!(win.pending_key_taps, [(egui::Key::D, false)]);
+        assert!(!win.world_mouse.is_held(2));
+        assert_eq!(win.pending_mouse_delta, glam::Vec2::ZERO);
+        assert!(win.game_grab.is_none());
+    }
     game.stop_play_now(&mut ());
 }

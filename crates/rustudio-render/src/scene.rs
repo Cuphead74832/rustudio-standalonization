@@ -97,7 +97,8 @@ pub(crate) fn glass_alpha(alpha: f32) -> bool {
     alpha > mech::FX_GLASS_MIN_ALPHA && alpha < 0.999
 }
 
-/// A Decal or Texture on one face of a part.
+/// A Decal or Texture on a part: on one face, or over its whole mesh
+/// (`mesh_uvs`).
 #[derive(Debug, Clone)]
 pub struct DecalDesc {
     /// Enum.NormalId: Right 0, Top 1, Back 2, Left 3, Bottom 4, Front 5.
@@ -110,6 +111,22 @@ pub struct DecalDesc {
     pub base_surface: bool,
     /// Texture tiling: studs per tile (u, v) and offset studs (u, v).
     pub tiling: Option<[f32; 4]>,
+    /// Drawn over the whole mesh through its own UVs (`file_mesh_child`),
+    /// whatever `face` says.
+    pub mesh_uvs: bool,
+}
+
+/// Whether a part draws a SpecialMesh's mesh file (MeshType FileMesh or Head).
+/// Studio puts such a part's Decals and Textures on the mesh's own UVs, over
+/// all of it and whatever their Face (a UV gradient image on torso.mesh and on
+/// a Head). A MeshPart's take one face (`decal_face_of`), as do Brick's and
+/// Sphere's.
+fn file_mesh_child(doc: &Document, inst: &Instance) -> bool {
+    !(inst.class == "MeshPart" || inst.class.ends_with("Operation"))
+        && inst.children().iter().any(|c| {
+            doc.class_of(*c).is_some_and(|k| matches!(k.as_str(), "SpecialMesh" | "FileMesh"))
+                && matches!(enum_u32(doc.prop(*c, "MeshType")).unwrap_or(5), 0 | 5)
+        })
 }
 
 /// A SurfaceAppearance saved with a TexturePack (newer Studio packs its maps
@@ -268,6 +285,7 @@ fn surface_details(
 ) -> (Option<(Option<String>, crate::render::TexMode, [f32; 3])>, Vec<DecalDesc>) {
     let mut texture = None;
     let mut decals = Vec::new();
+    let mesh_uvs = file_mesh_child(doc, inst);
     for c in inst.children() {
         let Some(child) = doc.dom.get_by_ref(*c) else {
             continue;
@@ -317,6 +335,7 @@ fn surface_details(
                     transparency: f32_of(doc.prop(*c, "Transparency")).unwrap_or(0.0),
                     base_surface: false,
                     tiling,
+                    mesh_uvs,
                 });
             }
             _ => {}
@@ -2357,7 +2376,8 @@ fn affects_parent_draw(class: &str) -> bool {
         let mut full = std::mem::take(&mut self.scratch_full);
         let mut moved = std::mem::take(&mut self.scratch_moved);
         let mut restyled = std::mem::take(&mut self.scratch_restyled);
-        // Parts whose SurfaceAppearance Color changed: only the tint is re-read.
+        // Parts whose SurfaceAppearance Color, EmissiveStrength or EmissiveTint
+        // changed: only the tint and the glow are re-read.
         let mut retinted = std::mem::take(&mut self.scratch_retinted);
         full.clear();
         moved.clear();
@@ -2461,6 +2481,25 @@ fn affects_parent_draw(class: &str) -> bool {
                         // (a per-frame tint re-reads no textures or meshes).
                         if ns == "Color" && doc.class_of(r).is_some_and(|c| c == "SurfaceAppearance") {
                             retinted.extend(o.iter().copied());
+                        } else if matches!(ns, "EmissiveStrength" | "EmissiveTint")
+                            && doc.class_of(r).is_some_and(|c| c == "SurfaceAppearance")
+                        {
+                            // A glow that stays lit keeps its images: only its
+                            // factor changes. One that lights up or goes out is
+                            // drawn from another composite (`surface_emissive`),
+                            // and a TexturePack's own glow isn't in `emissive`.
+                            // [measured: effects that write it on ~100 parts a
+                            // frame rebuilt each of them, 35-45 µs a part]
+                            let lit = sa_emissive_factor(doc, r).is_some_and(|f| f != [0.0; 3]);
+                            for &p in o {
+                                let was = self.index.get(&p).and_then(|&i| self.parts[i].emissive.as_ref());
+                                if lit && was.is_some_and(|(_, f)| *f != [0.0; 3]) {
+                                    retinted.insert(p);
+                                } else {
+                                    why[1] += 1;
+                                    full.insert(p);
+                                }
+                            }
                         } else if doc.class_of(r).is_some_and(|c| c == "Humanoid") {
                             // Humanoid properties (Health, MoveDirection, FloorMaterial,
                             // Jump, WalkSpeed, …) change every frame in Play and do not
@@ -2642,9 +2681,15 @@ fn affects_parent_draw(class: &str) -> bool {
             }
             let Some(&i) = self.index.get(&r) else { continue };
             let tint = part_surface_tint(doc, r);
+            let glow = surface_emissive_factor(doc, r);
             let p = &mut self.parts[i];
-            if p.draw.surface_tint != tint {
-                p.draw.surface_tint = tint;
+            let mut changed = p.draw.surface_tint != tint;
+            p.draw.surface_tint = tint;
+            if let (Some((_, old)), Some(new)) = (&mut p.emissive, glow) {
+                changed |= *old != new;
+                *old = new;
+            }
+            if changed {
                 self.changes.restyled.push(r);
             }
         }
@@ -2749,19 +2794,41 @@ fn affects_parent_draw(class: &str) -> bool {
         self.index.get(&r).map(|&i| &self.parts[i])
     }
 
-    /// Recomputes a MeshPart's skinning dependencies after its skinned mesh
-    /// base has been parsed (so BasePart / Bone deps are registered in
-    /// `owners`, and in `motion_owners`: they move its drawing, as
-    /// `motion_deps` built with the part).
+    /// Recomputes a MeshPart's skinning and layered-garment motion dependencies
+    /// after its skinned mesh base has been parsed or a fitted layered garment
+    /// arrives (so BasePart / Bone / sibling WrapTarget deps are registered in
+    /// `owners` and `motion_owners`: they move its drawing, as `motion_deps`
+    /// built with the part).
     pub fn refresh_skin_deps(&mut self, doc: &Document, r: Ref) {
         let Some(&i) = self.index.get(&r) else { return };
         let mesh_id = self.parts[i].mesh_asset.as_ref().map(|a| a.id.as_str());
-        let skin_deps = crate::skin::deps_of(doc, r, mesh_id);
+        let mut skin_deps = crate::skin::deps_of(doc, r, mesh_id);
+        let has_skin = !skin_deps.is_empty();
+        if let Some(inst) = doc.dom.get_by_ref(r) {
+            if inst.class == "MeshPart" && crate::wrap::draws_garment(doc, inst.parent(), r) {
+                if let Some(m) = doc.dom.get_by_ref(inst.parent()) {
+                    for c in m.children() {
+                        if *c != r
+                            && doc.dom.get_by_ref(*c).is_some_and(|child| {
+                                child
+                                    .children()
+                                    .iter()
+                                    .any(|k| doc.class_of(*k).is_some_and(|x| x == "WrapTarget"))
+                            })
+                        {
+                            skin_deps.push(*c);
+                        }
+                    }
+                }
+            }
+        }
         if skin_deps.is_empty() {
             return;
         }
         let p = &mut self.parts[i];
-        p.skinned = true;
+        if has_skin {
+            p.skinned = true;
+        }
         for d in skin_deps {
             for (deps, owners) in [(&mut p.deps, &mut self.owners), (&mut p.motion_deps, &mut self.motion_owners)] {
                 if !deps.contains(&d) {
@@ -2872,6 +2939,7 @@ fn scene_part_same_visual(a: &ScenePart, b: &ScenePart) -> bool {
             && da.transparency == db.transparency
             && da.base_surface == db.base_surface
             && da.tiling == db.tiling
+            && da.mesh_uvs == db.mesh_uvs
     })
 }
 
@@ -3158,6 +3226,7 @@ fn part_draw_with_ctx(
                 transparency: 0.0,
                 base_surface: true,
                 tiling: Some([studs, studs, 0.0, 0.0]),
+                mesh_uvs: false,
             });
         }
     }
@@ -3171,6 +3240,7 @@ fn part_draw_with_ctx(
             transparency: 0.0,
             base_surface: false,
             tiling: None,
+            mesh_uvs: false,
         });
     }
     let mut mesh_asset = if class == "MeshPart" {
@@ -3661,7 +3731,8 @@ pub fn decal_face_uv(face: u32, v: Vec3) -> glam::Vec2 {
     }
 }
 
-/// The face whose Decal a mesh triangle takes: its geometric normal's
+/// The face whose Decal a mesh triangle takes, unless the decal goes through
+/// the mesh's own UVs (`DecalDesc::mesh_uvs`): its geometric normal's
 /// largest axis (mesh space). Studio 0.747: a quad turned 44° from Front
 /// takes the Front image, 46° doesn't (about either axis, skinned or not,
 /// Size × (1, 1, 3) the same); a triangle's vertex normals don't count.
@@ -3997,6 +4068,42 @@ mod tint_tests {
         }
     }
 
+    /// Studio puts a Decal or Texture on a SpecialMesh's mesh file (FileMesh
+    /// or Head) through the mesh's own UVs, whatever its Face. Brick and
+    /// Sphere keep it to the face, and a MeshPart ignores its SpecialMesh.
+    #[test]
+    fn decals_on_a_file_mesh_take_the_meshs_uvs() {
+        use rbx_dom_weak::types::{ContentId, Enum};
+        let on_mesh = |class: &str, mesh_type: Option<u32>| {
+            let mut part = InstanceBuilder::new(class);
+            for (decal, face) in [("Decal", 5), ("Texture", 1)] {
+                part.add_child(
+                    InstanceBuilder::new(decal)
+                        .with_property("Texture", ContentId::from("rbxassetid://3"))
+                        .with_property("Face", Enum::from_u32(face)),
+                );
+            }
+            if let Some(kind) = mesh_type {
+                part.add_child(
+                    InstanceBuilder::new("SpecialMesh")
+                        .with_property("MeshType", Enum::from_u32(kind))
+                        .with_property("MeshId", ContentId::from("rbxassetid://1")),
+                );
+            }
+            let r = part.referent();
+            let doc = Document::from_play_dom(WeakDom::new(InstanceBuilder::new("DataModel").with_child(part)), "decals".into());
+            let p = part_draw(&doc, doc.dom.get_by_ref(r).unwrap()).unwrap();
+            assert_eq!(p.decals.len(), 2, "{class} {mesh_type:?}");
+            p.decals.iter().map(|d| d.mesh_uvs).collect::<Vec<_>>()
+        };
+        for kind in [0, 5] {
+            assert_eq!(on_mesh("Part", Some(kind)), [true, true], "MeshType {kind}");
+        }
+        for (class, kind) in [("Part", None), ("Part", Some(3)), ("Part", Some(6)), ("MeshPart", None), ("MeshPart", Some(5))] {
+            assert_eq!(on_mesh(class, kind), [false, false], "{class} {kind:?}");
+        }
+    }
+
     /// A SpecialMesh file mesh is placed by its own origin, as Studio does.
     #[test]
     fn file_mesh_is_placed_by_its_origin() {
@@ -4192,6 +4299,53 @@ mod tests {
         doc.set_prop_live(part, rbx_dom_weak::ustr("CollisionFidelity"), Variant::Enum(Enum::from_u32(1)));
         scene.sync(&mut doc);
         assert_eq!(scene.take_changes().changed, vec![part]);
+    }
+
+    /// A SurfaceAppearance whose glow changes and stays lit keeps its images:
+    /// the part is restyled. Lighting up or going out picks another
+    /// composite: re-read. Either way the scene holds what a fresh read does.
+    #[test]
+    fn a_glow_that_stays_lit_restyles_the_part() {
+        use rbx_dom_weak::types::Color3;
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let part = doc.insert(ws, InstanceBuilder::new("MeshPart").with_property("MeshId", Variant::String("rbxassetid://2".into())));
+        let sa = doc.insert(
+            part,
+            InstanceBuilder::new("SurfaceAppearance")
+                .with_property("ColorMap", Variant::String("rbxassetid://3".into()))
+                .with_property("EmissiveMask", Variant::String("rbxassetid://4".into()))
+                .with_property("EmissiveStrength", Variant::Float32(1.0)),
+        );
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+        let strength = |v: f32| ("EmissiveStrength", Variant::Float32(v));
+        let tint = |v: f32| ("EmissiveTint", Variant::Color3(Color3::new(v, v, v)));
+        let steps = [
+            (strength(2.5), true),
+            (tint(0.5), true),
+            (strength(0.0), false),
+            (strength(3.0), false),
+            (tint(0.0), false),
+            (tint(1.0), false),
+            (strength(0.001), true),
+        ];
+        for ((name, v), light) in steps {
+            doc.set_prop_live(sa, rbx_dom_weak::ustr(name), v.clone());
+            scene.sync(&mut doc);
+            let c = scene.take_changes();
+            let (restyled, changed) = if light { (vec![part], vec![]) } else { (vec![], vec![part]) };
+            assert_eq!((c.restyled, c.changed), (restyled, changed), "{name} = {v:?}");
+            let mut fresh = Scene::default();
+            fresh.sync(&mut doc);
+            assert!(scene_part_same_visual(scene.get(part).unwrap(), fresh.get(part).unwrap()), "{name} = {v:?}");
+        }
+        // Written with the value it already had.
+        doc.set_prop_live(sa, rbx_dom_weak::ustr("EmissiveStrength"), Variant::Float32(0.001));
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        assert!(c.restyled.is_empty() && c.changed.is_empty());
     }
 
     #[test]

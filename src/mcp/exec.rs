@@ -27,7 +27,7 @@ pub(super) fn req<'a>(a: &'a J, k: &str) -> R<&'a str> {
     s(a, k).ok_or_else(|| format!("missing \"{k}\" (a string)"))
 }
 
-fn num(a: &J, k: &str) -> Option<f64> {
+pub(super) fn num(a: &J, k: &str) -> Option<f64> {
     a.get(k).and_then(|v| v.as_f64())
 }
 
@@ -61,6 +61,39 @@ fn class_exists(class: &str) -> bool {
     rustudio_core::doc::db().classes.contains_key(class)
 }
 
+/// How long a shot waits for the view to be drawn, then to load.
+const VIEW_WAIT: Duration = Duration::from_secs(if cfg!(target_arch = "wasm32") { 12 } else { 20 });
+pub(crate) const NOT_DRAWN: &str = "The 3D view isn't being drawn, so there is no new picture of it: the window is hidden or minimised, or another tab is in front of the 3D view. Show the view and retry.";
+
+/// Counts the pictures really drawn on the view in front. `Game::frame_no`
+/// won't do: a hidden window's ticks, and frames with another tab over the
+/// view, count in it.
+pub(crate) struct DrawnViews {
+    /// The last picture: whose (None: the main view), a number that changes
+    /// when it is drawn again, and its size.
+    last: Option<(Option<u64>, u64, [u32; 2])>,
+    count: u64,
+    /// `Game::frame_no` when it was seen.
+    frame: u64,
+    /// When it was seen, or a new one last asked for.
+    at: Instant,
+}
+
+impl Default for DrawnViews {
+    fn default() -> Self {
+        DrawnViews { last: None, count: 0, frame: 0, at: Instant::now() }
+    }
+}
+
+impl DrawnViews {
+    /// `stamp` is None when the view isn't drawn.
+    fn tick(&mut self, stamp: Option<(Option<u64>, u64, [u32; 2])>, frame: u64) {
+        if stamp.is_some() && stamp != self.last {
+            *self = DrawnViews { last: stamp, count: self.count + 1, frame, at: Instant::now() };
+        }
+    }
+}
+
 impl Editor {
     pub(crate) fn mcp_call(&mut self, ctx: &egui::Context, tool: &str, a: &J) -> Step {
         let r: R<Step> = match tool {
@@ -81,12 +114,14 @@ impl Editor {
                     requested: false,
                     settled: false,
                     asked: Instant::now(),
-                    after: self.game.frame_no,
+                    after: self.mcp_views_asked(),
+                    aimed: false,
                     #[cfg(target_arch = "wasm32")]
                     readback: None,
                 },
                 Duration::from_secs(40),
             )),
+            "record_view" => self.mcp_record_view(a),
             #[cfg(not(target_arch = "wasm32"))]
             "list_plugins" => Ok(ToolResult::json(&self.plugins.result_json()).into()),
             "team_create_status" => {
@@ -133,7 +168,8 @@ impl Editor {
                         requested: false,
                         settled: false,
                         asked: Instant::now(),
-                        after: self.game.frame_no,
+                        after: self.mcp_views_asked(),
+                        aimed: true,
                         #[cfg(target_arch = "wasm32")]
                         readback: None,
                     },
@@ -1141,7 +1177,7 @@ impl Editor {
             }
             m => return Err(format!("mode must be play, run, or server_clients (not {m:?})")),
         };
-        self.start_run(t);
+        self.start_session(t);
         Ok(Step::Wait(Op::Play { want: true }, Duration::from_secs(120)))
     }
 
@@ -1180,10 +1216,33 @@ impl Editor {
         starting || held
     }
 
+    /// Whose view the person has in front in Play. The desktop's docked client
+    /// is in front while `datamodel` (what get_tree reads) stays the server's.
+    pub(super) fn mcp_view(&self) -> Option<&'static str> {
+        self.game.play.as_ref()?;
+        Some(if self.game.focused_play_client().is_some() { "client" } else { "server" })
+    }
+
+    /// Whether Play shows what it settles on. It runs before the local player
+    /// joins, and only then does its client come in front as Studio's; a
+    /// session where none does (all kicked) is answered as it is.
+    fn mcp_client_in_view(&self) -> bool {
+        /// Session seconds; an estimate, the join itself takes under 0.2.
+        const JOIN_LIMIT_S: f64 = 10.0;
+        self.game.play.as_ref().is_some_and(|p| {
+            p.mode != rustudio_engine::runtime::RunMode::Play
+                || p.multi_client
+                || !self.game.play_shows_client
+                || self.game.focused_play_client().is_some()
+                || p.time > JOIN_LIMIT_S
+        })
+    }
+
     fn mcp_play_state(&self) -> J {
         json!({
             "mode": self.mcp_mode(),
             "datamodel": self.mcp_datamodel(),
+            "view": self.mcp_view(),
             "sides": self.game.play_sides().iter().map(|s| format!("{s:?}").to_lowercase()).collect::<Vec<_>>(),
         })
     }
@@ -1401,18 +1460,21 @@ impl Editor {
         let (eye, at) = poses[0];
         self.aim_camera(eye, at);
         let wait = Duration::from_secs(60 + 3 * poses.len() as u64);
-        Ok(Step::Wait(Op::ShotPath { poses, dir, next: 0, after: self.game.frame_no }, wait))
+        Ok(Step::Wait(Op::ShotPath { poses, dir, next: 0, after: self.mcp_views_asked() }, wait))
     }
 
     /// One `shot_path` step: saves the pose on screen once it is drawn, then
     /// moves to the next; the summary when the last is saved.
     #[cfg(not(target_arch = "wasm32"))]
     fn mcp_poll_shot_path(&mut self, ctx: &egui::Context, poses: &[(glam::Vec3, glam::Vec3)], dir: &Path, next: &mut usize, after: &mut u64) -> Option<ToolResult> {
-        if self.app_suspended || self.game.frame_no < *after + 2 {
+        if self.app_suspended || !self.mcp_new_view(*after + 2) {
+            if !self.app_suspended && self.mcp.views.at.elapsed() > VIEW_WAIT {
+                return Some(ToolResult::error(format!("shot_path stopped after {next} of {} frames (saved in {}): {NOT_DRAWN}", poses.len(), dir.display())));
+            }
             ctx.request_repaint();
             return None;
         }
-        let frame = self.game.renderer.as_ref().zip(self.game.render_state.as_ref()).and_then(|(r, rs)| r.read_frame(rs));
+        let frame = self.mcp_read_view(|r, rs| r.read_frame(rs));
         let Some((w, h, mut rgba)) = frame else {
             return Some(ToolResult::error("The view's pixels couldn't be read back"));
         };
@@ -1427,11 +1489,12 @@ impl Editor {
         }
         *next += 1;
         if *next == poses.len() {
-            return Some(ToolResult::text(format!("{} frames of {w}x{h} saved to {}", poses.len(), dir.display())));
+            let note = self.mcp_client_camera_note().unwrap_or_default();
+            return Some(ToolResult::text(format!("{} frames of {w}x{h} saved to {}{note}", poses.len(), dir.display())));
         }
         let (eye, at) = poses[*next];
         self.aim_camera(eye, at);
-        *after = self.game.frame_no;
+        *after = self.mcp_views_asked();
         ctx.request_repaint();
         None
     }
@@ -1532,16 +1595,7 @@ impl Editor {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn mcp_upload_asset(&mut self, a: &J) -> R<Step> {
-        let file = path_arg(a, "file")?;
-        if !file.is_file() {
-            return Err(format!("{} doesn't exist or isn't a file", file.display()));
-        }
-        let mut item = crate::asset_manager::api::classify_import_file(&file).ok_or_else(|| {
-            format!(
-                "Unsupported file format for {} (supported: png, jpg, jpeg, bmp, tga, mp3, ogg, wav, flac, rbxm, rbxmx, fbx, obj, gltf, glb)",
-                file.display()
-            )
-        })?;
+        let mut item = super::upload_source::item(req(a, "file")?)?;
         if let Some(name) = s(a, "display_name").map(str::trim).filter(|n| !n.is_empty()) {
             item.display_name = name.to_string();
         }
@@ -1594,7 +1648,7 @@ impl Editor {
         std::thread::Builder::new()
             .name("rustudio-mcp-upload".into())
             .spawn(move || {
-                let res = crate::asset_manager::api::upload_import_item_ex(
+                let res = super::upload_source::upload(
                     &session,
                     &item,
                     group_id,
@@ -1658,7 +1712,7 @@ impl Editor {
                 let run_one = |sess: &rustudio_account::session::Session, idx: usize| -> BatchUploadEntry {
                     let (item, asset_id) = &jobs[idx];
                     let t0 = Instant::now();
-                    let result = crate::asset_manager::api::upload_import_item_ex(
+                    let result = super::upload_source::upload(
                         sess,
                         item,
                         group_id,
@@ -1705,7 +1759,7 @@ impl Editor {
                         }
                         let (item, asset_id) = &jobs[idx];
                         let t0 = Instant::now();
-                        let result = crate::asset_manager::api::upload_import_item_ex(
+                        let result = super::upload_source::upload(
                             &sess,
                             item,
                             group_id,
@@ -1941,16 +1995,21 @@ impl Editor {
                 Some(r)
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Op::Shot { save, requested, settled, asked, after } => self.mcp_poll_shot(ctx, save.clone(), requested, settled, *asked, *after),
+            Op::Shot { save, requested, settled, asked, after, aimed } => {
+                let shot = self.mcp_poll_shot(ctx, save.clone(), requested, settled, *asked, *after);
+                shot.map(|r| self.mcp_shot_note(r, *aimed))
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Op::ShotPath { poses, dir, next, after } => self.mcp_poll_shot_path(ctx, poses, dir, next, after),
             #[cfg(target_arch = "wasm32")]
-            Op::Shot { save, requested, settled, asked, after, readback } => {
-                self.mcp_poll_shot_web(ctx, save.clone(), requested, settled, *asked, *after, readback)
+            Op::Shot { save, requested, settled, asked, after, aimed, readback } => {
+                let shot = self.mcp_poll_shot_web(ctx, save.clone(), requested, settled, *asked, *after, readback);
+                shot.map(|r| self.mcp_shot_note(r, *aimed))
             }
+            Op::Record(rec) => self.mcp_poll_record(ctx, rec),
             Op::Play { want } => {
                 let playing = self.game.play.is_some();
-                if playing == *want && (!*want || !self.place_loading()) {
+                if playing == *want && (!*want || (!self.place_loading() && self.mcp_client_in_view())) {
                     let mut st = self.mcp_play_state();
                     st["output_errors"] = json!(self.mcp.output.lines.iter().rev().take(200).filter(|l| l.kind == "error").map(|l| l.text.clone()).take(10).collect::<Vec<_>>());
                     return Some(ToolResult::json(&st));
@@ -2233,6 +2292,11 @@ impl Editor {
             } else {
                 "The screenshot didn't come back"
             }),
+            Op::Record(_) => ToolResult::error(if self.app_suspended {
+                "The recording stopped because Rustudio is in the background; bring Rustudio to the foreground and retry"
+            } else {
+                "The recording didn't finish in time"
+            }),
             Op::Play { want: true } => ToolResult::error(format!("Play didn't start in 2 minutes ({}); read_output may say why", self.mcp_mode())),
             // Nothing steps the session (a hidden window that pauses Play), so
             // it can't see its own deadline: end it as a second Stop would.
@@ -2266,6 +2330,77 @@ impl Editor {
                 "Pixel inspect timed out waiting for the viewport frame"
             }),
         }
+    }
+
+    /// The client in front in Play when each has a view of its own (a tab or
+    /// a window): the focused one, or the one shown in place of the server
+    /// while the window itself has no focus.
+    pub(super) fn mcp_front_client(&self) -> Option<&rustudio_player::play::ClientWindowState> {
+        let play = self.game.play.as_ref().filter(|p| p.multi_window)?;
+        let shown = || self.ui.play_client_main_drawn.first().copied().filter(|_| !self.ui.play_server_drawn);
+        play.client_windows.get(self.game.focused_play_client().or_else(shown)?)
+    }
+
+    /// Whether the client in front still waits for meshes of its own.
+    pub(super) fn mcp_client_loading(&self) -> bool {
+        self.mcp_front_client().is_some_and(|c| !c.draw_cache.waiting.is_empty() || c.draw_cache.has_deferred())
+    }
+
+    /// Notes the picture on the view in front, when it is a new one.
+    fn mcp_views_tick(&mut self) {
+        let stamp = match self.mcp_front_client() {
+            Some(c) => Some((Some(c.client_id), c.painted_frames as u64, c.last_paint_size)),
+            None => self.hud.viewport_drawn.then_some((None, self.game.frame_no, [0; 2])),
+        };
+        self.mcp.views.tick(stamp, self.game.frame_no);
+    }
+
+    /// Starts waiting for new pictures of the view: how many there were.
+    fn mcp_views_asked(&mut self) -> u64 {
+        self.mcp_views_tick();
+        self.mcp.views.at = Instant::now();
+        self.mcp.views.count
+    }
+
+    /// Whether this frame drew the view in front, and `count` pictures of it
+    /// have been seen.
+    pub(crate) fn mcp_new_view(&mut self, count: u64) -> bool {
+        self.mcp_views_tick();
+        self.mcp.views.count >= count && self.mcp.views.frame == self.game.frame_no
+    }
+
+    /// Reads the view in front, as last drawn, with `read`.
+    pub(crate) fn mcp_read_view<T>(
+        &mut self,
+        read: impl FnOnce(&rustudio_render::render::Renderer, &egui_wgpu::RenderState) -> Option<T>,
+    ) -> Option<T> {
+        let slot = self.mcp_front_client().map(|c| c.client_id);
+        let (r, rs) = self.game.renderer.as_mut().zip(self.game.render_state.as_ref())?;
+        let Some(slot) = slot else { return read(r, rs) };
+        // A client's picture is in its own slot, the main one being the server's.
+        r.extra_viewport_size(slot)?;
+        // (the frame's commands are submitted before its buffers are swapped)
+        rustudio_render::render_thread::wait();
+        r.begin_extra_viewport(&rs.device, slot);
+        let out = read(r, rs);
+        r.end_extra_viewport(slot);
+        out
+    }
+
+    /// What `frame_shot` and `shot_path` say when a client is in front: its
+    /// camera is the game's, so theirs isn't the one in the picture.
+    fn mcp_client_camera_note(&self) -> Option<&'static str> {
+        (self.mcp_front_client().is_some() || self.mcp_view() == Some("client")).then_some(
+            " (this is the client's view, whose camera the game moves: the camera asked for only applies to the server's view; put that in front, or stop Play)",
+        )
+    }
+
+    fn mcp_shot_note(&self, mut r: ToolResult, aimed: bool) -> ToolResult {
+        let note = self.mcp_client_camera_note().filter(|_| aimed && !r.is_error);
+        if let (Some(note), Some(J::String(text))) = (note, r.content.last_mut().and_then(|c| c.get_mut("text"))) {
+            text.push_str(note);
+        }
+        r
     }
 
     fn mcp_inspect_pixel(&mut self, a: &J) -> R<Step> {
@@ -2304,6 +2439,19 @@ impl Editor {
         ))
     }
 
+    /// Whether everything in sight has loaded.
+    pub(super) fn mcp_view_ready(&self) -> bool {
+        self.game.viewport_rect.is_positive()
+            && !self.place_loading()
+            && self.game.draw_cache.waiting.is_empty()
+            && !self.game.draw_cache.has_deferred()
+            && !self.mcp_client_loading()
+            && rustudio_core::assets::content_queue_size() == 0
+            && !self.game.assets.busy()
+            && !self.game.textures.decoding()
+            && !self.game.materials_busy()
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn mcp_poll_shot(&mut self, ctx: &egui::Context, save: Option<PathBuf>, requested: &mut bool, settled: &mut bool, asked: Instant, after: u64) -> Option<ToolResult> {
         // Never submit GPU readback / screenshot commands while iOS or Android
@@ -2314,27 +2462,28 @@ impl Editor {
         if !*requested {
             // read_frame returns the last frame drawn: wait for two drawn after
             // the request, so a change made in the same call is in it.
-            if self.game.frame_no < after + 2 {
+            let new = self.mcp_new_view(after + 2);
+            if !new && self.mcp.views.at.elapsed() > VIEW_WAIT {
+                return Some(ToolResult::error(NOT_DRAWN));
+            }
+            let loading = self.mcp_client_loading();
+            if !new || (loading && asked.elapsed() < VIEW_WAIT) {
                 ctx.request_repaint();
                 return None;
             }
-            let ready = self.game.viewport_rect.is_positive()
-                && !self.place_loading()
-                && self.game.draw_cache.waiting.is_empty()
-                && !self.game.draw_cache.has_deferred()
-                && rustudio_core::assets::content_queue_size() == 0
-                && !self.game.assets.busy()
-                && !self.game.textures.decoding()
-                && !self.game.materials_busy();
+            let ready = self.mcp_view_ready();
             if !ready && asked.elapsed() < Duration::from_secs(20) {
                 ctx.request_repaint();
                 return None;
             }
             *requested = true;
-            *settled = ready;
-            let direct = self.game.renderer.as_ref().zip(self.game.render_state.as_ref()).and_then(|(r, rs)| r.read_frame(rs));
+            *settled = ready && !loading;
+            let direct = self.mcp_read_view(|r, rs| r.read_frame(rs));
             if let Some((w, h, rgba)) = direct {
                 return Some(shot_result(w, h, rgba, save.as_deref(), *settled));
+            }
+            if self.mcp_front_client().is_some() {
+                return Some(ToolResult::error("The client's view couldn't be read back"));
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
             return None;
@@ -2370,30 +2519,23 @@ impl Editor {
         readback: &mut Option<std::sync::mpsc::Receiver<Result<(u32, u32, Vec<u8>), String>>>,
     ) -> Option<ToolResult> {
         if !*requested {
-            if self.game.frame_no < after + 2 {
+            let new = self.mcp_new_view(after + 2);
+            if !new && self.mcp.views.at.elapsed() > VIEW_WAIT {
+                return Some(ToolResult::error(NOT_DRAWN));
+            }
+            let loading = self.mcp_client_loading();
+            if !new || (loading && asked.elapsed() < VIEW_WAIT) {
                 ctx.request_repaint();
                 return None;
             }
-            let ready = self.game.viewport_rect.is_positive()
-                && !self.place_loading()
-                && self.game.draw_cache.waiting.is_empty()
-                && !self.game.draw_cache.has_deferred()
-                && rustudio_core::assets::content_queue_size() == 0
-                && !self.game.assets.busy()
-                && !self.game.textures.decoding()
-                && !self.game.materials_busy();
+            let ready = self.mcp_view_ready();
             if !ready && asked.elapsed() < Duration::from_secs(12) {
                 ctx.request_repaint();
                 return None;
             }
             *requested = true;
-            *settled = ready;
-            let rx = self
-                .game
-                .renderer
-                .as_ref()
-                .zip(self.game.render_state.as_ref())
-                .and_then(|(r, rs)| r.read_frame_async(rs));
+            *settled = ready && !loading;
+            let rx = self.mcp_read_view(|r, rs| r.read_frame_async(rs));
             match rx {
                 Some(rx) => {
                     *readback = Some(rx);
@@ -2506,9 +2648,7 @@ fn collect_batch_upload_items(a: &J) -> R<(Vec<(crate::asset_manager::ImportItem
     let mut skipped = Vec::new();
     if has_dir {
         let dir = path_arg(a, "dir")?;
-        if !dir.is_dir() {
-            return Err(format!("{} doesn't exist or isn't a directory", dir.display()));
-        }
+        super::upload_source::check_dir(&dir)?;
         let recursive = flag(a, "recursive", false);
         let mut found = Vec::new();
         collect_dir_files(&dir, recursive, &mut found)?;
@@ -2526,15 +2666,9 @@ fn collect_batch_upload_items(a: &J) -> R<(Vec<(crate::asset_manager::ImportItem
             .ok_or("\"files\" must be an array of file paths or objects")?;
         for entry in arr {
             let (file, display_name, description, asset_type, asset_id) = match entry {
-                J::String(p) => {
-                    let pb = PathBuf::from(p);
-                    if !pb.is_absolute() {
-                        return Err(format!("{p:?} must be an absolute path"));
-                    }
-                    (pb, None, None, None, None)
-                }
+                J::String(p) => (p.as_str(), None, None, None, None),
                 J::Object(_) => {
-                    let pb = path_arg(entry, "file")?;
+                    let file = req(entry, "file")?;
                     let dn = s(entry, "display_name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
                     let desc = s(entry, "description").map(str::to_string);
                     let at = s(entry, "asset_type").map(str::to_string);
@@ -2542,19 +2676,11 @@ fn collect_batch_upload_items(a: &J) -> R<(Vec<(crate::asset_manager::ImportItem
                         None | Some(J::Null) => None,
                         Some(v) => Some(v.as_u64().filter(|&id| id > 0).ok_or("asset_id must be a positive integer")?),
                     };
-                    (pb, dn, desc, at, aid)
+                    (file, dn, desc, at, aid)
                 }
                 _ => return Err("Each entry in \"files\" must be a string path or an object with \"file\"".into()),
             };
-            if !file.is_file() {
-                return Err(format!("{} doesn't exist or isn't a file", file.display()));
-            }
-            let mut item = crate::asset_manager::api::classify_import_file(&file).ok_or_else(|| {
-                format!(
-                    "Unsupported file format for {} (supported: png, jpg, jpeg, bmp, tga, mp3, ogg, wav, flac, rbxm, rbxmx, fbx, obj, gltf, glb)",
-                    file.display()
-                )
-            })?;
+            let mut item = super::upload_source::item(file)?;
             if let Some(name) = display_name {
                 item.display_name = name;
             }
@@ -2782,6 +2908,57 @@ mod tests {
     }
 
     #[test]
+    fn uploads_take_data_uris_beside_paths() {
+        let (jobs, _) = super::collect_batch_upload_items(&json!({ "files": [
+            "data:image/png;base64,iVBORw0KGgo=",
+            { "file": "data:audio/ogg;base64,T2dnUw==", "display_name": "Bell" },
+            { "file": "https://example.com/gem.png", "display_name": "Gem" },
+        ] }))
+        .unwrap();
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs[0].0.bytes.as_deref().map(<[u8]>::len), Some(8));
+        assert_eq!((jobs[1].0.display_name.as_str(), jobs[1].0.asset_type), ("Bell", "Audio"));
+        assert_eq!((jobs[2].0.display_name.as_str(), &jobs[2].0.bytes), ("Gem", &None));
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        let mut error = |file: &str| match app.ed.mcp_call(&ctx, "upload_asset", &json!({ "file": file })) {
+            super::Step::Done(r) if r.is_error => r.summary(),
+            _ => panic!("{file}: expected a refusal"),
+        };
+        let missing = std::env::temp_dir().join("rustudio-nowhere-missing-gem.png");
+        let e = error(&missing.to_string_lossy());
+        assert!(e.contains("on the device rustudio runs on"), "{e}");
+        // Read, and stopped only by the missing account.
+        let e = error("data:image/png;base64,iVBORw0KGgo=");
+        assert!(e.contains("Not signed in"), "{e}");
+    }
+
+    /// `play` answers with the client in front, not with the server Play
+    /// shows for the moment before the player joins.
+    #[test]
+    fn play_answers_once_the_client_is_in_view() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        app.ed.game.fixed_dt = Some(1.0 / 60.0);
+        for (mode, view) in [("play", "client"), ("run", "server")] {
+            let super::Step::Wait(mut op, _) = app.ed.mcp_call(&ctx, "play", &json!({ "mode": mode })) else { panic!("expected a wait") };
+            let r = (0..120)
+                .find_map(|_| {
+                    let r = app.ed.mcp_poll(&mut op, &ctx);
+                    if r.is_none() {
+                        app.ed.play_tick(&ctx, 1.0 / 60.0);
+                    }
+                    r
+                })
+                .expect("play answered");
+            let st: serde_json::Value = serde_json::from_str(r.content[0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(st["view"], view, "{st}");
+            assert_eq!(st["datamodel"], format!("{mode} ({view} shown)"));
+            app.ed.stop_play();
+        }
+    }
+
+    #[test]
     fn mcp_get_bytecode_inline_filter_and_error() {
         let ctx = egui::Context::default();
         let app = crate::app::RustudioApp::new_in(
@@ -2899,6 +3076,88 @@ mod tests {
 
         let ok = app.ed.mcp_shot_path(&json!({ "poses": poses, "dir": dir.to_string_lossy(), "overwrite": true }));
         assert!(matches!(ok, Ok(Step::Wait(Op::ShotPath { .. }, _))), "expected ShotPath with overwrite=true");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A window with one Play client, whose tab covers the server's.
+    fn client_in_front(ctx: &egui::Context) -> crate::app::RustudioApp {
+        let mut app = crate::app::RustudioApp::new_in(ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        app.ed.game.fixed_dt = Some(1.0 / 60.0);
+        app.ed.start_play_multi(1);
+        let s = app.ed.game.play.as_mut().expect("play session");
+        s.multi_window = true;
+        s.client_windows = vec![rustudio_player::play::ClientWindowState::new(7, "Player1".into())];
+        s.focused_client = Some(0);
+        app
+    }
+
+    #[test]
+    fn the_view_in_front_is_the_clients_or_the_servers() {
+        let ctx = egui::Context::default();
+        let mut app = client_in_front(&ctx);
+        let ed = &mut app.ed;
+        let front = |ed: &crate::app::Editor| ed.mcp_front_client().map(|c| c.client_id);
+        assert_eq!(front(ed), Some(7));
+        assert!(ed.mcp_client_camera_note().is_some());
+        // The window lost the focus: the client is still what shows...
+        ed.game.play.as_mut().unwrap().focused_client = None;
+        ed.ui.play_client_main_drawn = vec![0];
+        ed.ui.play_server_drawn = false;
+        assert_eq!(front(ed), Some(7));
+        // ... unless the server's view is beside it.
+        ed.ui.play_server_drawn = true;
+        assert_eq!(front(ed), None);
+        assert!(ed.mcp_client_camera_note().is_none());
+        // One view for all (phones): it is the main one.
+        let s = ed.game.play.as_mut().unwrap();
+        (s.multi_window, s.focused_client) = (false, Some(0));
+        assert_eq!(front(ed), None);
+        ed.stop_play();
+        assert_eq!(front(ed), None);
+    }
+
+    #[test]
+    fn a_client_that_is_not_painted_has_no_new_view() {
+        let ctx = egui::Context::default();
+        let mut app = client_in_front(&ctx);
+        let ed = &mut app.ed;
+        let after = ed.mcp_views_asked();
+        // The server's frames go on behind it.
+        for _ in 0..5 {
+            ed.game.frame_no += 1;
+            ed.hud.viewport_drawn = true;
+            assert!(!ed.mcp_new_view(after + 1));
+        }
+        ed.game.frame_no += 1;
+        ed.game.play.as_mut().unwrap().client_windows[0].painted_frames += 1;
+        assert!(ed.mcp_new_view(after + 1));
+        ed.stop_play();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_hidden_window_gives_an_error_not_an_old_picture() {
+        use crate::mcp::Step;
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        let ed = &mut app.ed;
+        let dir = std::env::temp_dir().join(format!("rustudio-hidden-shot-test-{}", std::process::id()));
+        let path = json!({ "poses": [{ "position": [0, 10, 20], "look_at": [0, 0, 0] }], "dir": dir.to_string_lossy() });
+        for (tool, args) in [("screenshot", json!({})), ("frame_shot", json!({ "point": [0, 0, 0] })), ("shot_path", path)] {
+            // As a drawn frame, then as `hidden_tick`, leave them.
+            ed.game.frame_no += 1;
+            ed.hud.viewport_drawn = true;
+            let Step::Wait(mut op, _) = ed.mcp_call(&ctx, tool, &args) else { panic!("{tool} should wait") };
+            ed.hud.viewport_drawn = false;
+            for _ in 0..5 {
+                ed.game.frame_no += 1;
+                assert!(ed.mcp_poll(&mut op, &ctx).is_none(), "{tool}");
+            }
+            ed.mcp.views.at = super::Instant::now() - super::VIEW_WAIT - super::Duration::from_secs(1);
+            let r = ed.mcp_poll(&mut op, &ctx).expect("an answer");
+            assert!(r.is_error && r.content[0]["text"].as_str().unwrap().contains("isn't being drawn"), "{tool}: {:?}", r.content);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no picture saved");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

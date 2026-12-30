@@ -289,9 +289,7 @@ impl Painter {
                 log::warn!(
                     "Surface::configure failed ({first_err}); waiting for GPU idle before retry"
                 );
-                let _ = render_state
-                    .device
-                    .poll(wgpu::PollType::wait_indefinitely());
+                poll_device_for_surface_op(&render_state.device);
                 if let Some(err) = try_configure(&surface_state.surface) {
                     log::warn!(
                         target: "rustudio::gpu",
@@ -370,9 +368,7 @@ impl Painter {
         self.msaa_texture_view.remove(&viewport_id);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(render_state) = self.render_state.as_ref() {
-            let _ = render_state
-                .device
-                .poll(wgpu::PollType::wait_indefinitely());
+            poll_device_for_surface_op(&render_state.device);
         }
         drop(old_state);
 
@@ -458,7 +454,7 @@ impl Painter {
                 if let Some((fallback_backend, primary_name, fallback_name)) =
                     android_fallback_backend
                 {
-                    let primary_res: Result<(), crate::WgpuError> = match self
+                    let mut primary_res: Result<(), crate::WgpuError> = match self
                         .try_create_surface(Arc::clone(&window))
                     {
                         Ok(surface) => self.add_surface(surface, viewport_id, size).await,
@@ -476,6 +472,23 @@ impl Painter {
                         .surfaces
                         .get(&viewport_id)
                         .is_some_and(|s| s.needs_recreate);
+                    if primary_res.is_ok() && !configure_failed {
+                        if let (
+                            crate::WgpuSetup::CreateNew(setup),
+                            Some(rs),
+                        ) = (&self.config.wgpu_setup, self.render_state.as_ref())
+                        {
+                            if rs.adapter.get_info().backend == wgpu::Backend::Gl {
+                                if let Some(probe) = &setup.android_device_probe {
+                                    if let Err(err) = probe(&rs.adapter, &rs.device, &rs.queue) {
+                                        primary_res = Err(
+                                            crate::WgpuError::CustomNativeAdapterSelectionError(err),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if primary_res.is_ok() && !configure_failed {
                         if let Some(render_state) = self.render_state.as_ref() {
                             log::info!(
@@ -645,9 +658,7 @@ impl Painter {
             crate::prewarm::before_paint();
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(render_state) = self.render_state.as_ref() {
-                let _ = render_state
-                    .device
-                    .poll(wgpu::PollType::wait_indefinitely());
+                poll_device_for_surface_op(&render_state.device);
             }
             if viewport_id == ViewportId::ROOT {
                 log::warn!("No root window - clearing all surfaces");
@@ -1176,16 +1187,19 @@ impl Painter {
             return vsync_sec;
         }
 
-        if surface_state.width == 0 || surface_state.height == 0 {
-            let size = window.inner_size();
-            if size.width > 0 && size.height > 0 {
+        // rustudio: Reconcile swapchain dimensions against `window.inner_size()`
+        // so a missed or early resize event (e.g. Android landscape rotation)
+        // never leaves the swapchain stuck at stale portrait/landscape bounds.
+        let size = window.inner_size();
+        if size.width > 0 && size.height > 0 {
+            if surface_state.width != size.width || surface_state.height != size.height {
                 surface_state.width = size.width;
                 surface_state.height = size.height;
                 surface_state.needs_reconfigure = true;
-            } else {
-                self.context.request_repaint_of(viewport_id);
-                return vsync_sec;
             }
+        } else if surface_state.width == 0 || surface_state.height == 0 {
+            self.context.request_repaint_of(viewport_id);
+            return vsync_sec;
         }
 
         let mut encoder =
@@ -1546,9 +1560,7 @@ impl Painter {
             crate::prewarm::before_paint();
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(render_state) = self.render_state.as_ref() {
-                let _ = render_state
-                    .device
-                    .poll(wgpu::PollType::wait_indefinitely());
+                poll_device_for_surface_op(&render_state.device);
             }
         }
         self.surfaces.retain(|id, _| active_viewports.contains(id));
@@ -1561,6 +1573,20 @@ impl Painter {
     #[expect(clippy::needless_pass_by_ref_mut, clippy::unused_self)]
     pub fn destroy(&mut self) {
         // TODO(emilk): something here?
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn poll_device_for_surface_op(device: &wgpu::Device) {
+    #[cfg(target_os = "android")]
+    let poll_type = wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(std::time::Duration::from_millis(750)),
+    };
+    #[cfg(not(target_os = "android"))]
+    let poll_type = wgpu::PollType::wait_indefinitely();
+    if let Err(err) = device.poll(poll_type) {
+        log::warn!("wgpu device.poll during surface op returned: {err:?}");
     }
 }
 

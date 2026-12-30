@@ -318,9 +318,11 @@ pub const OPTS: &[Opt] = &[
     Opt { key: "detail", cat: "Performance", label: "Shading detail", desc: "Medium drops sky reflections and extra lighting work; Low also drops material maps, the light grid, local lights and multisample anti-aliasing (as Studio's lower quality levels do), keeping sun, shadow and ambient. The biggest saving on a weak graphics chip.", env: "RUSTUDIO_PERF_DETAIL", kind: OptKind::Choice(&[("high", "High"), ("medium", "Medium"), ("low", "Low")]) },
     Opt { key: "ssao", cat: "Performance", label: "Ambient occlusion", desc: "Darkens creases and corners. Off skips the screen-space pass, which costs several milliseconds a frame on a weak graphics chip.", env: "RUSTUDIO_PERF_SSAO", kind: OptKind::Choice(&[("on", "On"), ("off", "Off")]) },
     Opt { key: "shadows", cat: "Performance", label: "Shadow quality", desc: "Reduced draws smaller sun shadow tiles. Off also disables local light shadows.", env: "RUSTUDIO_PERF_SHADOWS", kind: OptKind::Choice(&[("full", "Full"), ("reduced", "Reduced"), ("off", "Off")]) },
-    Opt { key: "grass", cat: "Performance", label: "Grass detail", desc: "Reduced grows fewer blades over a shorter distance.", env: "RUSTUDIO_PERF_GRASS", kind: OptKind::Choice(&[("full", "Full"), ("reduced", "Reduced"), ("off", "Off")]) },
+    Opt { key: "grass", cat: "Performance", label: "Grass detail", desc: "Preview only. To change grass for players, set Decoration on Workspace.Terrain and publish.", env: "RUSTUDIO_PERF_GRASS", kind: OptKind::Choice(&[("full", "Full"), ("reduced", "Reduced"), ("off", "Off")]) },
     Opt { key: "bloom", cat: "Performance", label: "Glow effects", desc: "Controls the bloom glow around bright surfaces.", env: "RUSTUDIO_PERF_BLOOM", kind: OptKind::Choice(&[("on", "On"), ("off", "Off")]) },
     Opt { key: "fps", cat: "Performance", label: "Editor frame limit", desc: "Limits scheduled editor and playtest redraws. Display refresh matches your monitor; Unlimited runs uncapped with Low latency presentation. Input and window changes can redraw immediately.", env: "RUSTUDIO_PERF_FPS", kind: OptKind::Choice(FPS_PRESETS) },
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    Opt { key: "fps_when_hot", cat: "Performance", label: "Frame limit when hot", desc: "30 FPS while the device reports that it is too hot, so it can cool down. Same as usual keeps the editor frame limit; the device may still slow down by itself.", env: "RUSTUDIO_PERF_FPS_WHEN_HOT", kind: OptKind::Choice(&[("30", "30 FPS"), ("usual", "Same as usual")]) },
     Opt { key: "present", cat: "Performance", label: "Presentation", desc: "Low latency shows each finished frame at the next screen refresh without waiting for one, like Studio, and paces redraws to the frame limit (the screen's refresh rate on Display refresh, or uncapped on Unlimited). Wait for vsync blocks each frame on the refresh. Applies after a restart.", env: "RUSTUDIO_PERF_PRESENT", kind: OptKind::Choice(&[("mailbox", "Low latency"), ("fifo", "Wait for vsync")]) },
     Opt { key: "idle", cat: "Performance", label: "Idle grass animation", desc: "Pauses grass animation redraws while the editor is idle.", env: "RUSTUDIO_PERF_IDLE", kind: OptKind::Choice(&[("animate", "Animate"), ("pause", "Pause when idle")]) },
     Opt { key: "background", cat: "Performance", label: "Hidden window", desc: "Keeps a running playtest and Team Create going while the window is on another workspace or minimized, without drawing (as Studio does behind other windows). Pause freezes them until the window shows again.", env: "RUSTUDIO_PERF_BACKGROUND", kind: OptKind::Choice(&[("run", "Keep running"), ("pause", "Pause")]) },
@@ -363,12 +365,76 @@ pub const OPTS: &[Opt] = &[
         kind: OptKind::Bool,
     },
     Opt {
+        key: "arrow_key_camera_rotate",
+        cat: "Camera",
+        label: "Arrow keys rotate camera",
+        desc: "Rotates the editor viewport camera with the arrow keys in Edit mode (Left/Right yaw, Up/Down pitch; hold Shift for finer control). Yields to Explorer, text inputs, and selected ScreenGui nudging.",
+        env: "RUSTUDIO_ARROW_KEY_CAMERA_ROTATE",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "arrow_key_camera_rotate_playtest",
+        cat: "Camera",
+        label: "Playtest arrow keys rotate camera",
+        desc: "Rotates the viewport camera with the arrow keys during Playtest (Run mode and Server view). Separate from Edit mode; Client gameplay keeps its own controls.",
+        env: "RUSTUDIO_ARROW_KEY_CAMERA_ROTATE_PLAYTEST",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "arrow_key_camera_snap",
+        cat: "Camera",
+        label: "Snap arrow-key camera rotation",
+        desc: "Snaps viewport camera rotation by a fixed angle per arrow-key press instead of rotating smoothly. A quick tap always snaps once.",
+        env: "RUSTUDIO_ARROW_KEY_CAMERA_SNAP",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "arrow_key_camera_snap_degrees",
+        cat: "Camera",
+        label: "Arrow-key camera snap angle",
+        desc: "Angle in degrees for each snapped arrow-key camera turn (1°–180°, default 15°).",
+        env: "RUSTUDIO_ARROW_KEY_CAMERA_SNAP_DEGREES",
+        kind: OptKind::Float {
+            default: ARROW_CAMERA_SNAP_DEG_DEFAULT,
+            min: ARROW_CAMERA_SNAP_DEG_MIN,
+            max: ARROW_CAMERA_SNAP_DEG_MAX,
+            slider_min: 1.0,
+            slider_max: 90.0,
+            log: false,
+        },
+    },
+    Opt {
+        key: "arrow_key_camera_snap_hold",
+        cat: "Camera",
+        label: "Hold arrow key for continuous snapping",
+        desc: "When snapping is on, holding an arrow key repeats snapped turns after a short hold delay so a quick tap never snaps more than once.",
+        env: "RUSTUDIO_ARROW_KEY_CAMERA_SNAP_HOLD",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "hide_ai_features",
+        cat: "Interface",
+        label: "Hide AI features",
+        desc: "Hide the Assistant and AI generators and turn off Code Assist in both layouts. Luau autocomplete stays available.",
+        env: "RUSTUDIO_HIDE_AI_FEATURES",
+        kind: OptKind::Bool,
+    },
+    Opt {
         key: "rotation_lock",
         cat: "Interface",
         label: "Rotation lock",
         desc: "Controls screen orientation on mobile devices. Off (Auto) rotates freely; Locked (Current) freezes the current rotation; Landscape and Portrait lock to that orientation.",
         env: "RUSTUDIO_ROTATION_LOCK",
         kind: OptKind::Choice(ROTATION_LOCK_MODES),
+    },
+    #[cfg(target_os = "android")]
+    Opt {
+        key: "keep_mouse_in_app",
+        cat: "Interface",
+        label: "Keep mouse in app",
+        desc: "Keep a connected mouse inside Rustudio while editing and playing. Touch the screen to release it. Move the mouse to resume.",
+        env: "RUSTUDIO_KEEP_MOUSE_IN_APP",
+        kind: OptKind::Bool,
     },
     Opt {
         key: "virtual_mouse",
@@ -463,6 +529,15 @@ pub const OPTS: &[Opt] = &[
         env: "",
         kind: OptKind::Action { button: "Reset Position & Size" },
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    Opt {
+        key: "luau_analysis",
+        cat: "Script Editor",
+        label: "Advanced Luau analysis",
+        desc: "Use Luau for type checking, hover types and member suggestions. Turn off to reduce memory use. Basic diagnostics and autocomplete stay available.",
+        env: "RUSTUDIO_LUAU_ANALYSIS",
+        kind: OptKind::Bool,
+    },
     Opt {
         key: "solver",
         cat: "Physics",
@@ -519,11 +594,28 @@ pub const OPTS: &[Opt] = &[
         env: "RUSTUDIO_TEAM_CREATE_READ_ONLY",
         kind: OptKind::Bool,
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    Opt {
+        key: "microphone",
+        cat: "Privacy",
+        label: "Microphone",
+        desc: "Whether places you play may use your microphone, for voice chat and voice commands. It is only open during Play while a place has a voice for you that isn't muted, and a button over the game shows it and mutes it. Your voice goes to the other players in your rustudio session. It goes to Roblox only from a place you also allow to use speech-to-text (Roblox speech services, below).",
+        env: "RUSTUDIO_MICROPHONE",
+        kind: OptKind::Choice(&[("ask", "Ask the first time"), ("allow", "Allow"), ("deny", "Don't allow")]),
+    },
+    Opt {
+        key: "playtest_disable_undo",
+        cat: "Play",
+        label: "Disable undo/redo shortcuts in playtests",
+        desc: "While you play, the keys for Undo and Redo go only to the game, so crouching with Ctrl while walking doesn't undo anything (Ctrl+Z walks forward on an AZERTY keyboard). Off: they undo and redo changes in the playtest. The Edit menu and text fields always work. Applies immediately.",
+        env: "RUSTUDIO_PLAYTEST_DISABLE_UNDO",
+        kind: OptKind::Bool,
+    },
     Opt {
         key: "core_scripts",
         cat: "Play",
         label: "Roblox's CoreScripts",
-        desc: "Play runs Roblox's own CoreScripts and CorePackages from Studio's data model patch (in-game chat, top bar, player list and escape menu) when installed, falling back to rustudio's built-in UI when absent or turned off. Next Play.",
+        desc: "Play runs Roblox's own CoreScripts and CorePackages from Studio's data model patch (in-game chat, top bar, player list and escape menu) when installed, falling back to rustudio's built-in UI when absent or turned off. Defaults off on 2 GB iOS devices to stay within Jetsam memory limits. Next Play.",
         env: "RUSTUDIO_CORE_SCRIPTS",
         kind: OptKind::Bool,
     },
@@ -624,6 +716,14 @@ pub const OPTS: &[Opt] = &[
         kind: OptKind::Choice(CURSOR_STYLES),
     },
     Opt {
+        key: "script_bottom_toolbar",
+        cat: "Script Editor",
+        label: "Touch bottom toolbar",
+        desc: "Show the quick-action and Luau snippet bar (Undo/Redo, Tab, brackets, local/end, Copy/Cut/Paste, Hide Keyboard) at the bottom of the Script Editor on touch devices and Mobile UI.",
+        env: "RUSTUDIO_SCRIPT_BOTTOM_TOOLBAR",
+        kind: OptKind::Bool,
+    },
+    Opt {
         key: "addon_ui_theme",
         cat: "Addons",
         label: "UI theme",
@@ -663,6 +763,24 @@ pub const OPTS: &[Opt] = &[
         env: "RUSTUDIO_KEYMAP",
         kind: OptKind::KeymapPreset,
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    Opt {
+        key: "text_to_speech",
+        cat: "Roblox speech services",
+        label: "Text-to-speech",
+        desc: "AudioTextToSpeech objects send their text to Roblox, under your account, and play the speech it returns. Off: they stay silent.",
+        env: "RUSTUDIO_TEXT_TO_SPEECH",
+        kind: OptKind::Bool,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    Opt {
+        key: "speech_to_text",
+        cat: "Roblox speech services",
+        label: "Speech-to-text",
+        desc: "AudioSpeechToText objects send sound from the place, which can include your voice, to Roblox under your account. Each place has to ask you first; your answers are listed below.",
+        env: "RUSTUDIO_SPEECH_TO_TEXT",
+        kind: OptKind::Choice(&[("ask", "Ask for each place"), ("off", "Off")]),
+    },
     Opt {
         key: "project_any_path",
         cat: "Projects",
@@ -677,14 +795,6 @@ pub const OPTS: &[Opt] = &[
         label: "Debug logging",
         desc: "Records extra diagnostic lines for Help > Send Debug Report. Off by default; on Desktop nothing is sent until you click Send Report.",
         env: "RUSTUDIO_DEBUG_LOGGING",
-        kind: OptKind::Bool,
-    },
-    Opt {
-        key: "update_check",
-        cat: "Updates",
-        label: "Check for updates on start",
-        desc: "Looks for a newer rustudio release on GitHub when rustudio starts. Takes effect at the next start.",
-        env: "RUSTUDIO_NO_UPDATE_CHECK",
         kind: OptKind::Bool,
     },
 ];
@@ -760,6 +870,85 @@ pub fn init(persist: bool) {
     }
 }
 
+static HIDE_AI_FEATURES_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=false, 2=true
+static ARROW_KEY_CAMERA_ROTATE_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=false, 2=true
+static ARROW_KEY_CAMERA_ROTATE_PLAYTEST_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=false, 2=true
+static ARROW_KEY_CAMERA_SNAP_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=false, 2=true
+static ARROW_KEY_CAMERA_SNAP_HOLD_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=false, 2=true
+#[cfg(not(target_arch = "wasm32"))]
+static LUAU_ANALYSIS_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=false, 2=true
+static SCRIPT_BOTTOM_TOOLBAR_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=false, 2=true
+static PLAYTEST_DISABLE_UNDO_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=false, 2=true
+#[cfg(target_os = "android")]
+static KEEP_MOUSE_IN_APP_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=false, 2=true
+
+fn store_cached_bool(cell: &AtomicU8, v: bool) {
+    cell.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+fn cached_bool(cell: &AtomicU8, env_name: &str, key: &str, default: bool) -> bool {
+    match cell.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let v = resolve_bool_opt(env(env_name).as_deref(), saved(key).as_ref(), default);
+            store_cached_bool(cell, v);
+            v
+        }
+    }
+}
+
+fn sync_cached_bool_flag(key: &str, saved: Option<&Value>) {
+    match key {
+        "hide_ai_features" => store_cached_bool(
+            &HIDE_AI_FEATURES_CACHE,
+            resolve_bool_off_default(env("RUSTUDIO_HIDE_AI_FEATURES").as_deref(), saved),
+        ),
+        "arrow_key_camera_rotate" => store_cached_bool(
+            &ARROW_KEY_CAMERA_ROTATE_CACHE,
+            resolve_bool_off_default(env("RUSTUDIO_ARROW_KEY_CAMERA_ROTATE").as_deref(), saved),
+        ),
+        "arrow_key_camera_rotate_playtest" => store_cached_bool(
+            &ARROW_KEY_CAMERA_ROTATE_PLAYTEST_CACHE,
+            resolve_bool_off_default(
+                env("RUSTUDIO_ARROW_KEY_CAMERA_ROTATE_PLAYTEST").as_deref(),
+                saved,
+            ),
+        ),
+        "arrow_key_camera_snap" => store_cached_bool(
+            &ARROW_KEY_CAMERA_SNAP_CACHE,
+            resolve_bool_off_default(env("RUSTUDIO_ARROW_KEY_CAMERA_SNAP").as_deref(), saved),
+        ),
+        "arrow_key_camera_snap_hold" => store_cached_bool(
+            &ARROW_KEY_CAMERA_SNAP_HOLD_CACHE,
+            resolve_bool_on_default(env("RUSTUDIO_ARROW_KEY_CAMERA_SNAP_HOLD").as_deref(), saved),
+        ),
+        #[cfg(not(target_arch = "wasm32"))]
+        "luau_analysis" => store_cached_bool(
+            &LUAU_ANALYSIS_CACHE,
+            resolve_bool_on_default(env("RUSTUDIO_LUAU_ANALYSIS").as_deref(), saved),
+        ),
+        "script_bottom_toolbar" => store_cached_bool(
+            &SCRIPT_BOTTOM_TOOLBAR_CACHE,
+            resolve_bool_on_default(env("RUSTUDIO_SCRIPT_BOTTOM_TOOLBAR").as_deref(), saved),
+        ),
+        "playtest_disable_undo" => store_cached_bool(
+            &PLAYTEST_DISABLE_UNDO_CACHE,
+            resolve_bool_on_default(env("RUSTUDIO_PLAYTEST_DISABLE_UNDO").as_deref(), saved),
+        ),
+        #[cfg(target_os = "android")]
+        "keep_mouse_in_app" => store_cached_bool(
+            &KEEP_MOUSE_IN_APP_CACHE,
+            resolve_bool_opt(
+                env("RUSTUDIO_KEEP_MOUSE_IN_APP").as_deref(),
+                saved,
+                bool_default("keep_mouse_in_app"),
+            ),
+        ),
+        _ => {}
+    }
+}
+
 fn sync_cached_ui_flags(vals: &serde_json::Map<String, Value>) {
     if let Some(b) = vals.get("mobile_ui").and_then(Value::as_bool) {
         MOBILE_UI_OVERRIDE.store(if b { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
@@ -770,6 +959,23 @@ fn sync_cached_ui_flags(vals: &serde_json::Map<String, Value>) {
     if let Some(b) = vals.get("classic_thumbstick").and_then(Value::as_bool) {
         CLASSIC_THUMBSTICK_OVERRIDE.store(if b { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
     }
+    sync_cached_bool_flag("hide_ai_features", vals.get("hide_ai_features"));
+    sync_cached_bool_flag("arrow_key_camera_rotate", vals.get("arrow_key_camera_rotate"));
+    sync_cached_bool_flag(
+        "arrow_key_camera_rotate_playtest",
+        vals.get("arrow_key_camera_rotate_playtest"),
+    );
+    sync_cached_bool_flag("arrow_key_camera_snap", vals.get("arrow_key_camera_snap"));
+    sync_cached_bool_flag(
+        "arrow_key_camera_snap_hold",
+        vals.get("arrow_key_camera_snap_hold"),
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    sync_cached_bool_flag("luau_analysis", vals.get("luau_analysis"));
+    sync_cached_bool_flag("script_bottom_toolbar", vals.get("script_bottom_toolbar"));
+    sync_cached_bool_flag("playtest_disable_undo", vals.get("playtest_disable_undo"));
+    #[cfg(target_os = "android")]
+    sync_cached_bool_flag("keep_mouse_in_app", vals.get("keep_mouse_in_app"));
     if let Some(v) = vals.get("fly_gizmos") {
         if let Ok(parsed) = serde_json::from_value::<FlyGizmosSettings>(v.clone()) {
             if let Ok(mut guard) = fly_gizmos_lock().write() {
@@ -803,6 +1009,7 @@ pub fn set(key: &str, v: Option<Value>) {
         Some(v) => vals.insert(key.to_string(), v.clone()).as_ref() != Some(&v),
         None => vals.remove(key).is_some(),
     };
+    sync_cached_bool_flag(key, vals.get(key));
     if changed {
         s.dirty = Some(Instant::now());
     }
@@ -854,6 +1061,33 @@ fn env(name: &str) -> Option<String> {
 pub const CAMERA_SENSITIVITY_DEFAULT: f32 = 1.0;
 pub const CAMERA_SENSITIVITY_MIN: f32 = 0.01;
 pub const CAMERA_SENSITIVITY_MAX: f32 = 10.0;
+pub const ARROW_CAMERA_SNAP_DEG_DEFAULT: f32 = 15.0;
+pub const ARROW_CAMERA_SNAP_DEG_MIN: f32 = 1.0;
+pub const ARROW_CAMERA_SNAP_DEG_MAX: f32 = 180.0;
+
+/// Parses a positive angle in degrees ("15", "15°", "22.5 deg") clamped to `[min, max]`.
+pub fn parse_degrees(raw: &str, min: f32, max: f32) -> Option<f32> {
+    let t = raw
+        .trim()
+        .trim_end_matches("deg")
+        .trim_end_matches("DEG")
+        .trim_end_matches('°')
+        .trim();
+    if t.is_empty() {
+        return None;
+    }
+    let val = t.parse::<f32>().ok()?;
+    (val.is_finite() && val > 0.0).then(|| val.clamp(min, max))
+}
+
+pub fn format_degrees(v: f32) -> String {
+    let rounded = (v * 10.0).round() / 10.0;
+    if (rounded - rounded.round()).abs() < 1e-4 {
+        format!("{}°", rounded.round() as i32)
+    } else {
+        format!("{rounded:.1}°")
+    }
+}
 
 /// Parses a positive numeric multiplier ("0.25", "0.25x", "25%") clamped to `[min, max]`.
 pub fn parse_float(raw: &str, min: f32, max: f32) -> Option<f32> {
@@ -905,6 +1139,28 @@ pub fn resolve_bool_off_default(env: Option<&str>, saved: Option<&Value>) -> boo
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub fn luau_analysis() -> bool {
+    cached_bool(&LUAU_ANALYSIS_CACHE, "RUSTUDIO_LUAU_ANALYSIS", "luau_analysis", true)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn luau_analysis() -> bool {
+    false
+}
+
+/// Show the quick-action and Luau snippet toolbar at the bottom of the Script
+/// Editor on touch devices and Mobile UI (`RUSTUDIO_SCRIPT_BOTTOM_TOOLBAR`,
+/// then saved, then `true`).
+pub fn script_bottom_toolbar() -> bool {
+    cached_bool(
+        &SCRIPT_BOTTOM_TOOLBAR_CACHE,
+        "RUSTUDIO_SCRIPT_BOTTOM_TOOLBAR",
+        "script_bottom_toolbar",
+        true,
+    )
+}
+
 pub fn resolve_bool_on_default(env: Option<&str>, saved: Option<&Value>) -> bool {
     match env {
         Some(v) => {
@@ -939,12 +1195,89 @@ pub fn play_mouse_sensitivity() -> f32 {
     )
 }
 
+/// Hide built-in AI surfaces and stop their background workers in both layouts.
+pub fn hide_ai_features() -> bool {
+    cached_bool(&HIDE_AI_FEATURES_CACHE, "RUSTUDIO_HIDE_AI_FEATURES", "hide_ai_features", false)
+}
+
 /// Invert vertical camera look in the editor viewport (`RUSTUDIO_CAMERA_INVERT_Y`,
 /// then saved, then `false`).
 pub fn camera_invert_y() -> bool {
     resolve_bool_off_default(
         env("RUSTUDIO_CAMERA_INVERT_Y").as_deref(),
         saved("camera_invert_y").as_ref(),
+    )
+}
+
+/// Rotate the editor viewport camera with arrow keys in Edit mode
+/// (`RUSTUDIO_ARROW_KEY_CAMERA_ROTATE`, then saved, then `false`).
+pub fn arrow_key_camera_rotate() -> bool {
+    cached_bool(
+        &ARROW_KEY_CAMERA_ROTATE_CACHE,
+        "RUSTUDIO_ARROW_KEY_CAMERA_ROTATE",
+        "arrow_key_camera_rotate",
+        false,
+    )
+}
+
+/// Undo and Redo have no shortcuts during a playtest
+/// (`RUSTUDIO_PLAYTEST_DISABLE_UNDO`, then saved, then `true`).
+pub fn playtest_disable_undo() -> bool {
+    cached_bool(&PLAYTEST_DISABLE_UNDO_CACHE, "RUSTUDIO_PLAYTEST_DISABLE_UNDO", "playtest_disable_undo", true)
+}
+
+/// Rotate the viewport camera with arrow keys during Playtest (Run mode and
+/// Server view; `RUSTUDIO_ARROW_KEY_CAMERA_ROTATE_PLAYTEST`, then saved, then `false`).
+pub fn arrow_key_camera_rotate_playtest() -> bool {
+    cached_bool(
+        &ARROW_KEY_CAMERA_ROTATE_PLAYTEST_CACHE,
+        "RUSTUDIO_ARROW_KEY_CAMERA_ROTATE_PLAYTEST",
+        "arrow_key_camera_rotate_playtest",
+        false,
+    )
+}
+
+/// Snap arrow-key camera turns by a fixed angle instead of rotating smoothly
+/// (`RUSTUDIO_ARROW_KEY_CAMERA_SNAP`, then saved, then `false`).
+pub fn arrow_key_camera_snap() -> bool {
+    cached_bool(
+        &ARROW_KEY_CAMERA_SNAP_CACHE,
+        "RUSTUDIO_ARROW_KEY_CAMERA_SNAP",
+        "arrow_key_camera_snap",
+        false,
+    )
+}
+
+/// Angle in degrees for each snapped arrow-key camera turn
+/// (`RUSTUDIO_ARROW_KEY_CAMERA_SNAP_DEGREES`, then saved, then `15.0`).
+pub fn arrow_key_camera_snap_degrees() -> f32 {
+    if let Some(raw) = env("RUSTUDIO_ARROW_KEY_CAMERA_SNAP_DEGREES") {
+        return parse_degrees(&raw, ARROW_CAMERA_SNAP_DEG_MIN, ARROW_CAMERA_SNAP_DEG_MAX)
+            .unwrap_or(ARROW_CAMERA_SNAP_DEG_DEFAULT);
+    }
+    if let Some(v) = saved("arrow_key_camera_snap_degrees") {
+        if let Some(n) = v.as_f64() {
+            let f = n as f32;
+            if f.is_finite() && f > 0.0 {
+                return f.clamp(ARROW_CAMERA_SNAP_DEG_MIN, ARROW_CAMERA_SNAP_DEG_MAX);
+            }
+        } else if let Some(s) = v.as_str() {
+            if let Some(f) = parse_degrees(s, ARROW_CAMERA_SNAP_DEG_MIN, ARROW_CAMERA_SNAP_DEG_MAX) {
+                return f;
+            }
+        }
+    }
+    ARROW_CAMERA_SNAP_DEG_DEFAULT
+}
+
+/// Repeat snapped arrow-key camera turns while held past the initial hold delay
+/// (`RUSTUDIO_ARROW_KEY_CAMERA_SNAP_HOLD`, then saved, then `true`).
+pub fn arrow_key_camera_snap_hold() -> bool {
+    cached_bool(
+        &ARROW_KEY_CAMERA_SNAP_HOLD_CACHE,
+        "RUSTUDIO_ARROW_KEY_CAMERA_SNAP_HOLD",
+        "arrow_key_camera_snap_hold",
+        true,
     )
 }
 
@@ -1107,12 +1440,6 @@ pub fn classic_death_sound_use() -> bool {
     env("RUSTUDIO_NO_STUDIO_FETCH").is_some() || saved("classic_death_sound").and_then(|v| v.as_bool()).unwrap_or(true)
 }
 
-/// The GitHub release check at start (`RUSTUDIO_UI_SHOTS` keeps it off too).
-pub fn update_check() -> bool {
-    env("RUSTUDIO_UI_SHOTS").is_none()
-        && resolve_off_switch(env("RUSTUDIO_NO_UPDATE_CHECK").is_some(), saved("update_check").as_ref(), true)
-}
-
 pub fn local_assets() -> Option<PathBuf> {
     resolve_local_assets(env("RUSTUDIO_LOCAL_ASSETS").as_deref(), saved("local_assets").as_ref())
 }
@@ -1146,13 +1473,18 @@ pub fn set_asset_server_prefix(prefix: Option<String>) {
 
 /// Roblox's CoreScripts in Play (core_scripts.rs): `RUSTUDIO_CORE_SCRIPTS`
 /// when set (`0` / `false` / `off` turns them off; any other value turns them
-/// on), then saved, then on by default (falling back silently to native UI when
-/// Studio's DataModelPatch.rbxm is not installed).
-pub fn resolve_core_scripts(env: Option<&str>, saved: Option<&Value>) -> bool {
+/// on), then saved, then `default_on` (off on 2 GB iOS devices to avoid Play
+/// Jetsam OOM kills, on everywhere else, falling back silently to native UI
+/// when Studio's DataModelPatch.rbxm is not installed).
+pub fn resolve_core_scripts_for(env: Option<&str>, saved: Option<&Value>, default_on: bool) -> bool {
     match env {
         Some(v) => !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")),
-        None => saved.and_then(Value::as_bool).unwrap_or(true),
+        None => saved.and_then(Value::as_bool).unwrap_or(default_on),
     }
+}
+
+pub fn resolve_core_scripts(env: Option<&str>, saved: Option<&Value>) -> bool {
+    resolve_core_scripts_for(env, saved, !crate::platform::ios_is_ultra_low_ram())
 }
 
 pub fn core_scripts() -> bool {
@@ -1370,9 +1702,6 @@ pub fn overridden_by(o: &Opt) -> Option<&'static str> {
     if env(o.env).is_some() {
         return Some(o.env);
     }
-    if o.key == "update_check" && env("RUSTUDIO_UI_SHOTS").is_some() {
-        return Some("RUSTUDIO_UI_SHOTS");
-    }
     None
 }
 
@@ -1447,7 +1776,11 @@ fn choice_default(key: &str) -> Option<&'static str> {
     if cfg!(target_os = "android") {
         return match key {
             "quality" => Some("automatic"),
-            "resolution" => Some("50"),
+            // Mobile 3D targets are already DPR-capped (1.75x base, stepping
+            // down under thermal load), so defaulting 3D resolution to 100%
+            // avoids double-scaling high-DPI Android displays into chunky
+            // quarter-res pixels while keeping fillrate bounded.
+            "resolution" => Some("100"),
             "ssao" => Some("off"),
             "shadows" => Some("reduced"),
             "grass" => Some("reduced"),
@@ -1479,14 +1812,56 @@ pub fn performance_value(key: &str) -> &'static str {
     items.get(performance_choice(key)).map_or("", |(id, _)| *id)
 }
 
+/// What the person answered about the microphone (microphone.rs in the engine).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Permission {
+    Ask,
+    Allowed,
+    Denied,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn microphone() -> Permission {
+    match performance_value("microphone") {
+        "allow" => Permission::Allowed,
+        "deny" => Permission::Denied,
+        _ => Permission::Ask,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn microphone() -> Permission {
+    Permission::Denied
+}
+
+/// The answer to the question asked in Play.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_microphone(is_allowed: bool) {
+    set("microphone", Some(Value::from(if is_allowed { "allow" } else { "deny" })));
+    flush();
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn set_microphone(_is_allowed: bool) {}
+
 pub fn shown(o: &Opt) -> Shown {
     match o.key {
+        #[cfg(not(target_arch = "wasm32"))]
+        "microphone" => Shown::Choice(performance_choice("microphone")),
         key if o.cat == "Performance" => Shown::Choice(performance_choice(key)),
         "script_cursor" | "vim_cursor" | "vim_insert_cursor" => Shown::Choice(performance_choice(o.key)),
         "camera_sensitivity" => Shown::Float(camera_sensitivity()),
         "play_mouse_sensitivity" => Shown::Float(play_mouse_sensitivity()),
         "camera_invert_y" => Shown::Bool(camera_invert_y()),
+        "arrow_key_camera_rotate" => Shown::Bool(arrow_key_camera_rotate()),
+        "arrow_key_camera_rotate_playtest" => Shown::Bool(arrow_key_camera_rotate_playtest()),
+        "arrow_key_camera_snap" => Shown::Bool(arrow_key_camera_snap()),
+        "arrow_key_camera_snap_degrees" => Shown::Float(arrow_key_camera_snap_degrees()),
+        "arrow_key_camera_snap_hold" => Shown::Bool(arrow_key_camera_snap_hold()),
+        "hide_ai_features" => Shown::Bool(hide_ai_features()),
         "rotation_lock" => Shown::Choice(performance_choice("rotation_lock")),
+        #[cfg(target_os = "android")]
+        "keep_mouse_in_app" => Shown::Bool(keep_mouse_in_app()),
         "virtual_mouse" => Shown::Bool(virtual_mouse_enabled()),
         "virtual_mouse_sensitivity" => Shown::Choice(performance_choice("virtual_mouse_sensitivity")),
         "virtual_mouse_auto_hide" => Shown::Bool(virtual_mouse_auto_hide()),
@@ -1502,7 +1877,11 @@ pub fn shown(o: &Opt) -> Shown {
         "client_link" => Shown::Bool(client_link_now()),
         "live_data" => Shown::Bool(live_data_now()),
         "team_create_read_only" => Shown::Bool(team_create_read_only()),
+        #[cfg(not(target_arch = "wasm32"))]
+        "luau_analysis" => Shown::Bool(luau_analysis()),
+        "script_bottom_toolbar" => Shown::Bool(script_bottom_toolbar()),
         "core_scripts" => Shown::Bool(core_scripts()),
+        "playtest_disable_undo" => Shown::Bool(playtest_disable_undo()),
         "builtin_plugins" => Shown::Bool(builtin_plugins()),
         "builtin_toolbox" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::Toolbox) == ToolImpl::Roblox)),
         "builtin_terrain_editor" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::TerrainEditor) == ToolImpl::Roblox)),
@@ -1517,10 +1896,13 @@ pub fn shown(o: &Opt) -> Shown {
         "addon_icon_pack" => Shown::Text(addon_icon_pack()),
         "addon_font_pack" => Shown::Text(addon_font_pack()),
         "addon_keymap" => Shown::Text(addon_keymap()),
+        #[cfg(not(target_arch = "wasm32"))]
+        "text_to_speech" => Shown::Bool(text_to_speech()),
+        #[cfg(not(target_arch = "wasm32"))]
+        "speech_to_text" => Shown::Choice(usize::from(!speech_to_text())),
         "project_any_path" => Shown::Bool(project_any_path()),
         "classic_death_sound" => Shown::Bool(classic_death_sound_fetch()),
         "debug_logging" => Shown::Bool(debug_logging()),
-        "update_check" => Shown::Bool(update_check()),
         "local_assets" => Shown::Path(local_assets().map(|p| p.display().to_string()).unwrap_or_default()),
         _ => Shown::Bool(false),
     }
@@ -1538,6 +1920,20 @@ pub fn inactive(o: &Opt) -> Option<&'static str> {
     if o.key.starts_with("virtual_mouse_") && !virtual_mouse_enabled() {
         return Some("Turn on Virtual mouse pointer to adjust this setting.");
     }
+    if o.key == "arrow_key_camera_snap"
+        && !arrow_key_camera_rotate()
+        && !arrow_key_camera_rotate_playtest()
+    {
+        return Some("Turn on Arrow keys rotate camera to adjust this setting.");
+    }
+    if matches!(o.key, "arrow_key_camera_snap_degrees" | "arrow_key_camera_snap_hold") {
+        if !arrow_key_camera_rotate() && !arrow_key_camera_rotate_playtest() {
+            return Some("Turn on Arrow keys rotate camera to adjust this setting.");
+        }
+        if !arrow_key_camera_snap() {
+            return Some("Turn on Snap arrow-key camera rotation to adjust this setting.");
+        }
+    }
     None
 }
 
@@ -1548,18 +1944,53 @@ pub fn bool_default(key: &str) -> bool {
     if key == "live_data" {
         return cfg!(target_arch = "wasm32");
     }
+    if key == "core_scripts" {
+        return !crate::platform::ios_is_ultra_low_ram();
+    }
     !matches!(
         key,
         "project_any_path"
             | "builtin_plugins"
             | "camera_invert_y"
+            | "arrow_key_camera_rotate"
+            | "arrow_key_camera_rotate_playtest"
+            | "arrow_key_camera_snap"
+            | "hide_ai_features"
             | "debug_logging"
             | "setup_done"
             | "explorer_increment_names"
+            | "keep_mouse_in_app"
             | "virtual_mouse"
             | "virtual_mouse_natural_scroll"
             | "team_create_read_only"
     )
+}
+
+/// Text-to-speech may use Roblox's service (`off` / `0` in the variable: not).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn text_to_speech() -> bool {
+    resolve_bool_on_default(env("RUSTUDIO_TEXT_TO_SPEECH").as_deref(), saved("text_to_speech").as_ref())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn text_to_speech() -> bool {
+    false
+}
+
+/// Places may ask for speech-to-text. The variable can only turn it off: a
+/// yes comes from the person alone (speech.rs).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn speech_to_text() -> bool {
+    let off = |v: &str| {
+        let s = v.trim();
+        s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false")
+    };
+    !env("RUSTUDIO_SPEECH_TO_TEXT").is_some_and(|v| off(&v)) && !saved("speech_to_text").is_some_and(|v| v.as_str().is_some_and(off))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn speech_to_text() -> bool {
+    false
 }
 
 /// The dialog writes a value: defaults are removed from the file.
@@ -1595,6 +2026,16 @@ pub fn resolve_bool_opt(env: Option<&str>, saved: Option<&Value>, default: bool)
     } else {
         resolve_bool_off_default(env, saved)
     }
+}
+
+#[cfg(target_os = "android")]
+pub fn keep_mouse_in_app() -> bool {
+    cached_bool(
+        &KEEP_MOUSE_IN_APP_CACHE,
+        "RUSTUDIO_KEEP_MOUSE_IN_APP",
+        "keep_mouse_in_app",
+        bool_default("keep_mouse_in_app"),
+    )
 }
 
 fn virtual_mouse_enabled_key(mobile_ui_mode: bool) -> &'static str {
@@ -1907,6 +2348,18 @@ pub fn fps_limit_mode() -> FpsLimit {
         return FpsLimit::Display;
     };
     parse_fps_limit(&v).unwrap_or(FpsLimit::Display)
+}
+
+/// Whether a hot phone or tablet lowers the frame rate (on by default).
+pub fn fps_lowered_when_hot() -> bool {
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    {
+        performance_value("fps_when_hot") != "usual"
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios", test)))]
+    {
+        true
+    }
 }
 
 /// The explicit numeric Editor frame limit in frames per second, if set.
@@ -2610,13 +3063,17 @@ mod tests {
         assert!(resolve_team_create_read_only(None, Some(&json!(true))));
         assert!(!resolve_team_create_read_only(Some("0"), Some(&json!(true))));
         assert!(resolve_team_create_read_only(Some("1"), Some(&json!(false))));
-        // CoreScripts: on by default, off with "0" / "false" / "off" or saved false.
+        // CoreScripts: on by default (off on 2 GB iOS devices), off with "0" / "false" / "off" or saved false.
         assert!(resolve_core_scripts(None, None));
         assert!(!resolve_core_scripts(None, Some(&json!(false))));
         assert!(resolve_core_scripts(Some("1"), Some(&json!(false))));
         assert!(!resolve_core_scripts(Some("0"), Some(&json!(true))));
         assert!(!resolve_core_scripts(Some("false"), Some(&json!(true))));
         assert!(!resolve_core_scripts(Some("off"), None));
+        assert!(!resolve_core_scripts_for(None, None, false));
+        assert!(resolve_core_scripts_for(None, Some(&json!(true)), false));
+        assert!(resolve_core_scripts_for(Some("1"), None, false));
+        assert!(!resolve_core_scripts_for(Some("0"), Some(&json!(true)), false));
         assert!(bool_default("core_scripts"));
         // Built-in plugins: off by default, on with "1" / "true" / "AlignmentTool" or saved true.
         assert!(!resolve_builtin_plugins(None, None));
@@ -2715,16 +3172,58 @@ mod tests {
         assert!(!draggers.should_load_builtin_stem("Toolbox"));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn advanced_luau_analysis_is_opt_out_and_live() {
+        let o = opt("luau_analysis");
+        assert!(bool_default(o.key));
+        assert!(!restart_pending(o));
+        set_bool(o.key, false);
+        assert_eq!(saved(o.key), Some(json!(false)));
+        if overridden_by(o).is_none() {
+            assert!(matches!(shown(o), Shown::Bool(false)));
+        }
+        set_bool(o.key, true);
+        assert_eq!(saved(o.key), None);
+        if overridden_by(o).is_none() {
+            assert!(matches!(shown(o), Shown::Bool(true)));
+        }
+    }
+
+    #[test]
+    fn script_bottom_toolbar_is_opt_out_and_live() {
+        let o = opt("script_bottom_toolbar");
+        assert!(bool_default(o.key));
+        assert!(!restart_pending(o));
+        set_bool(o.key, false);
+        assert_eq!(saved(o.key), Some(json!(false)));
+        if overridden_by(o).is_none() {
+            assert!(!script_bottom_toolbar());
+            assert!(matches!(shown(o), Shown::Bool(false)));
+        }
+        set_bool(o.key, true);
+        assert_eq!(saved(o.key), None);
+        if overridden_by(o).is_none() {
+            assert!(script_bottom_toolbar());
+            assert!(matches!(shown(o), Shown::Bool(true)));
+        }
+    }
+
     #[test]
     fn set_bool_saves_non_defaults() {
         set_bool("live_data", true);
         assert_eq!(saved("live_data"), Some(json!(true)));
         set_bool("live_data", false);
         assert_eq!(saved("live_data"), None);
-        set_bool("update_check", false);
-        assert_eq!(saved("update_check"), Some(json!(false)));
-        set_bool("update_check", true);
-        assert_eq!(saved("update_check"), None);
+        set_bool("debug_logging", true);
+        assert_eq!(saved("debug_logging"), Some(json!(true)));
+        set_bool("debug_logging", false);
+        assert_eq!(saved("debug_logging"), None);
+        assert!(!bool_default("hide_ai_features"));
+        set_bool("hide_ai_features", true);
+        assert_eq!(saved("hide_ai_features"), Some(json!(true)));
+        set_bool("hide_ai_features", false);
+        assert_eq!(saved("hide_ai_features"), None);
         assert!(!bool_default("debug_logging"));
         set_bool("debug_logging", true);
         assert_eq!(saved("debug_logging"), Some(json!(true)));
@@ -3093,5 +3592,48 @@ mod tests {
         set_rotation_lock_mode(0);
         assert_eq!(rotation_lock_mode(), 0);
         assert_eq!(saved("rotation_lock"), None);
+    }
+
+    #[test]
+    fn arrow_key_camera_settings_defaults_and_inactivity() {
+        assert!(!bool_default("arrow_key_camera_rotate"));
+        assert!(!bool_default("arrow_key_camera_rotate_playtest"));
+        assert!(!bool_default("arrow_key_camera_snap"));
+        assert!(bool_default("arrow_key_camera_snap_hold"));
+        assert_eq!(parse_degrees("15°", 1.0, 180.0), Some(15.0));
+        assert_eq!(parse_degrees("22.5 deg", 1.0, 180.0), Some(22.5));
+        assert_eq!(parse_degrees("360", 1.0, 180.0), Some(180.0));
+        assert_eq!(parse_degrees("0", 1.0, 180.0), None);
+        assert_eq!(format_degrees(15.0), "15°");
+        assert_eq!(format_degrees(22.5), "22.5°");
+
+        set_bool("arrow_key_camera_rotate", false);
+        set_bool("arrow_key_camera_rotate_playtest", false);
+        set_bool("arrow_key_camera_snap", false);
+        set_bool("arrow_key_camera_snap_hold", true);
+        assert!(inactive(opt("arrow_key_camera_snap")).is_some());
+        assert!(inactive(opt("arrow_key_camera_snap_degrees")).is_some());
+        assert!(inactive(opt("arrow_key_camera_snap_hold")).is_some());
+
+        // Enabling playtest-only toggle activates the snap toggle.
+        set_bool("arrow_key_camera_rotate_playtest", true);
+        assert!(inactive(opt("arrow_key_camera_snap")).is_none());
+        assert!(inactive(opt("arrow_key_camera_snap_degrees")).is_some());
+        assert!(inactive(opt("arrow_key_camera_snap_hold")).is_some());
+
+        // Enabling snapping activates snap angle and hold toggle.
+        set_bool("arrow_key_camera_snap", true);
+        assert!(inactive(opt("arrow_key_camera_snap_degrees")).is_none());
+        assert!(inactive(opt("arrow_key_camera_snap_hold")).is_none());
+
+        set_float("arrow_key_camera_snap_degrees", 45.0, 15.0, 1.0, 180.0);
+        assert!((arrow_key_camera_snap_degrees() - 45.0).abs() < 1e-4);
+
+        // Restore defaults.
+        set_bool("arrow_key_camera_rotate", false);
+        set_bool("arrow_key_camera_rotate_playtest", false);
+        set_bool("arrow_key_camera_snap", false);
+        set_bool("arrow_key_camera_snap_hold", true);
+        set_float("arrow_key_camera_snap_degrees", 15.0, 15.0, 1.0, 180.0);
     }
 }

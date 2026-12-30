@@ -9,7 +9,7 @@
 //! - **Tools** (tools.rs, exec.rs): the place tree, properties, scripts,
 //!   Luau with return values in the edit / server / client DataModels,
 //!   projects and models applied, plugins loaded at runtime, Play / Stop and
-//!   input, screenshots, Output with a cursor, place files, Team Create
+//!   input, screenshots and recordings, Output with a cursor, place files, Team Create
 //!   status / drafts / waiting.
 //! - **Safety**: localhost only, the token, tool groups the person turns
 //!   on in the panel (live Team Create writes off by default), optional
@@ -31,11 +31,16 @@ mod bee;
 mod exec;
 mod import;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) use exec::base64;
+#[cfg(unix)]
+pub(crate) use exec::NOT_DRAWN;
+#[cfg(not(target_arch = "wasm32"))]
 mod monetization;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_relay;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_apply;
+mod record;
 pub mod server;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sessions;
@@ -43,6 +48,8 @@ pub mod settings;
 pub mod tools;
 pub mod tree;
 pub mod ui;
+#[cfg(not(target_arch = "wasm32"))]
+mod upload_source;
 #[cfg(target_arch = "wasm32")]
 pub mod web_transport;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -69,6 +76,8 @@ const ACTIVITY: usize = 200;
 const OUTPUT_KEEP: usize = 20_000;
 /// How long a call waits for the person to allow it.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+const MAX_AUTH_REQUESTS: usize = 32;
 
 /// Cuts `s` to at most `max` bytes on a character boundary and marks the cut.
 /// `String::truncate` panics when the index falls inside a multi-byte character
@@ -265,9 +274,12 @@ pub(crate) enum Op {
         requested: bool,
         settled: bool,
         asked: Instant,
-        /// `Game::frame_no` when asked: the shot is a frame drawn after it,
-        /// so a camera moved in the same call (frame_shot) is in the picture.
+        /// The pictures counted (`Mcp::views`) when asked: the shot is one
+        /// drawn after them, so a camera moved in the same call (frame_shot)
+        /// is in it.
         after: u64,
+        /// `frame_shot`: the editor camera was put somewhere for it.
+        aimed: bool,
         #[cfg(target_arch = "wasm32")]
         readback: Option<Receiver<Result<(u32, u32, Vec<u8>), String>>>,
     },
@@ -275,6 +287,8 @@ pub(crate) enum Op {
     /// on screen, saved once two frames are drawn after `after`.
     #[cfg(not(target_arch = "wasm32"))]
     ShotPath { poses: Vec<(glam::Vec3, glam::Vec3)>, dir: PathBuf, next: usize, after: u64 },
+    /// `record_view`: pictures of the 3D view over time.
+    Record(Box<record::Recording>),
     Play { want: bool },
     Input { until: f32 },
     /// A place opening (live: a Team Create join).
@@ -341,6 +355,7 @@ pub struct Mcp {
     pub panel_open: bool,
     pub tab: ui::Tab,
     pub output: OutputMirror,
+    pub(crate) views: exec::DrawnViews,
     next_id: u64,
     /// The person allowed every call until the window closes.
     pub allow_all: bool,
@@ -380,6 +395,7 @@ impl Default for Mcp {
             panel_open: false,
             tab: ui::Tab::Settings,
             output: OutputMirror::default(),
+            views: Default::default(),
             next_id: 1,
             allow_all: false,
             started: false,
@@ -405,6 +421,11 @@ impl Drop for Mcp {
 }
 
 impl Mcp {
+    /// No call is still at work.
+    pub(crate) fn idle(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     /// Reads the settings kept in `file`.
     #[cfg(not(target_arch = "wasm32"))]
     fn load_settings(&mut self, file: Option<PathBuf>) {
@@ -791,6 +812,12 @@ impl crate::app::Editor {
         {
             if let Some(w) = &mut self.mcp.web {
                 for a in w.drain_auth_requests() {
+                    if self.mcp.auth_requests.iter().any(|existing| existing.auth_id == a.auth_id) {
+                        continue;
+                    }
+                    while self.mcp.auth_requests.len() >= MAX_AUTH_REQUESTS {
+                        self.mcp.auth_requests.pop_front();
+                    }
                     self.mcp.auth_requests.push_back(a);
                 }
             }
@@ -871,9 +898,19 @@ impl crate::app::Editor {
         self.mcp.deliver_reply(reply, r);
     }
 
+    /// A tool call of a program: an MCP client or the assistant.
+    pub(crate) fn agent_call(&mut self, ctx: &egui::Context, tool: &str, args: &J) -> Step {
+        // From here on the program's code, not the person, may be behind what
+        // the place does.
+        if matches!(tool, "run_luau" | "load_plugin" | "reload_plugin" | "ui_action" | "play" | "send_input") {
+            rustudio_core::speech::agent_ran();
+        }
+        self.mcp_call(ctx, tool, args)
+    }
+
     /// Runs a call (allowed, confirmed).
     pub(crate) fn mcp_run(&mut self, ctx: &egui::Context, job: Job, act: u64) {
-        let step = self.mcp_call(ctx, &job.tool, &job.args);
+        let step = self.agent_call(ctx, &job.tool, &job.args);
         match step {
             Step::Done(r) => self.mcp_finish(job.reply, act, r),
             Step::Wait(op, limit) => self.mcp.pending.push(Pending { reply: job.reply, act, op, deadline: Instant::now() + limit }),

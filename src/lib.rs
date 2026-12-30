@@ -17,6 +17,9 @@
 //!
 //! `src/main.rs` is the GUI entry point and calls [`run`].
 
+#[cfg(test)]
+rustudio_core::isolate_tests!();
+
 pub mod addons;
 pub mod android_bridge;
 pub mod anim_editor;
@@ -30,10 +33,9 @@ pub mod asset_manager;
 pub mod plugin_store;
 pub mod toolbox;
 pub mod ui_pointer;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod update;
 pub mod account_ui;
 pub mod char_builder;
+mod ugc;
 pub mod ribbon_quick;
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -122,9 +124,13 @@ pub mod project_config;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_export;
 mod asset_bundle;
+#[cfg(not(target_arch = "wasm32"))]
+mod device_play;
 mod mesh_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod export_progress;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // a browser downloads instead
+mod phone_export;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_ui;
@@ -149,6 +155,7 @@ mod compact_layout;
 pub mod studio_ribbon;
 pub mod service_visibility;
 pub mod studio_panels;
+mod speech_prompt;
 pub mod start_page;
 pub mod group_icons;
 pub mod touch_scroll;
@@ -166,7 +173,7 @@ pub use wasm_stubs::{
     cloud_ui, file_sync, frame_watchdog,
     hypr, native_loop, project,
     project_config, project_export, project_sync, project_ui, selftest, studio_hooks,
-    ui_shots, update,
+    ui_shots,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -216,7 +223,8 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --headless           no window, no compositor, no display server (no gamescope
                        or Xvfb needed): frames are drawn offscreen at --window
                        WxH and read back for shots; 60 frames a second (unpaced
-                       with --bench). Silent unless --audio. Hides Play Core UI
+                       with --bench and --fixed-dt, and for --screenshot in Edit
+                       state while nothing is loading). Silent unless --audio. Hides Play Core UI
                        (topbar, leaderboard, chat) by default unless --show-core-ui
                        or RUSTUDIO_SHOW_CORE_UI=1. With --no-ui or --play-only only
   --device-scale S     with --headless: draw at device pixel scale S (1.5, 2, ...)
@@ -548,6 +556,12 @@ fn is_test_run(argv: &[String]) -> bool {
         || ((has("--no-ui") || has("--play-only") || has("--playtest-only")) && has("--seconds"))
 }
 
+/// A run without a window, or inside the test runs' headless compositor.
+#[cfg(not(target_arch = "wasm32"))]
+fn offscreen_run(argv: &[String]) -> bool {
+    argv.iter().any(|a| a == "--headless" || a == "--no-render") || std::env::var_os("RUSTUDIO_HEADLESS_CHILD").is_some()
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn window_arg(argv: &[String]) -> Option<(u32, u32)> {
     let i = argv.iter().position(|a| a == "--window")?;
@@ -561,17 +575,7 @@ static PENDING_ANDROID_APP: std::sync::Mutex<Option<android_activity::AndroidApp
 
 #[cfg(target_os = "android")]
 fn install_android_pointer_capture() {
-    rustudio_engine::mouse_lock::install_capture(|want| {
-        // Only engage Android OS pointer capture (`View.requestPointerCapture`)
-        // when a physical hardware mouse is active. Driving capture for the
-        // on-screen Virtual Mouse touchpad falsely trips hardware-mouse
-        // detection, auto-hides the pad, and cancels RMB look on finger move.
-        let engage = want && crate::virtual_mouse::is_physical_mouse_active();
-        winit::platform::android::set_pointer_capture_active(engage);
-        if engage || !want {
-            rustudio_core::android_ffi::set_pointer_capture(engage);
-        }
-    });
+    rustudio_engine::mouse_lock::install_capture(crate::virtual_mouse::set_android_grab);
     rustudio_engine::mouse_lock::install_cursor_visible(|visible| {
         crate::virtual_mouse::set_cursor_hidden(!visible);
     });
@@ -656,15 +660,6 @@ pub fn run() -> eframe::Result<()> {
         // errors about its own config to a run that presents nothing.)
         if headless && std::env::var_os("DISABLE_LSFGVK").is_none() {
             std::env::set_var("DISABLE_LSFGVK", "1");
-        }
-        // No update check (and so no "Update available" notice in the
-        // corner) in headless and harness runs: their captures are compared
-        // picture by picture.
-        // (nor in --playtest-only: its window shows the game alone)
-        if (headless || is_test_run(&argv) || argv.iter().any(|a| a == "--playtest-only"))
-            && std::env::var_os("RUSTUDIO_NO_UPDATE_CHECK").is_none()
-        {
-            std::env::set_var("RUSTUDIO_NO_UPDATE_CHECK", "1");
         }
     }
     restore_parent_fds();
@@ -1530,6 +1525,20 @@ pub fn run() -> eframe::Result<()> {
     // rustudio's own options: likewise only for runs a person drives, never
     // under RUSTUDIO_DETERMINISTIC (crates/rustudio-core/src/rustudio_settings.rs).
     rustudio_core::rustudio_settings::init(user_settings);
+    // (harness runs and control-socket sessions are not a person's)
+    let controlled = std::env::var_os("RUSTUDIO_CONTROL").is_some();
+    if !headless && !controlled && (harness.plain() || harness.person_playtest()) {
+        rustudio_engine::microphone::shared().arm();
+    }
+    // Roblox's speech services hear from runs a person drives only.
+    if user_settings
+        && !controlled
+        && !offscreen_run(&argv)
+        && !is_test_run(&argv)
+        && (harness.plain() || harness.person_playtest())
+    {
+        rustudio_core::speech::allow_run();
+    }
     if layout_store::enabled(&harness) {
         android_bridge::set_orientation(rustudio_core::rustudio_settings::rotation_lock_mode());
     }
@@ -1603,6 +1612,7 @@ pub fn run() -> eframe::Result<()> {
             },
             move |ctx, rs| app::RustudioApp::new_in(ctx, rs, None, open, harness, demo),
             app::RustudioApp::frame,
+            app::RustudioApp::skips_wait,
         );
         rustudio_core::telemetry::flush();
         drain_render_thread();

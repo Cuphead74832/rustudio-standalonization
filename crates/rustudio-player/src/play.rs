@@ -44,6 +44,8 @@ use rustudio_render::scene::f32_of;
 pub(crate) mod network;
 #[path = "play_game.rs"]
 pub mod game;
+#[path = "play_voice.rs"]
+mod voice;
 #[path = "play_drag.rs"]
 mod drag_input;
 #[path = "play_humanoid.rs"]
@@ -1297,6 +1299,8 @@ pub struct PlaySession {
     gc_at: f64,
     /// The last pass stopped at mech::GC_PASS_MS with candidates left.
     gc_more: bool,
+    /// Server pass consumed the frame's GC budget; run the client pass next frame.
+    gc_client_deferred: bool,
     engine_orphans: Vec<Ref>,
     /// RUSTUDIO_MEMSTATS: when the last line was printed, and frames since.
     memstats_at: f64,
@@ -1547,6 +1551,7 @@ impl PlaySession {
             pad_inputs: Vec::new(),
             gc_at: 0.0,
             gc_more: false,
+            gc_client_deferred: false,
             engine_orphans: Vec::new(),
             memstats_at: 0.0,
             memstats_frames: 0,
@@ -2161,6 +2166,23 @@ pub(crate) fn reset_gui_share() {
     sh.saved_quality = None;
 }
 
+/// Whom the person's answer about speech-to-text is for: the place on
+/// Roblox, else the file.
+fn speech_place(doc: &Document, title: String, live_ids: Option<(u64, u64)>) -> rustudio_core::speech::Place {
+    let id = doc
+        .cloud
+        .as_ref()
+        .map(|o| o.place_id)
+        .filter(|&id| id != 0)
+        .or_else(|| live_ids.map(|(_, place)| place));
+    let key = match (id, &doc.path) {
+        (Some(id), _) if id != 0 => Some(format!("place:{id}")),
+        (_, Some(path)) => Some(format!("file:{}", std::path::absolute(path).unwrap_or_else(|_| path.clone()).display())),
+        _ => None,
+    };
+    rustudio_core::speech::Place { key, name: title }
+}
+
 /// The ids a session's DataModel has. A place opened from Roblox plays with
 /// its real ones, as in Studio. A session whose DataStores are local
 /// (an offline project, an unpublished place's temporal store, a
@@ -2754,6 +2776,7 @@ impl Game {
         self.server_front();
         self.with_side(showing, |rt, _, _| {
             for &(r, key) in &prop_changes {
+                rt.sync_editor_sound(r, key.as_str());
                 rt.notify_prop(r, key.as_str());
             }
             rt.dispatch();
@@ -3118,6 +3141,21 @@ impl Game {
                 rustudio_engine::runtime::domains::players_chat::prefetch_account_identity(uid as i64);
             }
         }
+        // On mobile (especially 2 GB iOS devices), reclaim loose CPU caches and
+        // return freed malloc pages before cloning server_doc / spawning Luau
+        // VMs so Play enters with maximum Jetsam headroom.
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        if !self.is_play_worker_game {
+            self.assets.trim_memory();
+            rustudio_core::assets::clear_mesh_triangles_cache();
+            rustudio_core::mesh_bvh::clear_cache();
+            rustudio_engine::gui::clear_measured_cache();
+            rustudio_engine::runtime::domains::media::clear_pcm_cache();
+            if !rustudio_core::rustudio_settings::core_scripts() {
+                rustudio_core::core_scripts::clear_cache();
+            }
+            rustudio_core::heap::trim();
+        }
         // (the destination stands in for the edit document until the
         // session's copy is made; the edit document is what Stop brings back)
         let mut edit_doc = teleport.map(|t| std::mem::replace(&mut self.doc, t.doc));
@@ -3208,6 +3246,7 @@ impl Game {
             || universe == 0)
             .then(|| self.player_user_id());
         set_place_ids(&mut server_doc, live_ids, local_creator_id);
+        rustudio_core::speech::set_place(speech_place(&server_doc, base_title.clone(), live_ids));
         rustudio_core::load_trace::mark("play: server DataModel copied");
         let mut defaults = if two && self.default_player_scripts {
             match rustudio_core::default_scripts::insert_player_scripts(&mut server_doc) {
@@ -3246,6 +3285,11 @@ impl Game {
                         .dom
                         .insert(rrs, InstanceBuilder::new("RemoteFunction").with_name(rf_name));
                 }
+            }
+            // The CoreScripts tell the server through this one that the player
+            // unmuted. (The server learns it from the microphone itself.)
+            if server_doc.find_child(rrs, "SetUserActive").is_none() {
+                server_doc.dom.insert(rrs, InstanceBuilder::new("RemoteEvent").with_name("SetUserActive"));
             }
         }
         let client_ids: Vec<u64> = if multi_client {
@@ -4709,6 +4753,11 @@ impl Game {
             return;
         }
         rustudio_core::load_trace::mark("session: Stop asked");
+        // (BindToClose may take a while: not with the microphone or speech on)
+        rustudio_engine::microphone::shared().end_session();
+        if !self.is_play_worker_game {
+            rustudio_core::speech::end_session();
+        }
         if self.is_closing() || self.teleport_to.is_some() || self.fixed_dt.is_some() {
             return self.stop_play_now(host);
         }
@@ -4789,6 +4838,10 @@ impl Game {
         crate::game_view::web_release_any_pointer_lock();
         self.cancel_play_start();
         rustudio_core::load_trace::mark("session: ending");
+        rustudio_engine::microphone::shared().end_session();
+        if !self.is_play_worker_game {
+            rustudio_core::speech::end_session();
+        }
         // (a teleport ends this session to start the destination's)
         let teleporting = self.teleport_to.is_some() || std::mem::take(&mut self.quiet_stop);
         if teleporting {
@@ -5442,13 +5495,18 @@ impl Game {
         if !pass {
             return;
         }
+        let client_only = s.gc_client_deferred;
+        s.gc_client_deferred = false;
         s.gc_at = s.time;
-        let fallen = std::mem::take(&mut s.engine_orphans);
-        let pinned_players: HashSet<Ref> = s.all_players().into_iter().collect();
-        let pinned_models: HashSet<Ref> = s.all_player_character_models().into_iter().collect();
+        let collect_started = rustudio_core::time::Instant::now();
+        let fallen = if client_only { Vec::new() } else { std::mem::take(&mut s.engine_orphans) };
+        let pinned_players: HashSet<Ref> = if client_only { HashSet::new() } else { s.all_players().into_iter().collect() };
+        let pinned_models: HashSet<Ref> = if client_only { HashSet::new() } else { s.all_player_character_models().into_iter().collect() };
         let due = rustudio_engine::runtime::memstats_on() && s.time - s.memstats_at >= 5.0;
         let _sc = rustudio_core::bench::scope("p9_collect");
-        let (server_freed, srv, server_cut) = {
+        let (server_freed, srv, server_cut) = if client_only {
+            (0usize, String::new(), false)
+        } else {
             let mut server_output = Vec::new();
             let res = if let Some(s) = self.play.as_mut() {
                 if let Some(server) = s.server.as_mut() {
@@ -5504,26 +5562,41 @@ impl Game {
         let mut client_freed = 0usize;
         let mut cli = String::new();
         let mut client_cut = false;
-        for idx in 0..client_count {
-            self.swap_client(idx);
-            let (freed_i, cli_i, cut_i) = self
-                .with_side(Side::Client, |rt, _, map| {
-                    let plugin_pins = host.plugin_pins(&rt.lua);
-                    let freed = rt.collect(&|r| map.client_pinned(r) || plugin_pins.contains(&r), rustudio_core::mech::GC_BUDGET);
-                    map.forget_collected_client(&freed);
-                    let cut = rt.world_mut().is_some_and(|w| w.gc_cut);
-                    (freed.len(), if due && idx == 0 { rt.mem_stats() } else { String::new() }, cut)
-                })
-                .unwrap_or_default();
-            client_freed += freed_i;
-            if idx == 0 {
-                cli = cli_i;
+        // Avoid spending two full GC_PASS_MS budgets (server + client) in one
+        // frame: when the server pass already used most of the frame budget,
+        // run the client pass on the very next frame.
+        let defer_client = !client_only
+            && client_count > 0
+            && (server_cut
+                || (!rbx_dom_weak::deterministic()
+                    && collect_started.elapsed().as_secs_f64() * 1000.0
+                        >= rustudio_core::mech::GC_PASS_MS * 0.5));
+        if defer_client {
+            if let Some(s) = self.play.as_mut() {
+                s.gc_client_deferred = true;
             }
-            client_cut |= cut_i;
+        } else {
+            for idx in 0..client_count {
+                self.swap_client(idx);
+                let (freed_i, cli_i, cut_i) = self
+                    .with_side(Side::Client, |rt, _, map| {
+                        let plugin_pins = host.plugin_pins(&rt.lua);
+                        let freed = rt.collect(&|r| map.client_pinned(r) || plugin_pins.contains(&r), rustudio_core::mech::GC_BUDGET);
+                        map.forget_collected_client(&freed);
+                        let cut = rt.world_mut().is_some_and(|w| w.gc_cut);
+                        (freed.len(), if due && idx == 0 { rt.mem_stats() } else { String::new() }, cut)
+                    })
+                    .unwrap_or_default();
+                client_freed += freed_i;
+                if idx == 0 {
+                    cli = cli_i;
+                }
+                client_cut |= cut_i;
+            }
+            self.swap_client(viewed_client);
         }
-        self.swap_client(viewed_client);
         let Some(s) = self.play.as_mut() else { return };
-        s.gc_more = server_cut || client_cut;
+        s.gc_more = server_cut || client_cut || defer_client;
         if !due {
             return;
         }
@@ -6345,10 +6418,11 @@ impl Game {
         self.swap_client(prev_active);
     }
 
-    /// Where characters appear: the capsule centre above the first enabled
-    /// SpawnLocation, the yaw they face there (the spawn's own rotation about
-    /// Y), and the SpawnLocation's ForceField `Duration` in seconds (default 10,
-    /// or 0 when spawning without a SpawnLocation).
+    /// Where characters appear: the capsule centre above the player's
+    /// RespawnLocation, or else above the first enabled SpawnLocation, the yaw
+    /// they face there (the spawn's own rotation about Y), and the
+    /// SpawnLocation's ForceField `Duration` in seconds (default 10, or 0 when
+    /// spawning without a SpawnLocation).
     fn character_spawn_point(&self) -> (Vec3, f32, f32) {
         // Test Here: where the camera was when the test started.
         if let Some(p) = self.play_here {
@@ -6367,45 +6441,64 @@ impl Game {
                     || d.prop(s, "TeamColor").as_ref() == Some(c)
             }
         };
+        // The top of a spawn, the yaw it gives, its ForceField Duration and its right.
+        let spot = |s: Ref| -> Option<(Vec3, f32, f32, Vec3)> {
+            let xf = rustudio_render::scene::xform_of(d, s)?;
+            let size = rustudio_render::scene::vec3_of(d.prop(s, "Size")).unwrap_or(Vec3::ONE);
+            let top = xf.pos + Vec3::Y * (size.y * 0.5);
+            // rot_y(yaw) * -Z = (-sin yaw, 0, -cos yaw).
+            let look = xf.rot * Vec3::NEG_Z;
+            let yaw = if look.x.abs() + look.z.abs() > 1e-4 {
+                (-look.x).atan2(-look.z)
+            } else {
+                0.0
+            };
+            let duration = match d.prop(s, "Duration") {
+                Some(Variant::Int32(v)) => v as f32,
+                Some(Variant::Int64(v)) => v as f32,
+                Some(Variant::Float32(v)) => v,
+                Some(Variant::Float64(v)) => v as f32,
+                _ => 10.0,
+            }
+            .max(0.0);
+            Some((top, yaw, duration, xf.rot * Vec3::X))
+        };
         let (active_idx, client_count) = self
             .play
             .as_ref()
             .map(|p| (p.active_client, p.client_count))
             .unwrap_or((0, 1));
         if let Some(ws) = d.workspace() {
+            // Player.RespawnLocation goes first when it is in the Workspace and
+            // Neutral or of the player's TeamColor (Roblox's docs for it), and
+            // Enabled (the docs for SpawnLocation.Enabled: no one spawns from a
+            // disabled one). Any other is passed over for the usual choice.
+            // Players who share one all get its middle (an estimate): a
+            // checkpoint can be too small to spread them out on.
+            let own = player.and_then(|p| match d.prop(p, "RespawnLocation") {
+                Some(Variant::Ref(s)) => Some((p, s)),
+                _ => None,
+            });
+            let color = |r: Ref, class: &str| {
+                d.prop(r, "TeamColor").or_else(|| rustudio_core::doc::class_default(class, "TeamColor"))
+            };
+            let spawn = own.filter(|&(p, s)| {
+                d.dom.get_by_ref(s).is_some_and(|i| i.class == "SpawnLocation")
+                    && d.is_ancestor(ws, s)
+                    && !matches!(d.prop(s, "Enabled"), Some(Variant::Bool(false)))
+                    && (!matches!(d.prop(s, "Neutral"), Some(Variant::Bool(false)))
+                        || color(s, "SpawnLocation") == color(p, "Player"))
+            });
+            if let Some((top, yaw, duration, _)) = spawn.and_then(|(_, s)| spot(s)) {
+                return (top, yaw, duration);
+            }
             let mut spawns: Vec<(Vec3, f32, f32, Vec3)> = Vec::new();
             for i in d.dom.descendants_of(ws) {
                 if i.class == "SpawnLocation"
                     && !matches!(d.prop(i.referent(), "Enabled"), Some(Variant::Bool(false)))
                     && fits(i.referent())
                 {
-                    if let Some(xf) = rustudio_render::scene::xform_of(d, i.referent()) {
-                        let size = rustudio_render::scene::vec3_of(d.prop(i.referent(), "Size"))
-                            .unwrap_or(Vec3::ONE);
-                        let top = xf.pos + Vec3::Y * (size.y * 0.5);
-                        // rot_y(yaw) * -Z = (-sin yaw, 0, -cos yaw).
-                        let look = xf.rot * Vec3::NEG_Z;
-                        let yaw = if look.x.abs() + look.z.abs() > 1e-4 {
-                            (-look.x).atan2(-look.z)
-                        } else {
-                            0.0
-                        };
-                        let duration = match d.prop(i.referent(), "Duration") {
-                            Some(Variant::Int32(v)) => v as f32,
-                            Some(Variant::Int64(v)) => v as f32,
-                            Some(Variant::Float32(v)) => v,
-                            Some(Variant::Float64(v)) => v as f32,
-                            _ => 10.0,
-                        }
-                        .max(0.0);
-                        let right = xf.rot * Vec3::X;
-                        spawns.push((
-                            top,
-                            yaw,
-                            duration,
-                            right,
-                        ));
-                    }
+                    spawns.extend(spot(i.referent()));
                 }
             }
             if !spawns.is_empty() {
@@ -7751,6 +7844,13 @@ impl Game {
             }
         }
         for r in &parts {
+            // Only the character's own body parts become collidable on death:
+            // Accessory/Hat handles (including full-body 3D layered clothing),
+            // Tool parts, and external carried parts keep their CanCollide so
+            // they never turn into giant solid shells that jam a ragdoll.
+            if !Self::is_character_body_part(&self.doc, model, *r) {
+                continue;
+            }
             // (With BreakJointsOnDeath off, the root part keeps its own
             // CanCollide: in Studio an R6 root's stays false while its limbs'
             // turn true. With it on, both turn true.)
@@ -7806,6 +7906,28 @@ impl Game {
                 self.player_name()
             ));
         }
+    }
+
+    /// True when `part` is one of `model`'s own body parts (descended from
+    /// `model` without passing through an `Accoutrement` or `Tool`).
+    fn is_character_body_part(doc: &Document, model: Ref, part: Ref) -> bool {
+        let mut cur = match doc.dom.get_by_ref(part) {
+            Some(i) => i.parent(),
+            None => return false,
+        };
+        while cur.is_some() {
+            if cur == model {
+                return true;
+            }
+            let Some(inst) = doc.dom.get_by_ref(cur) else {
+                return false;
+            };
+            if doc::is_a(&inst.class, "Accoutrement") || doc::is_a(&inst.class, "Tool") {
+                return false;
+            }
+            cur = inst.parent();
+        }
+        false
     }
 
     /// The order a death breaks `joints` (the model's, in its tree order):
@@ -7949,6 +8071,11 @@ impl Game {
                     .map(|i| i.referent())
                     .collect();
                 for r in &parts {
+                    if !Self::is_character_body_part(&self.doc, model, *r)
+                        || self.doc.dom.get_by_ref(*r).is_some_and(|i| i.name == "HumanoidRootPart")
+                    {
+                        continue;
+                    }
                     if let Some(inst) = self.doc.dom.get_by_ref_mut(*r) {
                         inst.properties.insert(ustr("CanCollide"), Variant::Bool(true));
                     }
@@ -8011,6 +8138,9 @@ impl Game {
             self.record(RepOp::Prop(b, "Enabled".into()));
         }
         for r in &parts {
+            if !Self::is_character_body_part(&self.doc, model, *r) {
+                continue;
+            }
             if let Some(inst) = self.doc.dom.get_by_ref_mut(*r) {
                 inst.properties.insert(ustr("CanCollide"), Variant::Bool(true));
             }
@@ -8218,7 +8348,9 @@ impl Game {
                 );
             }
             // The cursor image: UserInputService.MouseIcon wins over the
-            // PlayerMouse's Icon (Roblox); "" means the system arrow.
+            // PlayerMouse's Icon (Roblox); "" means the system arrow. A
+            // detector under the mouse or being dragged wins over both
+            // (its docs: the icon "to display when the mouse is hovered").
             let content = |r: Ref, name: &str| match cd.prop(r, name) {
                 Some(Variant::String(t)) => Some(t),
                 Some(Variant::ContentId(c)) => Some(c.as_str().to_string()),
@@ -8235,7 +8367,8 @@ impl Game {
                 .and_then(|c| c.world.as_ref())
                 .map(|w| (w.input.mouse, w.input.tool_mouse))
                 .unwrap_or((None, None));
-            s.cursor_image = uis_icon
+            s.cursor_image = s.game.detector_icon.clone()
+                .or(uis_icon)
                 .or_else(|| tool_mouse.and_then(|m| content(m, "Icon")))
                 .or_else(|| mouse.and_then(|m| content(m, "Icon")));
         }
@@ -8826,6 +8959,20 @@ impl Game {
             s.keys_prev = raw_keys;
             (b, e)
         };
+        // Ensure `input_flip` transitions to `Key` BEFORE `fire_device_changes`
+        // and `__rs_input_event` run in the same frame; otherwise on Android/iOS
+        // touch devices `LastInputTypeChanged(Keyboard)` fires while
+        // `KeyboardEnabled` is still `false` and Roblox's ControlModule never
+        // activates keyboard movement. Only flip on newly pressed keys (`began`),
+        // not keys already held from before (e.g. closing the virtual controller
+        // while a mapped key is still down, or holding LeftAlt during a pinch).
+        if !began.is_empty() && !textbox && !self.controller_on {
+            let can_flip = self.device.as_ref().is_some_and(|v| !v.device.flags().keyboard)
+                || self.native_touch_mode();
+            if can_flip {
+                self.input_flip = crate::game::InputFlip::Key;
+            }
+        }
         // The virtual controller turns its keys into gamepad input; the
         // keyboard hears none of them (nor any other key) while it's on.
         let controller = self.controller_on;
@@ -9697,14 +9844,12 @@ impl Game {
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
         for idx in 0..client_count {
             self.swap_client(idx);
-            if let Some(h) = self.play.as_mut().and_then(|s| {
-                std::mem::take(&mut s.game.reset_request)
-                    .then(|| s.character.as_ref().map(|c| c.humanoid))
-                    .flatten()
-            }) {
-                self.with_side(Side::Server, |rt, _, _| {
-                    rt.set(h, "Health", Value::Number(0.0));
-                });
+            if self.take_menu_reset() {
+                if let Some(h) = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.humanoid) {
+                    self.with_side(Side::Server, |rt, _, _| {
+                        rt.set(h, "Health", Value::Number(0.0));
+                    });
+                }
             }
             // The menu's Settings: UserGameSettings changes on the client.
             let menu_lua = self
@@ -9900,10 +10045,11 @@ impl Game {
             if let Some(s) = self.play.as_mut() {
                 s.physics.clear_client_movers();
             }
-            for &(idx, _) in &hum_outs {
-                self.swap_client(idx);
+            for (idx, out) in &mut hum_outs {
+                self.swap_client(*idx);
                 if let Some(model) = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model) {
-                    self.hum_client_writes(model);
+                    let seq = self.hum_client_writes(model);
+                    out.control_seq = out.control_seq.max(seq);
                     self.hum_stepped_root_write(model);
                 }
             }
@@ -10832,7 +10978,7 @@ impl Game {
                 None => Default::default(),
             };
         let touch_input = self.play.as_mut().map(|s| std::mem::take(&mut s.game.touch_input)).unwrap_or_default();
-        let touch_mode = self.touch_mode();
+        let touch_mode = self.client_touch_mode();
         let server_buttons = gui_events.iter()
             .filter(|event| matches!(event, GuiEvent::Fire(_, name, _) if gui_button_event_code(name).is_some()))
             .cloned()
@@ -11281,17 +11427,17 @@ impl Game {
             };
             use crate::touch::TouchEvent as TE;
             let has_touch = !touch_input.is_empty();
+            let has_begin = touch_input.iter().any(|(e, _)| matches!(e, TE::Began { .. }));
+            let mut t_pre_moved = Vec::new();
             let mut t_pre_ended: Vec<(TE, bool)> = Vec::new();
             let mut pre_ended_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
-            let mut began_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
             let mut t_began: Vec<(TE, bool)> = Vec::new();
             let mut t_moved: Vec<(TE, bool)> = Vec::new();
             let mut t_ended: Vec<(TE, bool)> = Vec::new();
             let mut moved_idx_by_id: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
             for (e, gpe) in touch_input {
                 match e {
-                    TE::Began { id, .. } => {
-                        began_ids.insert(id);
+                    TE::Began { .. } => {
                         t_began.push((e, gpe));
                     }
                     TE::Moved { id, pos, delta } => {
@@ -11315,11 +11461,15 @@ impl Game {
                     | TE::Rotate { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. } => {
                         t_moved.push((e, gpe));
                     }
-                    TE::Ended { id, .. } if t_began.is_empty() && !began_ids.contains(&id) => {
+                    TE::Ended { id, .. } if has_begin && t_began.is_empty() => {
                         // Preserve chronological order when a previous finger lifts (or is
                         // cancelled) BEFORE a new finger starts in the same tick (e.g. fast
                         // re-touch on Android reusing pointer_id=0), so DynamicThumbstick /
                         // CameraInput release the old InputObject before evaluating the new Begin.
+                        // Carry its final moves and pan changes along. Otherwise a late Move
+                        // recreates the old touch after End and can capture the next drag.
+                        t_pre_moved.append(&mut t_moved);
+                        moved_idx_by_id.clear();
                         pre_ended_ids.insert(id);
                         t_pre_ended.push((e, gpe));
                     }
@@ -11345,6 +11495,7 @@ impl Game {
                 }
             }
             if has_touch {
+                let mut g_pre_moved = Vec::new();
                 let mut g_pre_ended = Vec::new();
                 let mut g_began = Vec::new();
                 let mut g_moved = Vec::new();
@@ -11354,8 +11505,14 @@ impl Game {
                         GuiEvent::Fire(_, "InputBegan" | "MouseButton1Down" | "MouseButton2Down" | "Focused", _) => {
                             g_began.push(ev_gui);
                         }
-                        GuiEvent::Fire(_, "InputChanged" | "MouseMoved", _) => {
-                            g_moved.push(ev_gui);
+                        GuiEvent::Fire(_, "InputChanged" | "MouseMoved", args) => {
+                            if args.iter().any(|a| {
+                                matches!(a, rustudio_engine::gui::GuiArg::Touch { id, .. } if pre_ended_ids.contains(id))
+                            }) {
+                                g_pre_moved.push(ev_gui);
+                            } else {
+                                g_moved.push(ev_gui);
+                            }
                         }
                         GuiEvent::Fire(_, "InputEnded" | "MouseButton1Up" | "MouseButton2Up" | "MouseButton1Click" | "MouseButton2Click" | "Activated" | "FocusLost", args) => {
                             let is_pre = args.iter().any(|a| {
@@ -11369,6 +11526,16 @@ impl Game {
                         }
                         _ => g_began.push(ev_gui),
                     }
+                }
+                if !t_pre_moved.is_empty() || !g_pre_moved.is_empty() {
+                    for (e, gpe) in &t_pre_moved {
+                        fire_touch_event(rt, e, *gpe);
+                    }
+                    if !g_pre_moved.is_empty() {
+                        max_tb_seq = max_tb_seq.max(game::fire_gui_events(rt, g_pre_moved, gui_service));
+                    }
+                    // Deferred handlers must see Change before End mutates the InputObject.
+                    rt.dispatch();
                 }
                 let had_g_pre_ended = !g_pre_ended.is_empty();
                 if had_g_pre_ended {
@@ -12093,7 +12260,9 @@ fn apply_guest_camera_yaw_in_doc(
 #[cfg(not(target_arch = "wasm32"))]
 pub fn prefetch_for_play() {
     static STARTED: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
-    if !rustudio_core::rustudio_settings::core_scripts() {
+    if !rustudio_core::rustudio_settings::core_scripts()
+        || rustudio_core::core_scripts::skip_prefetch_for_low_ram()
+    {
         return;
     }
     let Some(path) = rustudio_core::core_scripts::patch_path() else { return };
@@ -12746,6 +12915,103 @@ mod client_start_order_tests {
         assert!(!game.cursor_log.iter().any(|c| c.starts_with("game-grab")), "{:?}", game.cursor_log);
     }
 
+    /// First person lets go of the mouse for the same Modal buttons as Studio.
+    /// Every row was measured in Studio 0.751 by moving the mouse in first
+    /// person with that GUI up.
+    #[test]
+    fn modal_buttons_free_the_mouse_as_in_studio() {
+        const SETUP: &str = r#"
+            local gui = Instance.new("ScreenGui")
+            gui.Name = "ModalCase"
+            local function make(class, parent, props)
+                local i = Instance.new(class)
+                for k, v in props or {} do i[k] = v end
+                i.Parent = parent
+                return i
+            end
+            local none, off = UDim2.new(), UDim2.fromOffset(-5000, 100)
+            local function frame(props, class, parent)
+                local f = make(class or "Frame", parent or gui, { Size = UDim2.fromOffset(300, 200), Position = UDim2.fromOffset(100, 100) })
+                for k, v in props or {} do f[k] = v end
+                return f
+            end
+            local function button(parent, x, y, props)
+                local b = make("TextButton", parent, { Modal = true, Text = "", Size = UDim2.fromOffset(x, y) })
+                for k, v in props or {} do b[k] = v end
+            end
+        "#;
+        let cases = [
+            ("no Modal button", "button(frame(), 100, 40, { Modal = false })", false),
+            ("on screen", "button(frame(), 100, 40)", true),
+            ("off screen", "button(frame(), 100, 40, { Position = off })", false),
+            ("outside a clipping frame", "button(frame({ ClipsDescendants = true }), 100, 40, { Position = UDim2.fromOffset(500, 0) })", false),
+            ("partly clipped", "button(frame({ ClipsDescendants = true }), 100, 40, { Position = UDim2.fromOffset(250, 0) })", true),
+            ("on screen, in an off-screen frame", "button(frame({ Position = off }), 100, 40, { Position = UDim2.fromOffset(5200, 0) })", true),
+            ("no width", "button(frame(), 0, 20, { Position = UDim2.fromOffset(20, 20) })", true),
+            ("no width, off screen", "button(frame(), 0, 20, { Position = off })", false),
+            ("no width, on the edge of a clipping frame", "button(frame({ ClipsDescendants = true }), 0, 20)", false),
+            ("no size", "button(frame(), 0, 0)", true),
+            ("no size, in a Folder in a clipping frame", "button(make('Folder', frame({ ClipsDescendants = true })), 0, 0)", true),
+            ("no size, off screen", "button(frame(), 0, 0, { Position = off })", true),
+            ("no size, outside a clipping frame", "button(frame({ ClipsDescendants = true }), 0, 0, { Position = UDim2.fromOffset(500, 0) })", true),
+            ("no size, in an off-screen frame", "button(frame({ Position = off }), 0, 0)", true),
+            ("no size, in an off-screen clipping frame", "button(frame({ Position = off, ClipsDescendants = true }), 0, 0)", true),
+            ("no size, not Visible", "button(frame(), 0, 0, { Visible = false })", false),
+            ("no size, in a hidden frame", "button(frame({ Visible = false }), 0, 0)", false),
+            ("no size, in a Folder in a hidden frame", "button(make('Folder', frame({ Visible = false })), 0, 0)", false),
+            ("no size, in a disabled ScreenGui", "gui.Enabled = false; button(frame(), 0, 0)", false),
+            ("no size, in a Configuration", "button(make('Configuration', frame()), 0, 0)", false),
+            ("scrolled out of view", "button(frame({ CanvasSize = UDim2.fromOffset(0, 2000) }, 'ScrollingFrame'), 100, 40, { Position = UDim2.fromOffset(0, 1500) })", true),
+            ("in a hidden ScrollingFrame", "button(frame({ Visible = false }, 'ScrollingFrame'), 100, 40)", true),
+            ("in a ScrollingFrame in a hidden frame", "button(frame({}, 'ScrollingFrame', frame({ Visible = false })), 100, 40)", true),
+        ];
+        let mut game = Game::new(None);
+        let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        game.viewport_rect = view;
+        game.show_core_gui = false;
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let frame = |game: &mut Game| {
+            // First person, without needing the camera scripts.
+            game.play.as_mut().unwrap().mouse_behavior = 1;
+            let raw = egui::RawInput {
+                screen_rect: Some(view),
+                focused: true,
+                events: vec![egui::Event::PointerMoved(view.center())],
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(view, egui::Sense::click_and_drag());
+                game.update_game_mouse(ui.ctx(), &resp, egui::Vec2::ZERO, &[]);
+                game.draw_view_gui(&ctx, &ui.painter_at(view), view, &resp, true);
+                game.finish_view_gui(&ctx, view, 1.0 / 60.0);
+            })
+            .textures_delta
+            .clear();
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        };
+        for _ in 0..10 {
+            frame(&mut game);
+        }
+        let mut wrong = Vec::new();
+        for (name, build, frees) in cases {
+            let code = format!("{SETUP}\n{build}\ngui.Parent = game.Players.LocalPlayer.PlayerGui");
+            assert_eq!(game.run_luau(Side::Client, &code), None, "{name}");
+            for _ in 0..4 {
+                frame(&mut game);
+            }
+            if game.game_grab.is_none() != frees {
+                wrong.push(format!("{name}: {}", if frees { "still locked" } else { "freed" }));
+            }
+            assert_eq!(game.run_luau(Side::Client, "game.Players.LocalPlayer.PlayerGui.ModalCase:Destroy()"), None);
+            for _ in 0..2 {
+                frame(&mut game);
+            }
+            assert!(game.game_grab.is_some(), "locked again after {name}");
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A right press over the game view that no GUI takes holds the mouse
     /// while MouseBehavior stays Default (the engine's right-mouse pan) and
     /// lets go when the button comes up; a Scriptable camera gets no pan.
@@ -12789,6 +13055,106 @@ mod client_start_order_tests {
         frame(&mut game, vec![button(true)]);
         assert!(game.game_grab.is_none(), "a Scriptable camera gets no pan");
         frame(&mut game, vec![button(false)]);
+    }
+
+    /// A BillboardGui in the Workspace gets no mouse input, so scripts still get
+    /// moves and clicks over it as not processed. Each row was measured in
+    /// Studio 0.751.
+    #[test]
+    fn a_billboard_in_the_workspace_leaves_the_mouse_to_the_game() {
+        const SETUP: &str = r#"
+            local UIS, RS = game:GetService("UserInputService"), game:GetService("RunService")
+            local player, camera = game.Players.LocalPlayer, workspace.CurrentCamera
+            local ahead = CFrame.new(0, 60, 0)
+            RS:BindToRenderStep("Look", Enum.RenderPriority.Last.Value, function()
+                camera.CameraType = Enum.CameraType.Scriptable
+                camera.CFrame = ahead
+            end)
+            _G.move, _G.click, _G.entered = "none", "none", false
+            UIS.InputChanged:Connect(function(input, processed)
+                if input.UserInputType == Enum.UserInputType.MouseMovement then _G.move = processed end
+            end)
+            UIS.InputBegan:Connect(function(input, processed)
+                if input.UserInputType == Enum.UserInputType.MouseButton1 then _G.click = processed end
+            end)
+            _G.show = function(props)
+                if _G.shown then _G.shown:Destroy() end
+                _G.move, _G.click, _G.entered = "none", "none", false
+                local model = Instance.new("Model")
+                local function part(size, z)
+                    local p = Instance.new("Part")
+                    p.Anchored, p.Size, p.Position, p.Parent = true, size, Vector3.new(0, 60, z), model
+                    return p
+                end
+                local holder = part(Vector3.one, -20)
+                if props.wall then part(Vector3.new(6, 6, 1), -16) end
+                local gui = Instance.new("BillboardGui")
+                gui.Active, gui.AlwaysOnTop, gui.Size = true, props.top == true, UDim2.fromScale(5, 5)
+                local object = Instance.new(props.class or "ImageLabel")
+                object.Active, object.Size, object.Parent = true, UDim2.fromScale(1, 1), gui
+                object.MouseEnter:Connect(function() _G.entered = true end)
+                model.Parent = workspace
+                gui.Adornee, gui.Parent = holder, props.playerGui and player.PlayerGui or holder
+                holder.Destroying:Connect(function() gui:Destroy() end)
+                _G.shown = model
+            end
+        "#;
+        let cases = [
+            ("an Active ImageLabel", "{}", false),
+            ("behind a wall", "{ wall = true }", false),
+            ("AlwaysOnTop", "{ top = true }", false),
+            ("a TextButton", "{ class = 'TextButton' }", false),
+            ("under PlayerGui", "{ playerGui = true }", true),
+        ];
+        // A menu opened by another test would hide these GUIs from the mouse.
+        let _channel = rustudio_engine::gui::share_channel(2);
+        let mut game = Game::new(None);
+        let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        game.viewport_rect = view;
+        game.show_core_gui = false;
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let frame = |game: &mut Game, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(view), focused: true, events, ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(view, egui::Sense::click_and_drag());
+                game.update_game_mouse(ui.ctx(), &resp, ui.input(|i| i.pointer.delta()), &[]);
+                let took = game.draw_view_gui(&ctx, &ui.painter_at(view), view, &resp, true);
+                game.finish_view_gui(&ctx, view, 1.0 / 60.0);
+                game.game_viewport(ui, view, &resp, took);
+            })
+            .textures_delta
+            .clear();
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        };
+        for _ in 0..10 {
+            frame(&mut game, vec![]);
+        }
+        assert_eq!(game.run_luau(Side::Client, SETUP), None);
+        let mut wrong = Vec::new();
+        for (name, props, takes) in cases {
+            assert_eq!(game.run_luau(Side::Client, &format!("_G.show({props})")), None, "{name}");
+            for i in 0..8 {
+                let at = view.center() + egui::vec2(i as f32, 0.0);
+                frame(&mut game, vec![egui::Event::PointerMoved(at)]);
+            }
+            for pressed in [true, false] {
+                let press = egui::Event::PointerButton {
+                    pos: view.center() + egui::vec2(7.0, 0.0),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame(&mut game, vec![press]);
+            }
+            frame(&mut game, vec![]);
+            let seen = client_string(&mut game, "_G.out = `entered {_G.entered}, move {_G.move}, click {_G.click}`");
+            let entered = seen.starts_with("entered true");
+            if entered != takes || (!takes && seen != "entered false, move false, click false") {
+                wrong.push(format!("{name}: {seen}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A Play started with a device already chosen: the first client script
@@ -13100,6 +13466,106 @@ mod client_start_order_tests {
         let at = e.find("OUT[").unwrap_or_else(|| panic!("{e}"));
         let rest = &e[at + 4..];
         rest[..rest.rfind(']').unwrap()].to_string()
+    }
+
+    /// Scripts get mouse movement over an Active SurfaceGui as not processed,
+    /// though it still takes clicks. Each case runs with the mouse free and
+    /// locked to the center of the screen. Measured in Studio 0.751 with the
+    /// mouse free.
+    #[test]
+    fn a_surface_gui_leaves_mouse_movement_to_the_game() {
+        const SETUP: &str = r#"
+            local UIS, RS = game:GetService("UserInputService"), game:GetService("RunService")
+            local player, camera = game.Players.LocalPlayer, workspace.CurrentCamera
+            RS:BindToRenderStep("Look", Enum.RenderPriority.Last.Value, function()
+                camera.CameraType = Enum.CameraType.Scriptable
+                camera.CFrame = CFrame.new(0, 60, 0)
+                UIS.MouseBehavior = _G.locked and Enum.MouseBehavior.LockCenter or Enum.MouseBehavior.Default
+            end)
+            UIS.InputChanged:Connect(function(input, processed)
+                if input.UserInputType == Enum.UserInputType.MouseMovement then _G.move = processed end
+            end)
+            _G.show = function(props)
+                if _G.shown then _G.shown:Destroy() end
+                if _G.gui then _G.gui:Destroy() end
+                local part = Instance.new("Part")
+                part.Anchored, part.Size, part.Position = true, Vector3.new(16, 12, 1), Vector3.new(0, 60, -20)
+                local gui = Instance.new(props.screen and "ScreenGui" or "SurfaceGui")
+                if not props.screen then gui.Face, gui.Adornee = Enum.NormalId.Back, part end
+                local object = Instance.new(props.class or "ImageLabel")
+                object.Active, object.Size, object.Parent = true, UDim2.fromScale(1, 1), gui
+                object.MouseEnter:Connect(function() _G.entered = true end)
+                if object:IsA("GuiButton") then object.Activated:Connect(function() _G.clicked = true end) end
+                part.Parent = workspace
+                gui.Parent = (props.screen or props.playerGui) and player.PlayerGui or part
+                _G.shown, _G.gui, _G.locked = part, gui, props.locked == true
+                _G.move, _G.entered, _G.clicked = "none", false, false
+            end
+        "#;
+        // (what is shown, whether it takes mouse movement, whether it's a button)
+        let cases = [
+            ("class = 'Frame', screen = true", true, false),
+            ("class = 'ImageLabel'", false, false),
+            ("class = 'TextButton'", false, true),
+            ("class = 'ImageLabel', playerGui = true", false, false),
+            ("class = 'TextButton', playerGui = true", false, true),
+        ];
+        // (a menu another test opens would hide these GUIs from the mouse)
+        let _channel = rustudio_engine::gui::share_channel(2);
+        let mut game = Game::new(None);
+        let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        game.viewport_rect = view;
+        game.show_core_gui = false;
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let frame = |game: &mut Game, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(view), focused: true, events, ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(view, egui::Sense::click_and_drag());
+                game.update_game_mouse(ui.ctx(), &resp, ui.input(|i| i.pointer.delta()), &[]);
+                let took = game.draw_view_gui(&ctx, &ui.painter_at(view), view, &resp, true);
+                game.finish_view_gui(&ctx, view, 1.0 / 60.0);
+                game.game_viewport(ui, view, &resp, took);
+            })
+            .textures_delta
+            .clear();
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        };
+        for _ in 0..10 {
+            frame(&mut game, vec![]);
+        }
+        assert_eq!(game.run_luau(Side::Client, SETUP), None);
+        let mut wrong = Vec::new();
+        for locked in [false, true] {
+            for (props, takes_moves, button) in cases {
+                let name = format!("{{ {props}, locked = {locked} }}");
+                assert_eq!(game.run_luau(Side::Client, &format!("_G.show({name})")), None, "{name}");
+                for i in 0..8 {
+                    let at = view.center() + egui::vec2(i as f32, 0.0);
+                    frame(&mut game, vec![egui::Event::PointerMoved(at), egui::Event::MouseMoved(egui::Vec2::X)]);
+                }
+                assert_eq!(game.game_grab.is_some(), locked, "{name}: mouse locked");
+                let moved = client_string(&mut game, "_G.out = `entered {_G.entered}, move processed {_G.move}`");
+                if moved != format!("entered true, move processed {takes_moves}") {
+                    wrong.push(format!("{name}: {moved}"));
+                }
+                for pressed in [true, false] {
+                    let press = egui::Event::PointerButton {
+                        pos: view.center() + egui::vec2(7.0, 0.0),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    frame(&mut game, vec![press]);
+                }
+                frame(&mut game, vec![]);
+                let clicked = client_string(&mut game, "_G.out = tostring(_G.clicked)");
+                if clicked != button.to_string() {
+                    wrong.push(format!("{name}: clicked {clicked}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A chunk run between frames (the command bar, a harness) fires its own
@@ -13439,6 +13905,7 @@ mod client_start_order_tests {
     /// focus while W is still down.
     #[test]
     fn controller_lets_go_when_the_window_loses_focus() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut game = pad_game(Some("iphone_14"));
         game.controller_on = true;
         ptick(&mut game, 3);
@@ -13479,6 +13946,7 @@ mod client_start_order_tests {
     /// in Play on the client's view.
     #[test]
     fn left_drag_becomes_touch_not_mouse() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut game = pad_game(Some("iphone_14"));
         assert!(game.touch_mode());
         game.device = Some(device_view("xbox"));
@@ -13493,6 +13961,7 @@ mod client_start_order_tests {
     /// keyboard and mouse until the fingers come down (measured).
     #[test]
     fn left_alt_flips_a_phone_until_the_touch() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut game = pad_game(Some("iphone_14"));
         let ctx = egui::Context::default();
         let mut keys = |game: &mut Game, modifiers: egui::Modifiers| {
@@ -13513,6 +13982,7 @@ mod client_start_order_tests {
     /// (measured: MenuOpened, nothing on InputBegan).
     #[test]
     fn android_back_opens_the_menu_without_a_key() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut game = pad_game(Some("samsung_galaxy_a16"));
         assert_eq!(game.run_luau(Side::Client, "game:GetService('GuiService').MenuOpened:Connect(function() table.insert(_G.log, 'MenuOpened') end)"), None);
         pad_log(&mut game);
@@ -13539,9 +14009,47 @@ mod client_start_order_tests {
     }
 
     #[test]
+    fn final_move_precedes_lift_and_retouch_on_slow_client_ticks() {
+        use crate::touch::TouchEvent::{Began, Ended, Moved};
+        let _guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut game = pad_game(Some("iphone_14"));
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local uis = game:GetService("UserInputService")
+            _G.touches = {}
+            for _, name in {"TouchStarted", "TouchMoved", "TouchEnded"} do
+                uis[name]:Connect(function(io)
+                    table.insert(_G.touches, name .. ":" .. io.UserInputState.Name)
+                end)
+            end
+        "#), None);
+        let pos = egui::pos2(540.0, 200.0);
+        game.play.as_mut().unwrap().game.touch_input.push((Began { id: 10000, pos }, false));
+        tick(&mut game, 1);
+        // Android may deliver the final Move, Up and following Down before the next client tick.
+        let delta = egui::vec2(25.0, 0.0);
+        game.play.as_mut().unwrap().game.touch_input.extend([
+            (Moved { id: 10000, pos: pos + delta, delta }, false),
+            (Ended { id: 10000, pos: pos + delta }, false),
+            (Began { id: 10001, pos }, false),
+            (Moved { id: 10001, pos: pos + delta, delta }, false),
+        ]);
+        tick(&mut game, 1);
+        // Also deliver a normal lift with no subsequent Down in this tick.
+        game.play.as_mut().unwrap().game.touch_input.extend([
+            (Moved { id: 10001, pos: pos + delta * 2.0, delta }, false),
+            (Ended { id: 10001, pos: pos + delta * 2.0 }, false),
+        ]);
+        tick(&mut game, 1);
+        assert_eq!(
+            client_string(&mut game, "_G.out = table.concat(_G.touches, ',')"),
+            "TouchStarted:Begin,TouchMoved:Change,TouchEnded:End,TouchStarted:Begin,TouchMoved:Change,TouchMoved:Change,TouchEnded:End",
+        );
+    }
+
+    #[test]
     fn multi_touch_jump_and_camera_dont_stick() {
         let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if rustudio_core::default_scripts::studio_dir().is_none() {
+        if !rustudio_core::test_files::has_studio() {
             return;
         }
         let mut game = pad_game(Some("iphone_14"));
@@ -13625,21 +14133,19 @@ mod client_start_order_tests {
         "#);
         eprintln!("Jump state: fast_up={j_fast} down={j1} up={j2}");
         // 3. Drag camera with 1 finger where final Move + End land in the SAME frame!
-        let cam_before = client_string(&mut game, r#"
-            local cf = workspace.CurrentCamera.CFrame
-            local lv = cf.LookVector
-            _G.out = string.format("pos=%.2f,%.2f,%.2f look=%.3f,%.3f,%.3f", cf.Position.X, cf.Position.Y, cf.Position.Z, lv.X, lv.Y, lv.Z)
+        // Ignore vertical character motion from the jump above. A camera translation
+        // alone used to satisfy this assertion even when the second drag did nothing.
+        let camera_heading = |game: &mut Game| client_string(game, r#"
+            local lv = workspace.CurrentCamera.CFrame.LookVector
+            _G.out = string.format("%.3f,%.3f", lv.X, lv.Z)
         "#);
+        let cam_before = camera_heading(&mut game);
         run_frame(&mut game, vec![mk_touch(2, egui::TouchPhase::Start, cam_win1)]);
         run_frame(&mut game, vec![
             mk_touch(2, egui::TouchPhase::Move, cam_win2),
             mk_touch(2, egui::TouchPhase::End, cam_win2),
         ]);
-        let cam_after1 = client_string(&mut game, r#"
-            local cf = workspace.CurrentCamera.CFrame
-            local lv = cf.LookVector
-            _G.out = string.format("pos=%.2f,%.2f,%.2f look=%.3f,%.3f,%.3f", cf.Position.X, cf.Position.Y, cf.Position.Z, lv.X, lv.Y, lv.Z)
-        "#);
+        let cam_after1 = camera_heading(&mut game);
         // 4. Drag camera AGAIN with a new finger id (3) — must ROTATE, NOT pinch-zoom!
         run_frame(&mut game, vec![mk_touch(3, egui::TouchPhase::Start, cam_win1)]);
         run_frame(&mut game, vec![mk_touch(3, egui::TouchPhase::Move, cam_win2)]);
@@ -13647,15 +14153,12 @@ mod client_start_order_tests {
             mk_touch(3, egui::TouchPhase::Move, cam_win2 + egui::vec2(40.0, 0.0)),
             mk_touch(3, egui::TouchPhase::End, cam_win2 + egui::vec2(40.0, 0.0)),
         ]);
-        let cam_after2 = client_string(&mut game, r#"
-            local cf = workspace.CurrentCamera.CFrame
-            local lv = cf.LookVector
-            _G.out = string.format("pos=%.2f,%.2f,%.2f look=%.3f,%.3f,%.3f", cf.Position.X, cf.Position.Y, cf.Position.Z, lv.X, lv.Y, lv.Z)
-        "#);
+        let cam_after2 = camera_heading(&mut game);
         eprintln!("Cam before: {cam_before}\nCam after1: {cam_after1}\nCam after2: {cam_after2}");
         assert_eq!(j_fast, "false");
         assert_eq!(j1, "true");
         assert_eq!(j2, "false");
+        assert_ne!(cam_before, cam_after1, "first drag must rotate camera");
         assert_ne!(cam_after1, cam_after2, "second drag must still rotate camera");
 
         // The OS reports a compatibility mouse for the first finger only.
@@ -13824,7 +14327,7 @@ mod client_start_order_tests {
     #[test]
     fn mobile_dynamic_thumbstick_re_touch_and_multitouch_camera_stay_synced() {
         let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if rustudio_core::default_scripts::studio_dir().is_none() {
+        if !rustudio_core::test_files::has_studio() {
             return;
         }
         let mut game = pad_game(Some("iphone_14"));
@@ -13957,7 +14460,7 @@ mod client_start_order_tests {
     #[test]
     fn multi_touch_tap_activates_equipped_tool() {
         let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if rustudio_core::default_scripts::studio_dir().is_none() {
+        if !rustudio_core::test_files::has_studio() {
             return;
         }
         let mut game = pad_game(Some("iphone_14"));
@@ -14047,7 +14550,7 @@ mod client_start_order_tests {
     fn first_person_separated_taps_do_not_turn_the_camera() {
         use egui::{Event, TouchPhase};
         let _guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if rustudio_core::default_scripts::studio_dir().is_none() {
+        if !rustudio_core::test_files::has_studio() {
             return;
         }
         struct Reset;
@@ -14111,7 +14614,7 @@ mod client_start_order_tests {
     #[test]
     fn native_touch_pointerdown_before_touchstart_rotates_camera() {
         let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if rustudio_core::default_scripts::studio_dir().is_none() {
+        if !rustudio_core::test_files::has_studio() {
             return;
         }
         // Replays eframe's exact web touch event sequence: browsers fire
@@ -14488,6 +14991,79 @@ mod client_start_order_tests {
             "#),
             None
         );
+    }
+
+    /// A respawn goes to Player.RespawnLocation, set on the server, when it can
+    /// be used; otherwise to the usual spawn. (Conditions: Roblox's docs for
+    /// Player.RespawnLocation and SpawnLocation.Enabled.)
+    #[test]
+    fn a_player_respawns_at_its_respawn_location() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local first = workspace:FindFirstChildOfClass("SpawnLocation")
+                first.Duration = 0
+                local function spawn(name, x)
+                    local s = Instance.new("SpawnLocation")
+                    s.Name, s.Anchored, s.Size = name, true, Vector3.new(6, 2, 6)
+                    s.CFrame = CFrame.new(x, 40, 0) * CFrame.Angles(0, math.rad(90), 0)
+                    s.Duration = 7
+                    -- after `first`, so the usual choice stays `first`
+                    s.Parent = workspace
+                    return s
+                end
+                _G.first, _G.check = first, spawn("Check", 200)
+                _G.player = game:GetService("Players"):GetPlayers()[1]
+                local red = Instance.new("Team")
+                red.TeamColor, red.AutoAssignable = BrickColor.new("Bright red"), false
+                red.Parent = game:GetService("Teams")
+                _G.red = red
+            "#),
+            None
+        );
+        // Whether the character then stands at Check, or at the usual spawn.
+        let mut case = |name: &str, side: Side, setup: &str, at_check: bool| {
+            assert_eq!(game.run_luau(side, setup), None, "{name}");
+            tick(&mut game, 5);
+            let load = "_G.before = _G.player.Character _G.player:LoadCharacter()";
+            assert_eq!(game.run_luau(Side::Server, load), None, "{name}");
+            // (the character comes with a later frame)
+            tick(&mut game, 5);
+            let check = format!(
+                r#"
+                    assert(_G.player.Character ~= _G.before, "no new character")
+                    local spawn = {at_check} and _G.check or _G.first
+                    local root = _G.player.Character.HumanoidRootPart
+                    local at = root.Position - (spawn.Position + Vector3.yAxis * spawn.Size.Y / 2)
+                    assert(Vector3.new(at.X, 0, at.Z).Magnitude < 0.1, `at {{root.Position}}`)
+                    _G.height = _G.height or at.Y
+                    assert(at.Y > 2 and math.abs(at.Y - _G.height) < 0.1, `{{at.Y}} above it, not {{_G.height}}`)
+                    local facing = root.CFrame.LookVector:Dot(spawn.CFrame.LookVector)
+                    assert(facing > 0.99, `facing {{root.CFrame.LookVector}}`)
+                    local field = _G.player.Character:FindFirstChildOfClass("ForceField")
+                    assert((field ~= nil) == {at_check}, `ForceField {{field}}`)
+                "#
+            );
+            assert_eq!(game.run_luau(Side::Server, &check), None, "{name}");
+        };
+        const SET: &str = "_G.player.RespawnLocation = _G.check";
+        case("set by nobody", Side::Server, "", false);
+        // A LocalScript's write to a property stays on its client.
+        let local = "game.Players.LocalPlayer.RespawnLocation = workspace:WaitForChild('Check')";
+        case("set by a client", Side::Client, local, false);
+        case("set by the server", Side::Server, SET, true);
+        case("disabled", Side::Server, "_G.check.Enabled = false", false);
+        case("enabled again", Side::Server, "_G.check.Enabled = true", true);
+        case("out of the Workspace", Side::Server, "_G.check.Parent = game.ServerStorage", false);
+        case("deeper in the Workspace", Side::Server, "_G.check.Parent = Instance.new('Folder', workspace)", true);
+        case("another team's", Side::Server, "_G.check.TeamColor = _G.red.TeamColor _G.check.Neutral = false", false);
+        case("its own team's", Side::Server, "_G.player.Team = _G.red", true);
+        case("neutral, for a team player", Side::Server, "_G.check.TeamColor = BrickColor.Blue() _G.check.Neutral = true", true);
+        case("cleared", Side::Server, "_G.player.RespawnLocation = nil", false);
+        case("destroyed", Side::Server, "_G.player.RespawnLocation = _G.check _G.check:Destroy()", false);
+        game.stop_play(&mut ());
     }
 
     #[test]

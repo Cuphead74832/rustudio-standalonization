@@ -2602,6 +2602,90 @@ mod tests {
         );
     }
 
+    #[test]
+    fn layered_clothing_accessory_keeps_can_collide_false_on_death_ragdoll() {
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let sp = game
+            .doc
+            .find_child(root, "StarterPlayer")
+            .expect("StarterPlayer");
+        game.doc
+            .dom
+            .get_by_ref_mut(sp)
+            .unwrap()
+            .properties
+            .insert(
+                rbx_dom_weak::ustr("CharacterBreakJointsOnDeath"),
+                rbx_dom_weak::types::Variant::Bool(false),
+            );
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        for _ in 0..90 {
+            if game.play_has_character() {
+                break;
+            }
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert!(game.play_has_character());
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local p = game.Players:GetPlayers()[1]
+                    local ch = p.Character
+                    local torso = ch:WaitForChild("UpperTorso")
+                    local bodyAtt = torso:FindFirstChildOfClass("Attachment") or Instance.new("Attachment", torso)
+
+                    local acc = Instance.new("Accessory")
+                    acc.Name = "Outline3DClothing"
+                    local handle = Instance.new("MeshPart")
+                    handle.Name = "Handle"
+                    handle.Size = Vector3.new(4, 5, 2)
+                    handle.CanCollide = false
+                    handle.CFrame = torso.CFrame
+                    handle.Parent = acc
+                    local wl = Instance.new("WrapLayer")
+                    wl.Parent = handle
+                    local hatAtt = Instance.new("Attachment")
+                    hatAtt.Name = bodyAtt.Name
+                    hatAtt.Parent = handle
+                    local rc = Instance.new("RigidConstraint")
+                    rc.Name = "AccessoryRigidConstraint"
+                    rc.Attachment0 = hatAtt
+                    rc.Attachment1 = bodyAtt
+                    rc.Parent = handle
+                    acc.Parent = ch
+
+                    ch.HumanoidRootPart.CanCollide = false
+                    local h = ch:FindFirstChildOfClass("Humanoid")
+                    h.Health = 0
+                "#
+            ),
+            None
+        );
+        for _ in 0..20 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local p = game.Players:GetPlayers()[1]
+                    local ch = p.Character
+                    local handle = ch.Outline3DClothing.Handle
+                    assert(handle.CanCollide == false, "3D clothing Accessory Handle must stay CanCollide=false on death ragdoll")
+                    assert(ch.UpperTorso.CanCollide == true, "UpperTorso must collide on death ragdoll")
+                    assert(ch.LeftUpperArm.CanCollide == true, "LeftUpperArm must collide on death ragdoll")
+                    assert(ch.HumanoidRootPart.CanCollide == false, "HumanoidRootPart must keep its own CanCollide when BreakJointsOnDeath=false")
+                "#
+            ),
+            None
+        );
+    }
+
     fn step(g: &mut Game, n: usize) {
         let ctx = egui::Context::default();
         for _ in 0..n {

@@ -452,7 +452,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("SetAudioApiByDefault", "SoundService"),
     ("GetPeakLevel", "SoundService"),
     ("GetListenerWorldCFrame", "SoundService"),
-    ("GetAudioInstances", "SoundService"),
     ("GetSoundMemoryData", "SoundService"),
     ("GetIsMaterialActionAsToolEnabled", "MaterialService"),
     ("GetMaterialOverrideChanged", "MaterialService"),
@@ -2290,7 +2289,7 @@ fn http_start_inner(lua: &Lua, (hs, method, url, headers, body): (LInst, String,
         url,
         headers: http::studio_headers(hv, place_id),
         body: body.map(|b| b.as_bytes().to_vec()),
-    }))
+    }, crate::runtime::security::current(lua) == crate::runtime::security::PLUGIN_IDENT))
 }
 
 /// `__svc_http_internal_start(method, url, headers, body)` → request id (CoreScript / built-in plugin only).
@@ -2329,6 +2328,9 @@ fn http_internal_start(
         Value::String(b) => Some(b.as_bytes().to_vec()),
         _ => None,
     };
+    if let Some((status, body)) = super::media::voice::chat::answer(lua, &method, &url) {
+        return Ok((Some(http::answered(status, body)), None));
+    }
     let id = http::start_internal(http::Request {
         method,
         url,
@@ -3432,7 +3434,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         "ServerRegion" if class == "DataModel" => s(lua, "")?,
         "GearGenreSetting" if class == "DataModel" => enum_val(lua, "GearGenreSetting", 0)?,
         "ClientGitHash" if class == "RunService" => s(lua, "000000")?,
-        "ClientFeatures" | "ServerFeatures" if class == "AvatarChatService" => Value::Integer(0),
+        "ClientFeatures" | "ServerFeatures" if class == "AvatarChatService" => Value::Integer(super::media::voice::chat::features(lua)),
         "ClientFeaturesInitialized" if class == "AvatarChatService" => Value::Boolean(true),
         "Active" if class == "VideoCaptureService" => Value::Boolean(false),
         "CameraID" if class == "VideoCaptureService" => s(lua, "")?,
@@ -3854,8 +3856,10 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                                 let mut w = world(lua)?;
                                 if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
                                     inst.properties.insert(rbx_dom_weak::ustr("Value"), Variant::Int64(kept));
+                                    inst.properties.insert(rbx_dom_weak::ustr("value"), Variant::Int64(kept));
                                 }
                                 w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("value"));
                                 w.record(RepOp::Prop(r, "Value".into()));
                             }
                             let v = Value::Number(kept as f64);
@@ -3877,8 +3881,10 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                                 let mut w = world(lua)?;
                                 if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
                                     inst.properties.insert(rbx_dom_weak::ustr("Value"), Variant::Float64(kept));
+                                    inst.properties.insert(rbx_dom_weak::ustr("value"), Variant::Float64(kept));
                                 }
                                 w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("value"));
                                 w.record(RepOp::Prop(r, "Value".into()));
                             }
                             let v = Value::Number(kept);
@@ -3889,32 +3895,78 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     }
                 } else if is_int {
                     let def = if key == "MaxValue" { 10 } else { 0 };
-                    let old = read_i64(world(lua)?.d(), key, def);
+                    let (old, old_val, cur_min, cur_max) = {
+                        let w = world(lua)?;
+                        let d = w.d();
+                        (read_i64(d, key, def), read_i64(d, "Value", 0), read_i64(d, "MinValue", 0), read_i64(d, "MaxValue", 10))
+                    };
                     let next = cast_i64(raw_f64);
                     if next != old {
+                        let (min, max) = if key == "MinValue" { (next, cur_max) } else { (cur_min, next) };
+                        let mut clamped = old_val;
+                        if clamped < min { clamped = min; }
+                        if clamped > max { clamped = max; }
                         {
                             let mut w = world(lua)?;
                             if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
                                 inst.properties.insert(rbx_dom_weak::ustr(key), Variant::Int64(next));
+                                if clamped != old_val {
+                                    inst.properties.insert(rbx_dom_weak::ustr("Value"), Variant::Int64(clamped));
+                                    inst.properties.insert(rbx_dom_weak::ustr("value"), Variant::Int64(clamped));
+                                }
                             }
                             w.dm().mark_prop(r, rbx_dom_weak::ustr(key));
                             w.record(RepOp::Prop(r, key.to_string()));
+                            if clamped != old_val {
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("value"));
+                                w.record(RepOp::Prop(r, "Value".into()));
+                            }
                         }
                         world(lua)?.fire(r, &format!("Changed:{key}"), vec![]);
+                        if clamped != old_val {
+                            let v = Value::Number(clamped as f64);
+                            let mut w = world(lua)?;
+                            w.fire(r, "Changed:Value", vec![]);
+                            w.fire(r, "Changed", vec![v]);
+                        }
                     }
                 } else {
                     let def = if key == "MaxValue" { 1.0 } else { 0.0 };
-                    let old = read_num(world(lua)?.d(), key, def);
+                    let (old, old_val, cur_min, cur_max) = {
+                        let w = world(lua)?;
+                        let d = w.d();
+                        (read_num(d, key, def), read_num(d, "Value", 0.0), read_num(d, "MinValue", 0.0), read_num(d, "MaxValue", 1.0))
+                    };
                     if raw_f64 != old {
+                        let (min, max) = if key == "MinValue" { (raw_f64, cur_max) } else { (cur_min, raw_f64) };
+                        let mut clamped = old_val;
+                        if clamped < min { clamped = min; }
+                        if clamped > max { clamped = max; }
                         {
                             let mut w = world(lua)?;
                             if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
                                 inst.properties.insert(rbx_dom_weak::ustr(key), Variant::Float64(raw_f64));
+                                if clamped != old_val {
+                                    inst.properties.insert(rbx_dom_weak::ustr("Value"), Variant::Float64(clamped));
+                                    inst.properties.insert(rbx_dom_weak::ustr("value"), Variant::Float64(clamped));
+                                }
                             }
                             w.dm().mark_prop(r, rbx_dom_weak::ustr(key));
                             w.record(RepOp::Prop(r, key.to_string()));
+                            if clamped != old_val {
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("value"));
+                                w.record(RepOp::Prop(r, "Value".into()));
+                            }
                         }
                         world(lua)?.fire(r, &format!("Changed:{key}"), vec![]);
+                        if clamped != old_val {
+                            let v = Value::Number(clamped);
+                            let mut w = world(lua)?;
+                            w.fire(r, "Changed:Value", vec![]);
+                            w.fire(r, "Changed", vec![v]);
+                        }
                     }
                 }
                 return Ok(true);
@@ -5946,5 +5998,81 @@ mod fixed_simulation_bind_tests {
             _G.ok = true
         "#);
         assert_eq!(global(&rt, "return tostring(_G.ok)"), "true");
+    }
+
+    #[test]
+    fn constrained_values_read_serialized_lowercase_value_and_clamp_bounds() {
+        let rt = server_world(false);
+        {
+            let mut w = rt.world_mut().unwrap();
+            let ws = w.d().workspace().unwrap();
+            w.dm().dom.insert(
+                ws,
+                rbx_dom_weak::InstanceBuilder::new("DoubleConstrainedValue")
+                    .with_name("LeftArm")
+                    .with_property("MinValue", 0.0f64)
+                    .with_property("MaxValue", 100.0f64)
+                    .with_property("value", 100.0f64),
+            );
+            w.dm().dom.insert(
+                ws,
+                rbx_dom_weak::InstanceBuilder::new("IntConstrainedValue")
+                    .with_name("DoorAngle")
+                    .with_property("MinValue", 0i64)
+                    .with_property("MaxValue", 90i64)
+                    .with_property("value", 45i64),
+            );
+        }
+
+        rt.lua
+            .load(r#"
+                local arm = workspace:WaitForChild("LeftArm")
+                local door = workspace:WaitForChild("DoorAngle")
+                assert(arm.Value == 100, "expected 100 from serialized lowercase value, got " .. tostring(arm.Value))
+                assert(arm.ConstrainedValue == 100)
+                assert(arm.value == 100)
+                assert(door.Value == 45, "expected 45 from serialized lowercase value, got " .. tostring(door.Value))
+
+                local seen = {}
+                arm.Changed:Connect(function(v) table.insert(seen, v) end)
+
+                -- Writing same value must not fire Changed.
+                arm.Value = 100
+                -- Writing out of bounds clamps to [0, 100].
+                arm.Value = 150
+                arm.Value = 65.5
+                -- Lowering MaxValue below Value clamps Value and fires Changed.
+                arm.MaxValue = 50
+                -- Raising MinValue above Value clamps Value and fires Changed.
+                arm.MinValue = 60
+                arm.MaxValue = 80
+                _G.arm_val = arm.Value
+                _G.seen_len = #seen
+                _G.seen_1 = seen[1]
+                _G.seen_2 = seen[2]
+                _G.seen_3 = seen[3]
+
+                -- Lowering door.MaxValue clamps integer value too.
+                door.MaxValue = 30
+                _G.door_val = door.Value
+            "#)
+            .set_name("=ConstrainedValueTest")
+            .exec()
+            .unwrap();
+        rt.dispatch();
+
+        assert_eq!(global(&rt, "return tostring(_G.arm_val)"), "60");
+        assert_eq!(global(&rt, "return tostring(_G.door_val)"), "30");
+        assert_eq!(global(&rt, "return tostring(_G.seen_1)"), "65.5");
+        assert_eq!(global(&rt, "return tostring(_G.seen_2)"), "50");
+        assert_eq!(global(&rt, "return tostring(_G.seen_3)"), "60");
+
+        // Serialized lowercase `value` stays in sync for saving/cloning.
+        let w = rt.world_mut().unwrap();
+        let ws = w.d().workspace().unwrap();
+        let arm = w.d().find_named(ws, "LeftArm").unwrap();
+        let door = w.d().find_named(ws, "DoorAngle").unwrap();
+        assert_eq!(w.d().dom.get_by_ref(arm).unwrap().properties.get(&rbx_dom_weak::ustr("value")), Some(&rbx_dom_weak::types::Variant::Float64(60.0)));
+        assert_eq!(w.d().dom.get_by_ref(door).unwrap().properties.get(&rbx_dom_weak::ustr("value")), Some(&rbx_dom_weak::types::Variant::Int64(30)));
     }
 }

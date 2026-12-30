@@ -1,7 +1,8 @@
-# Standalonization fork — modifications
+# Standalonization fork - modifications
 
 This is a modified version of rustudio (GPL-3.0-only; see LICENSE and
-CREDITS.md for original authorship/attribution), based on commit 560adf00.
+CREDITS.md for original authorship/attribution), based on upstream 0.11.5 (a00f0eb8), manually re-applied over the
+standalonization fork; upstream Actions/workflow changes were skipped.
 Modifications in this fork, for personal game preservation:
 
 - Removed Publish/Save to Roblox entry points and official Team Create UI.
@@ -22,12 +23,13 @@ Modifications in this fork, for personal game preservation:
   tolerant), `IsStudio()` false, no internet fetching.
 - Local Team Create: host/join a session from the home page over TCP
   (whole-place sync).
-- Mac/Android export targets (Client-only, always single-file):
-  Mac `.app` bundle (universal template, payload overlay, ad-hoc
-  signing after append), Android signed `.apk`
-  (all ABIs, payload asset injection, per-computer signing key
-  generated on first studio start and auto-renewed; no shared key).
-  Template build scripts in `bash tools/standalone/build-mac.sh` /
+- Mac export target (Client-only, always single-file): `.app` bundle
+  (universal template, payload overlay, ad-hoc signing after append).
+  Android standalone support is currently scrapped due to lack of
+  resources and heavy requirements, and it is commented out, with no
+  plans to make an Android standalone due to this; however, the studio
+  part can still be attempted to compile.
+  Template build script in `bash tools/standalone/build-mac.sh` /
   `bash tools/standalone/build-android.sh`, CI in
   `.github/workflows/standalone-templates.yml`;
   `templates/templates.json` catalogs templates a package did not
@@ -104,7 +106,7 @@ Edit round 2 (2026-12-26, the test report):
   project export-profiles.json); client teleport lockup fixed (the
   destination instance's peer errored on the guest's in-flight input
   packets from the previous place and was dropped, freezing the
-  client on the loading screen — pre-join non-Hello packets are now
+  client on the loading screen - pre-join non-Hello packets are now
   dropped, stale queued packets drained on teleport rejoin, guest
   snapshot drain is time-budgeted during chunked joins with smaller
   join chunks, the old place's viewport is not rendered under the
@@ -112,7 +114,7 @@ Edit round 2 (2026-12-26, the test report):
   purchase prompts say "This purchase is emulated, you will not be
   charged. Enjoy :)" (regular, bulk, and subscription prompts;
   Studio text unchanged).
-- Edit round 5: client teleport freeze root-caused deeper — the QUIC
+- Edit round 5: client teleport freeze root-caused deeper - the QUIC
   link's recv polled both reliable and unreliable queues and dropped
   the second message whenever both were ready, losing teleport
   notices/snapshot chunks on real connections (invisible to the
@@ -134,7 +136,7 @@ Edit round 2 (2026-12-26, the test report):
 - Edit round 6: Export Profiles Options are pinned visible below the
   scrolling fields (window sized/clamped to screen), including the
   new "Debug logs" checkbox (off by default; only then does a
-  standalone write standalone.log — phase lines still go to stderr).
+  standalone write standalone.log - phase lines still go to stderr).
   Web template key slot fixed: the standalone crate was
   dead-code-eliminated from the wasm because nothing reachable
   referenced it; the web entry now anchors the slot, the slot
@@ -213,7 +215,7 @@ Edit round 2 (2026-12-26, the test report):
   fetch, TeleportService parity including the client
   disconnect/reconnect hello declaring the destination PlaceId
   (host unchanged), emulated purchase text, mic/anticheat/
-  identity-lookup rules and Debug logs off by default — all by
+  identity-lookup rules and Debug logs off by default - all by
   running the same native standalone runtime as Windows/Linux/Mac.
   DataStore savefile, standalone config and the opt-in debug log
   live in app-private storage, never the read-only native-lib dir.
@@ -247,10 +249,20 @@ Edit round 2 (2026-12-26, the test report):
   (standalone-templates.yml) are deleted, with their needs and
   artifact download references: macOS runners are scarce, and a
   queued/timed-out Mac template job must never abort the Android
-  or studio jobs again. This is workflows only — the local
+  or studio jobs again. This is workflows only - the local
   `bash tools/standalone/build-mac.sh`, the Mac export platform
   and .app assembly are unchanged. Packages catalogue mac-client
   as not built with a reason pointing at the local script, and
   package scripts never require it. The mac studio platform
   choice in studio-build.yml remains and still needs a macOS
   runner when selected.
+
+- Upstream 0.11.5 manually applied: Audio API and local voice chat
+  (microphone kept, whole engine, studio and standalones, both peers;
+  speech is never sent to Roblox services), Luau Analysis, device-play
+  LAN pairing, UGC/avatar import, mobile Browser panel, web offline
+  studio support, MCP updates, engine honours and physics/render fixes.
+  Roblox cloud publish/save/upload and Team Create cloud stay removed.
+  Window/taskbar frame fixes apply to the studio only, not standalones.
+- Auto-updater removed completely: official rustudio updates are never
+  checked, downloaded or installed by this fork.

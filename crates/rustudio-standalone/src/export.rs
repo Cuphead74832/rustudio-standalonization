@@ -4,7 +4,7 @@
 use crate::payload::append_payload_to_exe;
 use crate::place::transform_place_scripts;
 use crate::project::{offline_project_assets_dir, scan_offline_project};
-use crate::platforms::{assemble_android_apk, assemble_mac_app};
+use crate::platforms::assemble_mac_app; // assemble_android_apk scrapped/commented out
 use crate::{
     missing_template_error, AndroidSigning, ExportProfile, Payload, PayloadKey, PlaceEntry,
     StandaloneManifest, TargetPlatform, TemplateKind,
@@ -462,14 +462,11 @@ pub fn export_standalone(req: &ExportRequest) -> Result<ExportReport, String> {
                 &payload,
                 &session_key,
             )?,
-            TargetPlatform::Android => assemble_android_apk(
-                &req.template_path,
-                &req.output_dir,
-                profile,
-                &payload,
-                &session_key,
-                req.android_signing.as_ref(),
-            )?,
+            // Android standalone is scrapped and commented out:
+            // TargetPlatform::Android => assemble_android_apk(...)?,
+            TargetPlatform::Android => {
+                return Err("Android standalone support is scrapped (lack of resources and heavy requirements); export for Windows, Linux or Mac instead".into());
+            }
             TargetPlatform::Windows | TargetPlatform::Linux => {
                 unreachable!("forces_single_file is Mac/Android only")
             }

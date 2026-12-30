@@ -177,6 +177,10 @@ pub enum LiveEvent {
     Batch(Vec<RepOp>),
     Ready,
     Identity(u64),
+    /// The server's replication schema: which properties it sends at all, so
+    /// one left out of a record can be told from one it never sends.
+    #[cfg(not(target_arch = "wasm32"))]
+    Schema(Arc<Schema>),
     Notice(String),
     /// A persistent document edit was not transmitted; saving must stay blocked.
     EditRejected(String),
@@ -1404,6 +1408,7 @@ async fn receive_lane(
                         "Team Create compressed packet error (place={place}, channel={channel}, lane={tag:02x?}, bytes={}): {error:?}",
                         frame.len()
                     );
+                    transport_closed.store(true, Ordering::Release);
                     emit(
                         &tx,
                         &cancel,
@@ -1550,6 +1555,7 @@ async fn receive_lane(
                     let _ = file.write_all(&rtcio::frame(&frame));
                 }
             }
+            transport_closed.store(true, Ordering::Release);
             emit(
                 &tx,
                 &cancel,
@@ -1563,6 +1569,11 @@ async fn receive_lane(
         }
         if frame[0] == packet_id::NEW_SCHEMA {
             *shared_schema.lock().unwrap() = decoder.schema.clone();
+            if let Some(schema) = decoder.schema.clone() {
+                if !emit(&tx, &cancel, LiveEvent::Schema(Arc::new(schema))).await {
+                    return;
+                }
+            }
         }
         for op in &ops {
             if let RepOp::Ping(ping) = op {
@@ -2098,8 +2109,8 @@ async fn run(
                             ready = true;
                         }
                         Err(mpsc::TryRecvError::Disconnected) => {
-                            finish_rx = None;
-                            ready_done.store(true, Ordering::Release);
+                            // Do not fall through to the non-builder Ready path without a model.
+                            return Err(NetError::Other("Team Create model builder stopped".into()));
                         }
                         Err(mpsc::TryRecvError::Empty) => {}
                     }
@@ -2109,12 +2120,9 @@ async fn run(
                     let btx = initial.lock().unwrap().builder.take();
                     if let Some(btx) = btx {
                         let (done_tx, done_rx) = mpsc::sync_channel(1);
-                        if btx.send(BuilderMsg::Finish(done_tx)).is_ok() {
-                            finish_rx = Some(done_rx);
-                        } else {
-                            ready_done.store(true, Ordering::Release);
-                            break 'session;
-                        }
+                        btx.send(BuilderMsg::Finish(done_tx))
+                            .map_err(|_| NetError::Other("Team Create model builder stopped".into()))?;
+                        finish_rx = Some(done_rx);
                     } else {
                         if !emit(&tx, &cancel, LiveEvent::Ready).await { break 'session; }
                         ready = true;

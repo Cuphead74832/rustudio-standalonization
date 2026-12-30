@@ -30,7 +30,16 @@ pub struct Game {
     pub default_player_scripts: bool,
     pub log_cleared: bool,
     pub log_drained: usize,
+    /// The last frame something was loading (`loading`), as far as a headless
+    /// screenshot run looked (run_harness.rs).
+    pub loading_at: u64,
+    /// The edit view left parts or terrain for later frames.
+    pub(crate) scene_more: bool,
     pub viewport_drawn: bool,
+    /// The egui pass number when a Client viewport last drew CoreGui on the
+    /// main window (used to decide whether Roblox's own top-bar mic button is
+    /// actually visible on screen this frame).
+    pub(crate) client_core_gui_drawn_pass: std::cell::Cell<Option<u64>>,
     pub doc: Document,
     pub cam: Camera,
     pub scene: Scene,
@@ -94,6 +103,10 @@ pub struct Game {
     pub play_here: Option<Vec3>,
     /// Where the 3D image is: the whole panel, or a simulated device's screen.
     pub viewport_rect: egui::Rect,
+    /// Full OS window / screen size in logical points (`ctx.content_rect().size()`),
+    /// used to determine device orientation when the 3D viewport is a docked
+    /// panel narrower than the full screen (e.g. iPad landscape Desktop UI).
+    pub window_screen_size: Option<[f32; 2]>,
     /// Real device safe-area insets `[left, top, right, bottom]` in logical
     /// points (e.g. iOS Dynamic Island / notch & home bar on mobile web/Android).
     /// Used when `device` (the desktop Device Simulator) is `None`.
@@ -194,6 +207,7 @@ pub struct Game {
     pub wrap_gen: u64,
     pub skin_gen: u64,
     pub vfs_gen: u64,
+    pub device_content_gen: u64,
     /// Uploaded layered-clothing pieces: (fitting, piece) → (mesh, centre, extent).
     pub wrap_meshes: HashMap<(usize, usize), (u32, glam::Vec3, glam::Vec3)>,
     /// Fitting failures already reported.
@@ -261,6 +275,31 @@ pub struct Game {
     pub show_wireframe: bool,
     #[cfg(test)]
     pub(crate) force_native_touch: bool,
+    #[cfg(test)]
+    pub(crate) force_hardware_keyboard: bool,
+}
+
+#[cfg(not(test))]
+static LAST_WINDOW_SCREEN_SIZE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(test))]
+fn store_window_screen_size(size: [f32; 2]) {
+    if size[0].is_finite() && size[1].is_finite() && size[0] > 0.0 && size[1] > 0.0 {
+        let packed = ((size[0].to_bits() as u64) << 32) | (size[1].to_bits() as u64);
+        LAST_WINDOW_SCREEN_SIZE.store(packed, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(test))]
+fn load_window_screen_size() -> Option<[f32; 2]> {
+    let packed = LAST_WINDOW_SCREEN_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+    if packed == 0 {
+        return None;
+    }
+    let w = f32::from_bits((packed >> 32) as u32);
+    let h = f32::from_bits(packed as u32);
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some([w, h])
 }
 
 #[cfg(test)]
@@ -322,21 +361,36 @@ impl Game {
         }
     }
 
-    /// True when running on a real touch device (mobile web / Android) without
-    /// the desktop Device Simulator active.
+    /// Records the full OS window / screen size in logical points so
+    /// `device_input()` can determine screen orientation even when the 3D
+    /// viewport is narrowed by docked Desktop UI panels (or stepped on a
+    /// background Play worker thread).
+    pub fn note_window_screen_size(&mut self, size: egui::Vec2) {
+        if size.x.is_finite() && size.y.is_finite() && size.x > 0.0 && size.y > 0.0 {
+            let s = [size.x, size.y];
+            self.window_screen_size = Some(s);
+            #[cfg(not(test))]
+            store_window_screen_size(s);
+        }
+    }
+
+    /// True when running on a real touch device (mobile web / Android / iOS)
+    /// without the desktop Device Simulator active.
     pub fn native_touch_mode(&self) -> bool {
         #[cfg(test)]
         if self.device.is_none() && self.force_native_touch {
             return true;
         }
         #[cfg(target_os = "android")]
-        if rustudio_core::android_ffi::is_chromeos() && !rustudio_core::rustudio_settings::mobile_ui() {
+        if (rustudio_core::android_ffi::is_chromeos()
+            && !rustudio_core::rustudio_settings::mobile_ui())
+            || rustudio_core::android_ffi::has_hardware_keyboard()
+        {
             return false;
         }
-        #[cfg(target_os = "ios")]
-        if rustudio_core::ios_ffi::has_hardware_keyboard() {
-            return false;
-        }
+        // Keep touch mode active on iOS/iPadOS even when a Smart Keyboard /
+        // Magic Keyboard is attached so real finger touches (camera drag,
+        // thumbstick, jump) continue working alongside hardware WASD.
         self.device.is_none()
             && (cfg!(any(target_os = "android", target_os = "ios"))
                 || (cfg!(target_arch = "wasm32")
@@ -356,19 +410,43 @@ impl Game {
                 let w = self.viewport_rect.width().max(1.0);
                 let h = self.viewport_rect.height().max(1.0);
                 let safe = self.active_native_safe_insets(self.viewport_rect);
+                #[cfg(not(test))]
+                let win_size = self.window_screen_size.or_else(load_window_screen_size);
+                #[cfg(test)]
+                let win_size = self.window_screen_size;
+                // On a tablet in landscape Desktop UI, docked sidebars
+                // (Explorer + Properties) can make the center 3D panel taller
+                // than wide (`h > w`). Check the actual window/screen
+                // orientation so `PlayerGui.CurrentScreenOrientation` does not
+                // flip to Portrait and expand Roblox's DynamicThumbstick to
+                // 100% width across the right-side camera drag zone.
+                let portrait = match win_size {
+                    Some([sw, sh]) if !rustudio_core::rustudio_settings::mobile_ui() => {
+                        sh > sw && h > w
+                    }
+                    Some([sw, sh]) => sh > sw,
+                    None => h > w,
+                };
+                #[cfg(test)]
+                let hw_keyboard = self.force_hardware_keyboard;
+                #[cfg(all(not(test), target_os = "ios"))]
+                let hw_keyboard = rustudio_core::ios_ffi::has_hardware_keyboard();
+                #[cfg(all(not(test), not(target_os = "ios")))]
+                let hw_keyboard = false;
+                let [disp_w, disp_h] = win_size.unwrap_or([w, h]);
                 rustudio_engine::runtime::ext::DeviceInput {
                     flags: InputFlags {
                         touch: true,
-                        keyboard: false,
+                        keyboard: hw_keyboard,
                         mouse: false,
                         gamepad: false,
                         ten_foot: false,
                         preferred: Preferred::Touch,
                     },
-                    portrait: h > w,
+                    portrait,
                     screen: [w, h],
                     safe,
-                    display_size: if w.min(h) < 600.0 {
+                    display_size: if disp_w.min(disp_h) < 600.0 {
                         DisplaySize::Small
                     } else {
                         DisplaySize::Medium
@@ -499,7 +577,12 @@ impl Game {
             // The driver's pipeline cache from the last run, before the
             // first pipelines are made (pipeline_cache.rs).
             rustudio_render::pipeline_cache::init(&rs.device, &rs.adapter.get_info(), rustudio_core::assets::cache_dir());
-            Renderer::with_caps_boxed(&rs.device, &rs.queue, &caps)
+            let mut renderer = Renderer::with_caps_boxed(&rs.device, &rs.queue, &caps);
+            // (a test compiles only what it draws)
+            if !cfg!(test) {
+                renderer.prebuild_pipelines(&rs.device, &rs.queue);
+            }
+            renderer
         });
         let automatic_quality = match gpu_name.as_deref() {
             Some(name) => rustudio_render::quality::Automatic::for_gpu(name),
@@ -512,7 +595,10 @@ impl Game {
             default_player_scripts: true,
             log_cleared: false,
             log_drained: 0,
+            loading_at: 0,
+            scene_more: false,
             viewport_drawn: false,
+            client_core_gui_drawn_pass: std::cell::Cell::new(None),
             doc: Document::new_place(),
             cam: Camera::default(),
             scene: Scene::default(),
@@ -544,6 +630,7 @@ impl Game {
             cursor_log: Vec::new(),
             play_here: None,
             viewport_rect: egui::Rect::NOTHING,
+            window_screen_size: None,
             native_safe_insets: [0.0; 4],
             device: None,
             view_panel: egui::Rect::NOTHING,
@@ -599,6 +686,7 @@ impl Game {
             wrap_gen: 0,
             skin_gen: 0,
             vfs_gen: 0,
+            device_content_gen: 0,
             wrap_meshes: HashMap::new(),
             wrap_warned: Default::default(),
             terrain_tris: 0,
@@ -629,6 +717,8 @@ impl Game {
             show_wireframe: false,
             #[cfg(test)]
             force_native_touch: false,
+            #[cfg(test)]
+            force_hardware_keyboard: false,
         }
     }
 }
@@ -893,6 +983,14 @@ impl Game {
             self.textures.retry_local();
             self.asset_gen += 1;
         }
+        // Device Play streamed local assets arrive on demand over the LAN link.
+        let dev_gen = rustudio_core::assets::device_content_generation();
+        if dev_gen != self.device_content_gen {
+            self.device_content_gen = dev_gen;
+            self.meshes.retry_local();
+            self.textures.retry_local();
+            self.asset_gen += 1;
+        }
         for msg in std::mem::take(&mut self.assets.messages) {
             self.info(msg);
         }
@@ -906,6 +1004,23 @@ impl Game {
     pub fn materials_busy(&self) -> bool {
         rustudio_render::matpack::busy()
             || rustudio_render::matpack::generation() != self.material_gen
+    }
+
+    /// Whether the edit view may still change because something it shows is
+    /// loading: a file, an image, a mesh, a material, a font, the sky, the
+    /// light grid, or parts and terrain left for a later frame.
+    pub fn loading(&self) -> bool {
+        rustudio_core::loading::busy()
+            || rustudio_core::studio_content::is_installing()
+            || self.assets.busy()
+            || self.account.busy()
+            || self.textures.counts().0 > 0
+            || self.meshes.counts().0 > 0
+            || self.materials_busy()
+            || self.asset_gen != self.draws_asset_gen
+            || self.scene_more
+            || !self.draw_cache.waiting.is_empty()
+            || self.lighting.lightgrid_pending()
     }
 
     pub fn play_step(&self, dt: f32) -> f32 {
@@ -1168,7 +1283,7 @@ impl Game {
 
         rustudio_core::assets::clear_mesh_triangles_cache();
         rustudio_core::mesh_bvh::clear_cache();
-        rustudio_physics::physics::clear_caches();
+        rustudio_physics::physics::clear_all_caches();
         rustudio_engine::gui::clear_measured_cache();
         rustudio_engine::runtime::domains::media::clear_pcm_cache();
 
@@ -1177,9 +1292,7 @@ impl Game {
         rustudio_render::gpu_health::clear_memory_pressure();
         rustudio_render::gpu_health::bump_pressure_epoch();
 
-        // On memory-constrained platforms, drop raw in-memory asset byte
-        // copies too (they reload fast from local disk cache / studio_vfs).
-        #[cfg(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))]
+        // Reload on demand from disk or studio_vfs, not the previous place's working set.
         self.assets.trim_memory();
 
         rustudio_core::heap::trim();
@@ -1407,6 +1520,25 @@ mod native_safe_inset_tests {
     use super::*;
 
     #[test]
+    fn switching_places_releases_cached_bytes_and_can_reload_them() {
+        use rustudio_core::{assets::{AssetRef, Fetch}, studio_vfs};
+        let mut game = Game::new(None);
+        let asset = AssetRef { id: 987654321012345, version: None };
+        studio_vfs::insert_rbx_asset(asset.id, std::sync::Arc::new(vec![1, 2, 3]));
+        let Fetch::Ready(bytes) = game.assets.fetch(asset) else { panic!("missing asset") };
+        let old = std::sync::Arc::downgrade(&bytes);
+        drop(bytes);
+        studio_vfs::remove_rbx_asset(asset.id);
+        assert!(old.upgrade().is_some());
+        game.reset_place_caches();
+        assert!(old.upgrade().is_none());
+        studio_vfs::insert_rbx_asset(asset.id, std::sync::Arc::new(vec![4, 5]));
+        let reloaded = game.assets.fetch(asset);
+        studio_vfs::remove_rbx_asset(asset.id);
+        assert!(matches!(reloaded, Fetch::Ready(b) if *b == [4, 5]));
+    }
+
+    #[test]
     fn native_touch_safe_insets_adjust_viewport_device_and_roundtrip_coords() {
         let mut g = Game::new(None);
         g.force_native_touch = true;
@@ -1545,6 +1677,63 @@ mod native_safe_inset_tests {
         let d1 = g.device_input();
         assert!(d1.flip);
         assert!(d1.flags.keyboard && d1.flags.mouse);
+        assert_eq!(d1.flags.preferred, rustudio_core::devices::Preferred::KeyboardAndMouse);
+    }
+
+    #[test]
+    fn ipad_landscape_desktop_ui_docked_panel_stays_landscape_in_device_input() {
+        let _touch_guard = TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ui_guard = rustudio_core::rustudio_settings::override_ui_mode_for_thread(
+            Some(false),
+            Some(true),
+        );
+        let mut g = Game::new(None);
+        g.force_native_touch = true;
+        // Landscape iPad screen with docked Explorer + Properties sidebars
+        // leaving a narrow tall center 3D viewport (h > w).
+        g.note_window_screen_size(egui::vec2(1180.0, 820.0));
+        g.viewport_rect = egui::Rect::from_min_size(egui::pos2(320.0, 80.0), egui::vec2(540.0, 620.0));
+
+        let dev = g.device_input();
+        assert!(
+            !dev.portrait,
+            "landscape iPad in Desktop UI must not flip to portrait when docked sidebars narrow the 3D panel"
+        );
+        assert_eq!(dev.display_size, rustudio_core::devices::DisplaySize::Medium);
+        assert_eq!(dev.screen, [540.0, 620.0]);
+
+        // Rotating the iPad itself to portrait with a tall 3D panel reports portrait.
+        g.note_window_screen_size(egui::vec2(820.0, 1180.0));
+        g.viewport_rect = egui::Rect::from_min_size(egui::pos2(160.0, 80.0), egui::vec2(500.0, 700.0));
+        assert!(g.device_input().portrait);
+
+        // Portrait iPad in Mobile UI reports portrait from the screen orientation.
+        let _mobile_guard = rustudio_core::rustudio_settings::override_ui_mode_for_thread(
+            Some(true),
+            Some(true),
+        );
+        assert!(g.device_input().portrait);
+    }
+
+    #[test]
+    fn hardware_keyboard_coexists_with_native_touch_mode() {
+        let _touch_guard = TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = Game::new(None);
+        g.force_native_touch = true;
+        g.force_hardware_keyboard = true;
+        g.note_window_screen_size(egui::vec2(1180.0, 820.0));
+        g.viewport_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1180.0, 820.0));
+
+        assert!(g.native_touch_mode());
+        let d0 = g.device_input();
+        assert!(d0.flags.touch, "touch must stay enabled when a hardware keyboard is attached");
+        assert!(d0.flags.keyboard, "hardware keyboard must be reported alongside touch");
+        assert!(!d0.flags.mouse);
+        assert_eq!(d0.flags.preferred, rustudio_core::devices::Preferred::Touch);
+
+        g.input_flip = InputFlip::Key;
+        let d1 = g.device_input();
+        assert!(d1.flags.touch && d1.flags.keyboard && d1.flags.mouse);
         assert_eq!(d1.flags.preferred, rustudio_core::devices::Preferred::KeyboardAndMouse);
     }
 
